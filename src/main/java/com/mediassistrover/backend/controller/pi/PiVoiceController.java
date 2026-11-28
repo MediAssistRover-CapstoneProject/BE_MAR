@@ -44,7 +44,7 @@ public class PiVoiceController {
     public com.mediassistrover.backend.service.StaffVoiceQueryService.Answer staffQuestion(
             @Valid @RequestBody com.mediassistrover.backend.service.StaffVoiceQueryService.Query body,
             @AuthenticationPrincipal DevicePrincipal device) {
-        return staffQuestions.answerForRobot(body.question(), device.robotId());
+        return staffQuestions.answerForRobot(body, device.robotId());
     }
 
     @GetMapping("/availability")

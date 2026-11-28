@@ -128,6 +128,23 @@ class StaffVoiceQueryServiceTest {
         assertEquals("STAFF_NAVIGATION_READY", ready.code());
         assertEquals(endpointId, ready.endpointId());
         assertEquals("Phòng khám 2", ready.destinationLabel());
+        assertEquals("Trung", ready.staffName());
+        assertEquals("STAFF_NAVIGATION_READY",
+                service.answer("Bạn dẫn tôi đến phòng của nhân viên Trung nhé", mapId).code());
+
+        UUID robotId = UUID.randomUUID();
+        RobotNavigationSession session = mock(RobotNavigationSession.class);
+        FacilityMap map = mock(FacilityMap.class);
+        when(session.getMap()).thenReturn(map);
+        when(map.getMapId()).thenReturn(mapId);
+        when(sessions.current(robotId)).thenReturn(session);
+        var natural = service.answerForRobot(new StaffVoiceQueryService.Query(
+                "Bạn đưa tôi tới chỗ Trung", null, "Trung",
+                StaffVoiceQueryService.StaffIntent.NAVIGATE), robotId);
+        assertEquals("STAFF_NAVIGATION_READY", natural.code());
+        assertEquals(endpointId, natural.endpointId());
+        assertFalse(service.answer("Đừng dẫn tôi đến phòng của nhân viên Trung", mapId).recognized());
+        assertFalse(service.answer("Tôi không muốn đến phòng của nhân viên Trung", mapId).recognized());
 
         var noMap = service.answer("Dẫn tôi đến phòng của nhân viên Trung", null);
         assertEquals("MAP_REQUIRED", noMap.code());
