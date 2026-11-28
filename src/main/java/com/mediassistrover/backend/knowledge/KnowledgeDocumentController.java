@@ -27,7 +27,7 @@ public class KnowledgeDocumentController {
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @ResponseStatus(HttpStatus.ACCEPTED)
-    @Operation(summary = "Upload PDF, DOCX, DOC, UTF-8 TXT or MD (20 MB maximum)",
+    @Operation(summary = "Upload PDF, DOCX, DOC, UTF-8 TXT or MD (20 MB maximum); one OCR text file is indexed",
         description = "Returns a durable document ID. Poll GET /{id} until COMPLETED before asking voice questions. "
             + "A new upload is a new publication attempt, even when its bytes match an older upload.")
     public KnowledgeDocumentService.Document upload(
@@ -47,30 +47,19 @@ public class KnowledgeDocumentController {
     @Operation(summary = "Read indexing status and sanitized error code")
     public KnowledgeDocumentService.Document get(@PathVariable UUID id) { return service.get(id); }
 
-    @GetMapping("/{id}/chunks")
-    @Operation(summary="Read extracted chunks (no additional approval required)")
-    public java.util.List<KnowledgeDocumentService.ChunkView> chunks(@PathVariable UUID id) { return service.chunks(id); }
-
     @GetMapping(value="/{id}/extracted-text",produces=MediaType.TEXT_PLAIN_VALUE)
     @Operation(summary="Read the editable text extracted from the file, including OCR text")
     public String extractedText(@PathVariable UUID id) { return service.extractedText(id); }
 
     @PostMapping("/{id}/retry")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    @Operation(summary="Retry a failed v2/v3 extraction/indexing job after fixing the cause (not unknown upload outcomes)")
+    @Operation(summary="Retry a failed extraction/indexing job after fixing the cause (not unknown upload outcomes)")
     public KnowledgeDocumentService.Document retry(@PathVariable UUID id) { return service.retry(id); }
 
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    @Operation(summary="Delete document and chunks from the database; detach remote files asynchronously")
+    @Operation(summary="Delete a document from the database; detach its remote file asynchronously")
     public void delete(@PathVariable UUID id) { service.delete(id); }
-
-    @DeleteMapping("/{id}/chunks/{chunkId}")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    @Operation(summary="Delete one indexed chunk from the database; detach its remote file asynchronously")
-    public void deleteChunk(@PathVariable UUID id, @PathVariable UUID chunkId) {
-        service.deleteChunk(id,chunkId);
-    }
 
     @PostMapping(value="/{id}/replace",consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
     @ResponseStatus(HttpStatus.ACCEPTED)
@@ -82,19 +71,10 @@ public class KnowledgeDocumentController {
 
     @PutMapping(value="/{id}",consumes=MediaType.APPLICATION_JSON_VALUE)
     @ResponseStatus(HttpStatus.ACCEPTED)
-    @Operation(summary="Edit the extracted/OCR document text and regenerate all chunks as a new revision")
+    @Operation(summary="Edit extracted/OCR text and index one replacement file as a new revision")
     public KnowledgeDocumentService.Document update(@PathVariable UUID id,@RequestBody DocumentUpdate body,
             @AuthenticationPrincipal AccountPrincipal actor) {
         return service.updateText(id,body==null?null:body.content(),actor.accountId());
     }
 
-    public record ChunkUpdate(String content) { }
-
-    @PutMapping(value="/{id}/chunks/{chunkId}",consumes=MediaType.APPLICATION_JSON_VALUE)
-    @ResponseStatus(HttpStatus.ACCEPTED)
-    @Operation(summary="Edit one extracted/OCR chunk and publish a new document revision")
-    public KnowledgeDocumentService.Document updateChunk(@PathVariable UUID id,@PathVariable UUID chunkId,
-            @RequestBody ChunkUpdate body,@AuthenticationPrincipal AccountPrincipal actor) {
-        return service.updateChunk(id,chunkId,body==null?null:body.content(),actor.accountId());
-    }
 }

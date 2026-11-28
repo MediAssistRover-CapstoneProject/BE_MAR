@@ -80,6 +80,9 @@ public class OpenAiKnowledgeClient {
     public void attachChunk(String store, String file, String documentId, int pipelineVersion) {
         attach(store, file, Map.of("knowledge_document_id", documentId, "pipeline_version", pipelineVersion), true);
     }
+    public void attachDocument(String store, String file, String documentId) {
+        attach(store, file, Map.of("knowledge_document_id", documentId, "pipeline_version", 4), false);
+    }
 
     private void attach(String store, String file, Map<String, Object> attributes, boolean chunk) {
         try {

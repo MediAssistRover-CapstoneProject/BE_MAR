@@ -80,7 +80,7 @@ public class KnowledgeDocumentService {
             INSERT INTO KnowledgeDocument
             (document_id,vector_store_id,filename,content_type,size_bytes,sha256,uploaded_by,status,payload,
              pipeline_version,replaces_document_id,next_attempt_at,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,UUID_TO_BIN(?),'QUEUED',?,3,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+            VALUES (?,?,?,?,?,?,UUID_TO_BIN(?),'QUEUED',?,4,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
             """, id.toString(), vectorStoreId, upload.filename(), upload.contentType(), upload.bytes().length,
             upload.sha256(), actor.toString(), upload.bytes(), replaces == null ? null : replaces.toString());
         return get(id);
@@ -111,7 +111,7 @@ public class KnowledgeDocumentService {
         if (source.isEmpty()) throw new ResourceNotFoundException("Knowledge document not found");
         Source original=source.getFirst();
         if (!original.active() || !original.status().equals("COMPLETED")
-                || original.pipelineVersion()<2 || original.pipelineVersion()>3)
+                || original.pipelineVersion()<2 || original.pipelineVersion()>4)
             throw new ConflictException("KNOWLEDGE_TEXT_UPDATE_REQUIRES_READY_INDEXED_DOCUMENT");
         if (original.bytes()==null)
             throw new ConflictException("KNOWLEDGE_ORIGINAL_FILE_MISSING");
@@ -121,7 +121,7 @@ public class KnowledgeDocumentService {
         Upload upload=new Upload(original.filename(),original.contentType(),original.bytes(),sha256(original.bytes()));
         Document revision=create(upload,actor,documentId);
         jdbc.update("""
-            UPDATE KnowledgeDocument SET extracted_text=?,ocr_edited=TRUE,processing_stage='RECHUNKING',status='PROCESSING'
+            UPDATE KnowledgeDocument SET extracted_text=?,ocr_edited=TRUE,processing_stage='UPLOADING_TEXT',status='PROCESSING'
             WHERE document_id=?
             """,content,revision.id().toString());
         return get(revision.id());
@@ -170,6 +170,8 @@ public class KnowledgeDocumentService {
         Upload upload=new Upload(original.filename(),original.contentType(),original.bytes(),sha256(original.bytes()));
         Document revision=create(upload,actor,documentId);
         String next=revision.id().toString();
+        // Legacy internal chunk revisions retain their matching v3 worker; no chunk API is exposed.
+        jdbc.update("UPDATE KnowledgeDocument SET pipeline_version=3 WHERE document_id=?",next);
         jdbc.update("""
             UPDATE KnowledgeDocument SET extracted_text=?,ocr_edited=TRUE,processing_stage='INDEXING',status='PROCESSING'
             WHERE document_id=?
@@ -313,7 +315,7 @@ public class KnowledgeDocumentService {
 
     @Transactional
     public Document retry(UUID id) {
-        var found=jdbc.queryForList("SELECT document_id FROM KnowledgeDocument WHERE document_id=? AND pipeline_version IN (2,3) AND active=TRUE AND status='FAILED' AND payload IS NOT NULL AND (lease_until IS NULL OR lease_until<UTC_TIMESTAMP(6)) FOR UPDATE",String.class,id.toString());
+        var found=jdbc.queryForList("SELECT document_id FROM KnowledgeDocument WHERE document_id=? AND pipeline_version IN (2,3,4) AND active=TRUE AND status='FAILED' AND payload IS NOT NULL AND (lease_until IS NULL OR lease_until<UTC_TIMESTAMP(6)) FOR UPDATE",String.class,id.toString());
         if (found.isEmpty()) throw new BusinessRuleException("KNOWLEDGE_RETRY_REQUIRES_FAILED_DOCUMENT");
         var revision=jdbc.queryForMap("SELECT ocr_edited,processing_stage FROM KnowledgeDocument WHERE document_id=?",id.toString());
         boolean edited=Boolean.TRUE.equals(revision.get("ocr_edited"));
@@ -323,11 +325,17 @@ public class KnowledgeDocumentService {
             SELECT d.vector_store_id,c.openai_file_id FROM KnowledgeDocument d JOIN KnowledgeDocumentChunk c ON c.document_id=d.document_id
             WHERE d.document_id=? AND c.openai_file_id IS NOT NULL
             """,id.toString());
+        jdbc.update("""
+            INSERT IGNORE INTO KnowledgeRemoteCleanup(vector_store_id,openai_file_id)
+            SELECT vector_store_id,openai_file_id FROM KnowledgeDocument
+            WHERE document_id=? AND pipeline_version=4 AND openai_file_id IS NOT NULL
+            """,id.toString());
         if (edited && !rechunk)
             jdbc.update("UPDATE KnowledgeDocumentChunk SET status='QUEUED',openai_file_id=NULL,error_code=NULL WHERE document_id=? AND active=TRUE",id.toString());
         else jdbc.update("DELETE FROM KnowledgeDocumentChunk WHERE document_id=?",id.toString());
-        jdbc.update("UPDATE KnowledgeDocument SET status='QUEUED',processing_stage=?,error_code=NULL,attempts=0,next_attempt_at=UTC_TIMESTAMP(6),updated_at=UTC_TIMESTAMP(6) WHERE document_id=?",
-            edited?(rechunk?"RECHUNKING":"INDEXING"):null,id.toString());
+        Integer version=jdbc.queryForObject("SELECT pipeline_version FROM KnowledgeDocument WHERE document_id=?",Integer.class,id.toString());
+        jdbc.update("UPDATE KnowledgeDocument SET status='QUEUED',processing_stage=?,openai_file_id=NULL,error_code=NULL,attempts=0,next_attempt_at=UTC_TIMESTAMP(6),updated_at=UTC_TIMESTAMP(6) WHERE document_id=?",
+            version!=null && version==4 ? (edited?"UPLOADING_TEXT":null) : edited?(rechunk?"RECHUNKING":"INDEXING"):null,id.toString());
         return get(id);
     }
 
@@ -350,8 +358,8 @@ public class KnowledgeDocumentService {
             WHERE d.vector_store_id=? AND d.active=TRUE AND d.status='COMPLETED' AND c.status='COMPLETED' AND c.active=TRUE
               AND c.openai_file_id IN (
             """+placeholders+")",(rs,n)->new ResolvedFile(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getInt(5)),args.toArray()));
-        resolved.addAll(jdbc.query("SELECT openai_file_id,document_id,filename FROM KnowledgeDocument WHERE vector_store_id=? AND active=TRUE AND status='COMPLETED' AND pipeline_version=1 AND openai_file_id IN ("+placeholders+")",
-            (rs,n)->new ResolvedFile(rs.getString(1),rs.getString(2),rs.getString(3),null,1),args.toArray()));
+        resolved.addAll(jdbc.query("SELECT openai_file_id,document_id,filename,pipeline_version FROM KnowledgeDocument WHERE vector_store_id=? AND active=TRUE AND status='COMPLETED' AND pipeline_version IN (1,4) AND openai_file_id IN ("+placeholders+")",
+            (rs,n)->new ResolvedFile(rs.getString(1),rs.getString(2),rs.getString(3),null,rs.getInt(4)),args.toArray()));
         return resolved;
     }
 

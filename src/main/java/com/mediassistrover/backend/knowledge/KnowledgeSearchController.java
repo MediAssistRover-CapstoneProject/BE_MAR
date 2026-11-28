@@ -11,7 +11,6 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/v1/knowledge")
@@ -30,11 +29,4 @@ public class KnowledgeSearchController {
         return service.documents(q,page,size);
     }
 
-    @GetMapping("/chunks/search")
-    @Operation(summary="Search chunks in ready documents, including unpublished chunks")
-    public KnowledgeSearchService.SearchPage<KnowledgeSearchService.ChunkHit> chunks(
-            @RequestParam String q,@RequestParam(required=false) UUID documentId,
-            @RequestParam(defaultValue="0") int page,@RequestParam(defaultValue="20") int size) {
-        return service.chunks(q,documentId,page,size);
-    }
 }

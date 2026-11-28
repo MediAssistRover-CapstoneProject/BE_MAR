@@ -96,7 +96,7 @@ public class KnowledgeChunkUpdateTest {
             """,old.toString(),original.length,"a".repeat(64),original);
 
         UUID revision=tx.execute(s->service.updateText(old,"new extracted text",actor).id());
-        assertEquals("RECHUNKING",jdbc.queryForObject("SELECT processing_stage FROM KnowledgeDocument WHERE document_id=?",
+        assertEquals("UPLOADING_TEXT",jdbc.queryForObject("SELECT processing_stage FROM KnowledgeDocument WHERE document_id=?",
             String.class,revision.toString()));
         assertEquals("new extracted text",service.extractedText(revision));
         assertArrayEquals(original,jdbc.queryForObject("SELECT payload FROM KnowledgeDocument WHERE document_id=?",
@@ -106,7 +106,7 @@ public class KnowledgeChunkUpdateTest {
 
         jdbc.update("UPDATE KnowledgeDocument SET status='FAILED' WHERE document_id=?",revision.toString());
         tx.execute(s->service.retry(revision));
-        assertEquals("RECHUNKING",jdbc.queryForObject("SELECT processing_stage FROM KnowledgeDocument WHERE document_id=?",
+        assertEquals("UPLOADING_TEXT",jdbc.queryForObject("SELECT processing_stage FROM KnowledgeDocument WHERE document_id=?",
             String.class,revision.toString()));
         assertEquals("new extracted text",service.extractedText(revision));
     }
@@ -155,7 +155,7 @@ public class KnowledgeChunkUpdateTest {
         UUID revision=tx.execute(s->service.updateText(old,"Địa chỉ mới",actor).id());
         assertEquals("COMPLETED",service.get(old).status());
         assertEquals("PROCESSING",service.get(revision).status());
-        assertEquals(3,jdbc.queryForObject("SELECT pipeline_version FROM KnowledgeDocument WHERE document_id=?",
+        assertEquals(4,jdbc.queryForObject("SELECT pipeline_version FROM KnowledgeDocument WHERE document_id=?",
             Integer.class,revision.toString()));
         assertEquals("Địa chỉ mới",service.extractedText(revision));
         assertArrayEquals(original,jdbc.queryForObject("SELECT payload FROM KnowledgeDocument WHERE document_id=?",

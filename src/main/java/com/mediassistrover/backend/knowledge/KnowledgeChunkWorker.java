@@ -261,7 +261,8 @@ public class KnowledgeChunkWorker {
         jdbc.update("""
             INSERT IGNORE INTO KnowledgeRemoteCleanup(vector_store_id,openai_file_id)
             SELECT vector_store_id,openai_file_id FROM KnowledgeDocument
-            WHERE pipeline_version=1 AND openai_file_id IS NOT NULL AND active=FALSE AND COALESCE(processing_stage,'')<>'DETACHED'
+            WHERE pipeline_version IN (1,4) AND openai_file_id IS NOT NULL
+              AND (active=FALSE OR status IN ('FAILED','CANCELLED')) AND COALESCE(processing_stage,'')<>'DETACHED'
               AND (lease_until IS NULL OR lease_until<UTC_TIMESTAMP(6))
             """);
         for (var row:jdbc.queryForList("SELECT vector_store_id,openai_file_id FROM KnowledgeRemoteCleanup WHERE next_attempt_at<=UTC_TIMESTAMP(6) LIMIT 4")) {
@@ -270,7 +271,7 @@ public class KnowledgeChunkWorker {
                 client.detach(store,file);
                 tx.executeWithoutResult(s->{
                     jdbc.update("UPDATE KnowledgeDocumentChunk SET status='DETACHED' WHERE openai_file_id=?",file);
-                    jdbc.update("UPDATE KnowledgeDocument SET processing_stage='DETACHED' WHERE pipeline_version=1 AND active=FALSE AND openai_file_id=?",file);
+                    jdbc.update("UPDATE KnowledgeDocument SET processing_stage='DETACHED' WHERE pipeline_version IN (1,4) AND (active=FALSE OR status IN ('FAILED','CANCELLED')) AND openai_file_id=?",file);
                     jdbc.update("DELETE FROM KnowledgeRemoteCleanup WHERE vector_store_id=? AND openai_file_id=?",store,file);
                 });
             } catch (OpenAiKnowledgeClient.Failure failure) {

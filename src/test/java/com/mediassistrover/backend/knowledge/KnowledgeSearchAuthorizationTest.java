@@ -36,7 +36,6 @@ class KnowledgeSearchAuthorizationTest {
             SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
                 "user","",List.of(new SimpleGrantedAuthority("ROLE_"+role))));
             assertThrows(AccessDeniedException.class,()->controller.documents("giờ khám",0,20));
-            assertThrows(AccessDeniedException.class,()->controller.chunks("giờ khám",null,0,20));
         }
     }
 }

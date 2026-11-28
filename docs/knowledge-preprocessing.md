@@ -1,8 +1,27 @@
-# Document preprocessing and topic replacement (pipeline v3)
+# Document preprocessing (pipeline v4; v3 retained for existing documents)
 
-The existing ADMIN upload API is unchanged. FE and navigation/map/endpoint logic
-are not changed. There is no content approval step. Each newly uploaded document
-is extracted and split before indexing in the existing OpenAI vector store.
+The ADMIN upload path and multipart `file` input remain unchanged. New uploads use
+pipeline v4: BE extracts/OCRs one UTF-8 text file, then OpenAI vector store uses
+its automatic chunking strategy. Existing v2/v3 jobs still use their old workers.
+No content approval step is added. FE and navigation/map/endpoint logic do not change.
+
+## New upload flow
+
+1. `POST /api/v1/knowledge/documents` creates a queued document ID and retains
+   the original binary in BE.
+2. The isolated processor extracts text and OCRs scanned pages. BE stores the
+   editable text in `extracted_text` without creating `KnowledgeDocumentChunk` rows.
+3. BE uploads one `document.txt` file to OpenAI and attaches it to the existing
+   vector store with automatic chunking. `COMPLETED` means OpenAI finished indexing.
+4. `PUT /{id}` reindexes one replacement text file from the edited OCR content.
+   `POST /{id}/replace` extracts a new binary. The old document remains usable
+   until the replacement is fully indexed; then its remote files are detached.
+
+Chunk list/search/edit/delete HTTP endpoints are removed. OpenAI's internal
+chunks are not exposed as editable BE records. To change one passage, edit the
+document's extracted text and reindex the complete file.
+
+The sections below document the legacy v3 pipeline for existing documents.
 
 ## Flow and publication
 
@@ -68,16 +87,12 @@ All `/api/v1/knowledge/documents` endpoints require ADMIN:
 |---|---|
 | `POST /api/v1/knowledge/documents` | Upload; every call creates a new publication attempt, including identical bytes |
 | `GET /api/v1/knowledge/documents/{id}` | Status and sanitized error |
-| `GET /api/v1/knowledge/documents/{id}/chunks` | Ordered extracted content and chunk states |
 | `GET /api/v1/knowledge/documents/{id}/extracted-text` | Read the editable extracted/OCR text (plain text) |
 | `GET /api/v1/knowledge/documents/search?q=...&page=0&size=20` | Search extracted/OCR text across ready documents; returns document metadata and a 240-character excerpt |
-| `GET /api/v1/knowledge/chunks/search?q=...&documentId=...&page=0&size=20` | Search ready documents' chunks; `documentId` is optional, and each result includes content and `active` |
 | `POST /api/v1/knowledge/documents/{id}/replace` | Multipart replacement of an active COMPLETED document |
-| `PUT /api/v1/knowledge/documents/{id}` | Edit all extracted/OCR text with JSON `{"content":"..."}`; regenerate all chunks and return a new document ID |
-| `PUT /api/v1/knowledge/documents/{id}/chunks/{chunkId}` | Edit one ready v3 chunk with JSON `{"content":"..."}`; returns new document ID |
-| `POST /api/v1/knowledge/documents/{id}/retry` | Reprocess a FAILED v2/v3 document after fixing its cause |
+| `PUT /api/v1/knowledge/documents/{id}` | Edit extracted/OCR text with JSON `{"content":"..."}`; index one replacement file and return a new document ID |
+| `POST /api/v1/knowledge/documents/{id}/retry` | Reprocess a FAILED v2/v3/v4 document after fixing its cause |
 | `DELETE /api/v1/knowledge/documents/{id}` | Hard-delete the document, its chunks, and pending replacements from BE; queue remote detach |
-| `DELETE /api/v1/knowledge/documents/{id}/chunks/{chunkId}` | Hard-delete one chunk of a COMPLETED v2/v3 document; queue remote detach |
 
 Whole-document replacement is explicit: uploading another file with the same
 name does not silently remove every item in the old file. Matching item keys

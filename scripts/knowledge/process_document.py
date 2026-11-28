@@ -365,7 +365,7 @@ def split_blocks(blocks):
     return result
 
 
-def process(path, folder):
+def process(path, folder, extract_only=False):
     suffix = path.suffix.lower()
     if suffix == '.doc':
         if path.read_bytes()[:8] != bytes.fromhex('d0cf11e0a1b11ae1'):
@@ -402,6 +402,11 @@ def process(path, folder):
         raise ValueError('KNOWLEDGE_FILE_TYPE_UNSUPPORTED')
     if sum(len(text) for _, text in blocks) > MAX_CHARS:
         raise ValueError('KNOWLEDGE_TEXT_LIMIT')
+    if extract_only:
+        text = '\n\n'.join(part for _, raw in blocks if (part := clean(raw)))
+        if not text:
+            raise ValueError('KNOWLEDGE_CHUNK_LIMIT_OR_EMPTY')
+        return dict(version=4, text=text)
     return dict(version=3, chunks=split_blocks(blocks))
 
 
@@ -409,10 +414,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--extract-only', action='store_true')
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix='mar-extract-') as tmp:
-            result = process(args.input.resolve(), Path(tmp))
+            result = process(args.input.resolve(), Path(tmp), args.extract_only)
     except Exception as error:
         code = str(error) if isinstance(error, ValueError) and str(error).startswith('KNOWLEDGE_') else 'KNOWLEDGE_EXTRACTION_FAILED'
         result = dict(error=code)
