@@ -27,7 +27,7 @@ public class StaffVoiceQueryService {
     private final NavigationSessionService sessions;
     private final Clock clock;
 
-    public enum StaffIntent { LOCATION, NAVIGATE, EXISTENCE, DUTY, ROSTER }
+    public enum StaffIntent { LOCATION, NAVIGATE, EXISTENCE, DUTY, ROSTER, COUNT }
     public record Query(@NotBlank @Size(max = 300) String question, UUID mapId,
                         @Size(max = 160) String staffName, StaffIntent staffIntent) {}
     public record Answer(boolean recognized, String code, String answer, Instant checkedAt,
@@ -42,6 +42,7 @@ public class StaffVoiceQueryService {
         RobotNavigationSession session = sessions.current(robotId);
         UUID mapId = session == null ? null : session.getMap().getMapId();
         if (query.staffIntent() == StaffIntent.ROSTER) return onDutyRoster(query.question(), clock.instant());
+        if (query.staffIntent() == StaffIntent.COUNT) return staffCount(query.question(), clock.instant());
         if (query.staffName() != null && query.staffIntent() != null) {
             String name = normalized(query.staffName()).replaceFirst("^(?:bac si|bs|nhan vien) ", "");
             if (query.staffIntent() == StaffIntent.DUTY && name.matches("(?:ai|nao|anyone|who)"))
@@ -58,6 +59,8 @@ public class StaffVoiceQueryService {
         if (text.isBlank()) return unknown();
         boolean aboutDoctor = text.contains("bac si") || text.startsWith("bs ") || text.contains(" bs ");
         boolean aboutStaff = text.contains("nhan vien");
+        if ((aboutDoctor || aboutStaff) && text.matches(".*\\b(?:bao nhieu|may|so luong|tong so)\\s+(?:nhan vien|bac si)\\b.*"))
+            return staffCount(question, clock.instant());
         boolean rosterQuestion = ((text.contains("nhan vien nao") || text.contains("bac si nao"))
                 && text.contains("truc") && !text.contains(" ten "))
                 || text.matches(".*\\bai (?:dang )?truc\\b.*");
@@ -106,6 +109,23 @@ public class StaffVoiceQueryService {
         }
         if (shown < roomsByPerson.size()) answer.append("; và ").append(roomsByPerson.size() - shown).append(' ').append(label).append(" khác");
         return result("STAFF_ROSTER", answer.append('.').toString(), now);
+    }
+
+    private Answer staffCount(String question, Instant now) {
+        String text = normalized(question);
+        boolean doctorsOnly = text.contains("bac si");
+        boolean onDuty = text.contains("truc") || text.contains("check in");
+        String label = doctorsOnly ? "bác sĩ" : "nhân viên";
+        Set<UUID> eligible = profiles.findVoiceDirectory().stream().filter(this::availableStaff)
+                .filter(p -> !doctorsOnly || isDoctor(p))
+                .map(p -> p.getAccount().getAccountId()).collect(Collectors.toSet());
+        long count = onDuty ? duty.list(null, null).stream()
+                .map(StaffDutyService.Duty::accountId).filter(eligible::contains).distinct().count()
+                : eligible.size();
+        String answer = onDuty
+                ? "Hiện có " + count + " " + label + " đang check-in trực trong bệnh viện."
+                : "Bệnh viện hiện có " + count + " " + label + " có hồ sơ hoạt động trong hệ thống.";
+        return result(onDuty ? "STAFF_ON_DUTY_COUNT" : "STAFF_COUNT", answer, now);
     }
 
     private Answer findPerson(String question, boolean askedForDoctor, boolean navigate, UUID mapId, Instant now) {
