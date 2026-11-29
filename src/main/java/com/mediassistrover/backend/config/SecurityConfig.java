@@ -40,6 +40,8 @@ public class SecurityConfig {
                                 "/actuator/health",
                                 // Authenticated with a dedicated service credential in its controller.
                                 "/api/v1/internal/knowledge/resolve",
+                                "/api/v1/internal/voice/interactions/*/catalog",
+                                "/api/v1/internal/voice/interactions/*/staff-questions",
                                 "/v3/api-docs/**",
                                 "/swagger-ui.html",
                                 "/mapping.html",

@@ -150,4 +150,38 @@ class VoicePatrolLifecycleTest {
         assertNotEquals(first.path("catalogRevision"),navigation.destinations(device).path("catalogRevision"));
         verify(sessions,times(3)).device(device);verify(scope,times(3)).requireCurrentDevice(device);
     }
+
+    @Test void voiceCatalogCountsOperationalRoomsSeparatelyFromAccessibleDestinations(){
+        var sessions=mock(NavigationSessionService.class);
+        var scope=mock(com.mediassistrover.backend.validation.DeviceResourceScopePolicy.class);
+        var endpoints=mock(EndpointRepository.class);
+        var workflows=mock(WorkflowRepository.class);
+        var settings=mock(com.mediassistrover.backend.speech.SpeechSettingsService.class);
+        var admission=mock(VoiceAdmissionService.class);
+        var wire=new com.mediassistrover.backend.mqtt.MqttWire();
+        UUID mapId=UUID.randomUUID(),roomId=UUID.randomUUID();
+        var session=wire.object().put("sessionId",UUID.randomUUID().toString()).put("mapId",mapId.toString());
+        when(sessions.device(device)).thenReturn(session);
+        when(settings.current()).thenReturn(new com.mediassistrover.backend.speech.SpeechSettingsService.Profile(
+                "nova",1.2,"Natural.","speech-revision"));
+        when(admission.current(device,null)).thenReturn(
+                new VoiceAdmissionService.Availability(true,true,null,"READY",null,45));
+        FacilityMap map=mock(FacilityMap.class);
+        Room room=mock(Room.class);
+        Endpoint point=mock(Endpoint.class);
+        when(point.getMap()).thenReturn(map);
+        when(point.getRoom()).thenReturn(room);
+        when(room.isOperationalOn(map)).thenReturn(true);
+        when(room.getRoomId()).thenReturn(roomId);
+        when(room.getRoomCode()).thenReturn("WC");
+        when(room.getRoomName()).thenReturn("nhà vệ sinh");
+        when(endpoints.findByMapMapIdOrderByEndpointCodeAsc(mapId)).thenReturn(List.of(point));
+        var navigation=new VoiceNavigationService(sessions,scope,endpoints,workflows,
+                mock(ServiceRequestRepository.class),mock(ServiceRequestService.class),mock(JobRepository.class),
+                wire,settings,admission);
+        var catalog=navigation.destinations(device);
+        assertEquals(1,catalog.path("rooms").size());
+        assertEquals("nhà vệ sinh",catalog.path("rooms").get(0).path("roomName").asText());
+        assertEquals(0,catalog.path("endpoints").size());
+    }
 }

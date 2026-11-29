@@ -58,16 +58,15 @@ public class VoiceNavigationService {
         result.put("workflowPrepared",workflow.isPresent());
         result.put("workflowOwnsInvite",workflow.map(VoiceNavigationService::ownsInvite).orElse(false));
         result.set("speechProfile",wire.tree(speechSettings.current()));
-        var points=result.putArray("endpoints");
-        endpoints.findByMapMapIdOrderByEndpointCodeAsc(mapId).stream().filter(e->e.isActive()&&e.isAccessible()).forEach(e->{
-            var p=points.addObject().put("endpointId",e.getEndpointId().toString()).put("mapId",mapId.toString())
-                .put("endpointCode",e.getEndpointCode()).put("endpointName",e.getEndpointName())
-                .put("spokenLabel",spokenDestination(e));
-            if(e.getRoom()!=null&&e.getRoom().isActive())p.put("roomCode",e.getRoom().getRoomCode()).put("roomName",e.getRoom().getRoomName());
-        });
+        var inventory=mapInventory(mapId);
+        var points=inventory.path("endpoints");
+        var rooms=inventory.path("rooms");
+        result.set("endpoints",points);
+        result.set("rooms",rooms);
         // Clients can reuse labels/profile within this map/session. READY, expiry,
         // job availability and request authorization remain live checks above/in create().
         ObjectNode catalog=wire.object().set("endpoints",points);
+        catalog.set("rooms",rooms);
         catalog.set("speechProfile",result.path("speechProfile"));
         catalog.put("sessionId",session.path("sessionId").asText());
         catalog.put("mapId",mapId.toString());
@@ -76,6 +75,41 @@ public class VoiceNavigationService {
         catalog.put("workflowId",workflow.map(w->w.getWorkflowId().toString()).orElse(""));
         catalog.put("workflowOwnsInvite",result.path("workflowOwnsInvite").asBoolean());
         result.put("catalogRevision",wire.canonicalHash(catalog));
+        return result;
+    }
+
+    /** Read-only inventory for the AI service, scoped by BE to the interaction's robot. */
+    public ObjectNode catalogForRobot(UUID robotId) {
+        var session=sessions.current(robotId);
+        if(session==null){
+            var empty=wire.object().put("mapAvailable",false);
+            empty.putArray("rooms");empty.putArray("endpoints");
+            return empty;
+        }
+        var result=mapInventory(session.getMap().getMapId());
+        result.put("mapAvailable",true);
+        return result;
+    }
+
+    private ObjectNode mapInventory(UUID mapId) {
+        var result=wire.object();
+        var points=result.putArray("endpoints");
+        var mapEndpoints=endpoints.findByMapMapIdOrderByEndpointCodeAsc(mapId);
+        var rooms=result.putArray("rooms");
+        var seenRooms=new HashSet<UUID>();
+        mapEndpoints.stream().filter(e->e.getRoom()!=null&&e.getRoom().isOperationalOn(e.getMap()))
+                .forEach(e->{
+                    var room=e.getRoom();
+                    if(seenRooms.add(room.getRoomId()))rooms.addObject()
+                            .put("roomId",room.getRoomId().toString())
+                            .put("roomCode",room.getRoomCode()).put("roomName",room.getRoomName());
+                });
+        mapEndpoints.stream().filter(e->e.isActive()&&e.isAccessible()).forEach(e->{
+            var p=points.addObject().put("endpointId",e.getEndpointId().toString()).put("mapId",mapId.toString())
+                .put("endpointCode",e.getEndpointCode()).put("endpointName",e.getEndpointName())
+                .put("spokenLabel",spokenDestination(e));
+            if(e.getRoom()!=null&&e.getRoom().isActive())p.put("roomCode",e.getRoom().getRoomCode()).put("roomName",e.getRoom().getRoomName());
+        });
         return result;
     }
 

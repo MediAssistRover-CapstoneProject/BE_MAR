@@ -44,6 +44,24 @@ class StaffVoiceQueryServiceTest {
         assertTrue(answer.answer().contains("Phòng x quang"));
     }
 
+    @Test void genericDutyQuestionListsCheckedInStaffInsteadOfSearchingForAName() {
+        StaffProfile staff = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
+        staff.setJobTitle("Điều dưỡng");
+        when(profiles.findVoiceDirectory()).thenReturn(List.of(staff));
+        when(duty.list(null, null)).thenReturn(List.of(checkedIn(staff, UUID.randomUUID(), "Phòng điều dưỡng")));
+        for (String question : List.of("Có nhân viên nào đang trực không?",
+                "Nhân viên nào đang trực hiện tại?", "Có ai đang trực trong bệnh viện?")) {
+            var answer = service.answer(question, null);
+            assertEquals("STAFF_ROSTER", answer.code(), question);
+            assertTrue(answer.answer().contains("Nguyễn Thanh"), question);
+            assertTrue(answer.answer().contains("Phòng điều dưỡng"), question);
+        }
+        when(duty.list(null, null)).thenReturn(List.of());
+        assertEquals("STAFF_NONE_ON_DUTY", service.answerForRobot(
+                new StaffVoiceQueryService.Query("Ai đang trực?", null, null,
+                        StaffVoiceQueryService.StaffIntent.ROSTER), UUID.randomUUID()).code());
+    }
+
     @Test void offDutyUnknownAndLockedHaveDifferentSafeAnswers() {
         StaffProfile doctor = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
         when(profiles.findVoiceDirectory()).thenReturn(List.of(doctor));
