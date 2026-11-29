@@ -60,7 +60,7 @@ public class StaffVoiceQueryService {
         boolean aboutStaff = text.contains("nhan vien");
         boolean rosterQuestion = ((text.contains("nhan vien nao") || text.contains("bac si nao"))
                 && text.contains("truc") && !text.contains(" ten "))
-                || text.contains("ai dang truc") || text.contains("ai truc");
+                || text.matches(".*\\bai (?:dang )?truc\\b.*");
         if (rosterQuestion
                 && !text.contains("phong"))
             return onDutyRoster(question, clock.instant());

@@ -105,6 +105,7 @@ class StaffVoiceQueryServiceTest {
         assertEquals("STAFF_OFF_DUTY",
                 service.answer("Có nhân viên Nguyễn Thanh trong bệnh viện không?", null).code());
         assertEquals("STAFF_NOT_FOUND", service.answer("Nhân viên Mai đang trực không?", null).code());
+        assertEquals("STAFF_NOT_FOUND", service.answer("Nhân viên Hải đang trực không?", null).code());
 
         when(duty.list(null, null)).thenReturn(List.of(checkedIn(staff, UUID.randomUUID(), "Phòng lễ tân")));
         var onDuty = service.answer("Nhân viên Nguyễn Thanh đang ở phòng nào?", null);
