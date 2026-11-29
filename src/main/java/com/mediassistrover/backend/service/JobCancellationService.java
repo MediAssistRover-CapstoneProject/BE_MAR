@@ -152,7 +152,7 @@ public class JobCancellationService {
             var step=steps.lockById(cancel.getJobStepId()).orElse(null);
             if(step==null || step.getStatus()!=JobStepStatus.SUCCEEDED
                     || !step.getJobTask().getJob().getJobId().equals(job.getJobId())
-                    || !Set.of("WAIT","INTERACT").contains(step.getStepTypeSnapshot())
+                    || !Set.of("WAIT","INTERACT","EXECUTE_SENSING").contains(step.getStepTypeSnapshot())
                     || !job.getJobId().equals(cancel.getJobId()) || !job.getJobId().equals(execute.getJobId())
                     || !job.getRobot().getRobotId().equals(cancel.getRobotId()) || !cancel.getRobotId().equals(execute.getRobotId())
                     || !step.getJobStepId().equals(execute.getJobStepId())

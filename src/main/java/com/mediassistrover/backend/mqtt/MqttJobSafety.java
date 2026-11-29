@@ -68,20 +68,25 @@ public class MqttJobSafety {
         updates.publishEvent(new com.mediassistrover.backend.service.RuntimeChanged(job.getJobId()));
     }
 
-    /** Completed speech/wait has no wheel/servo stop to prove. Unknown or interrupted work stays blocked. */
+    /** Completed speech, waits and read-only patrol fall observations have no actuator stop to prove. */
     public static boolean completedWithoutPhysicalStop(RobotCommandOutbox command,Instant cancelRequestedAt) {
         if(!"EXECUTE_STEP".equals(command.getCommandType()) || command.getSendAttempts()==0
                 || !"COMPLETED".equals(command.getState())
                 || command.getPayloadJson()==null)return false;
-        String type=command.getPayloadJson().path("step").path("stepType").asText();
-        if(!Set.of("WAIT","INTERACT").contains(type))return false;
-        if(command.getInterruptionReason()==null)return true;
-        // Older cancellation code marked even speech that had already completed.
-        // Keep the original, scoped success receipt; never manufacture physical stop evidence.
+        var step=command.getPayloadJson().path("step");
+        String type=step.path("stepType").asText();
+        boolean patrolFall="EXECUTE_SENSING".equals(type)
+                && "PATROL_FALL".equals(step.path("params").path("sensing_type").asText());
+        if(!patrolFall && !Set.of("WAIT","INTERACT").contains(type))return false;
+        String interruption=command.getInterruptionReason();
+        if(!patrolFall && interruption==null)return true;
+        if(interruption!=null && (!"JOB_CANCEL".equals(interruption) || cancelRequestedAt==null))return false;
+        // A fall observation must carry its original, scoped success receipt.
         var receipt=command.getResultEnvelopeJson();
-        if(!"JOB_CANCEL".equals(command.getInterruptionReason()) || cancelRequestedAt==null || receipt==null
+        if(receipt==null
                 || !"STEP_RESULT".equals(receipt.path("messageType").asText())
                 || !"SUCCEEDED".equals(receipt.path("payload").path("status").asText())
+                || patrolFall && !"PATROL_FALL".equals(receipt.path("payload").path("result").path("sensing_type").asText())
                 || command.getCommandId()==null || command.getJobId()==null || command.getJobStepId()==null || command.getRobotId()==null
                 || !command.getCommandId().toString().equals(receipt.path("correlationId").asText())
                 || !command.getJobId().toString().equals(receipt.path("jobId").asText())
@@ -89,7 +94,10 @@ public class MqttJobSafety {
                 || !command.getRobotId().toString().equals(receipt.path("robotId").asText())
                 || command.getOperationKey()==null || !command.getOperationKey().equals(receipt.path("operationKey").asText())
                 || receipt.path("payload").has("stepType") && !type.equals(receipt.path("payload").path("stepType").asText()))return false;
-        try{return Instant.parse(receipt.path("occurredAt").asText()).isBefore(cancelRequestedAt);}
+        try{
+            Instant completedAt=Instant.parse(receipt.path("occurredAt").asText());
+            return cancelRequestedAt==null || completedAt.isBefore(cancelRequestedAt);
+        }
         catch(java.time.format.DateTimeParseException invalid){return false;}
     }
 
