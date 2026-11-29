@@ -8,6 +8,7 @@ import com.mediassistrover.backend.repository.VoiceInteractionRepository;
 import com.mediassistrover.backend.service.StaffVoiceQueryService;
 import com.mediassistrover.backend.service.VoiceNavigationService;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Clock;
@@ -48,11 +49,15 @@ class InternalVoiceContextControllerTest {
 
     @Test void wrongTokenOrExpiredInteractionCannotReadLiveFacts() {
         UUID interactionId = UUID.randomUUID();
-        assertThrows(ResponseStatusException.class, () -> controller.catalog(interactionId, "wrong"));
+        var unauthorized = assertThrows(ResponseStatusException.class,
+                () -> controller.catalog(interactionId, "wrong"));
+        assertEquals(HttpStatus.UNAUTHORIZED, controller.handleVoiceStatus(unauthorized).getStatusCode());
         verifyNoInteractions(interactions);
         when(interactions.findById(interactionId)).thenReturn(Optional.of(VoiceInteraction.builder()
                 .status(VoiceInteractionStatus.ACTIVE).leaseExpiresAt(now.minusSeconds(1)).build()));
-        assertThrows(ResponseStatusException.class, () -> controller.catalog(interactionId, token));
+        var expired = assertThrows(ResponseStatusException.class,
+                () -> controller.catalog(interactionId, token));
+        assertEquals(HttpStatus.CONFLICT, controller.handleVoiceStatus(expired).getStatusCode());
         verifyNoInteractions(navigation, staff);
     }
 }

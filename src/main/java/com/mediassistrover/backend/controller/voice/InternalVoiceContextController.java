@@ -9,6 +9,7 @@ import com.mediassistrover.backend.service.VoiceNavigationService;
 import jakarta.validation.Valid;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -16,6 +17,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
+import java.util.Map;
 import java.util.UUID;
 
 /** AI-to-BE reads are scoped to an active Pi-created interaction, never a caller-supplied robot ID. */
@@ -65,5 +67,11 @@ public class InternalVoiceContextController {
                 && !interaction.getLeaseExpiresAt().isAfter(clock.instant()))
             throw new ResponseStatusException(HttpStatus.CONFLICT, "VOICE_INTERACTION_NOT_ACTIVE");
         return interaction.getRobot().getRobotId();
+    }
+
+    @ExceptionHandler(ResponseStatusException.class)
+    public ResponseEntity<Map<String, String>> handleVoiceStatus(ResponseStatusException error) {
+        return ResponseEntity.status(error.getStatusCode()).body(Map.of("error",
+                error.getReason() == null ? "VOICE_REQUEST_FAILED" : error.getReason()));
     }
 }
