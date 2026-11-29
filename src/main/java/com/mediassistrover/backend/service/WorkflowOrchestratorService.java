@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
+import com.mediassistrover.backend.mqtt.MqttStepDispatchService.LocalizationContinuation;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.validation.StepExecutionPolicy;
 import lombok.RequiredArgsConstructor;
@@ -17,6 +18,7 @@ import java.util.*;
 /** One durable unit of work per transaction; the selected graph edge is the only source of next steps. */
 @Service @RequiredArgsConstructor
 public class WorkflowOrchestratorService {
+    private static final String WAIT_LOCALIZATION = "WAIT_LOCALIZATION";
     private final JobRepository jobs;
     private final JobStepRepository steps;
     private final JobTaskRepository tasks;
@@ -52,6 +54,9 @@ public class WorkflowOrchestratorService {
         long generation=row.getRequestedGeneration();
         row.setProcessedGeneration(generation);
         Instant now=Instant.now(clock);
+        if(WAIT_LOCALIZATION.equals(job.getErrorCode())
+                && (job.getCancelRequestedAt()!=null || !suspension.deadline(job).isAfter(now)))
+            job.setErrorCode(null);
         if(job.getStatus()==JobStatus.CANCELLED) return; // Cancellation outbox has its own durable reconciler.
         if(job.getStatus()==JobStatus.SUSPENDED && job.getCancelRequestedAt()!=null) {
             job.setResumeRequested(false);finish(job,TerminalStatus.CANCELLED);return;
@@ -136,6 +141,24 @@ public class WorkflowOrchestratorService {
         // row can be visible before the after-commit suspension listener gets this Job lock.
         if (selected != null && JobSuspensionService.stoppedForFallReview(selected)
                 && job.getRobot() != null && arbitration.robotEventHeld(job.getRobot().getRobotId())) return;
+        if(selected!=null && selected.getStatus()==JobStepStatus.FAILED && "MOVE".equals(selected.getStepTypeSnapshot())) {
+            var localization=localizationRetryUsed(selected,visits) ? LocalizationContinuation.UNAVAILABLE
+                    : mqttDispatch.localizationContinuation(job,selected,now);
+            if(localization==LocalizationContinuation.WAIT
+                    || localization==LocalizationContinuation.READY && arbitration.robotEventHeld(job.getRobot().getRobotId())) {
+                if(!WAIT_LOCALIZATION.equals(job.getErrorCode())) {
+                    job.setErrorCode(WAIT_LOCALIZATION);
+                    event(job,selected,"BE_MOVE_WAIT_LOCALIZATION",json.createObjectNode().put("cause",selected.getErrorCode()));
+                }
+                return;
+            }
+            if(WAIT_LOCALIZATION.equals(job.getErrorCode()))job.setErrorCode(null);
+            if(localization==LocalizationContinuation.READY) {
+                selected.setInterruptionReason(JobSuspensionService.LOCALIZATION_RETRY);
+                selected.setInterruptionRequestedAt(now);
+                event(job,selected,"BE_MOVE_RETRY_LOCALIZED",json.createObjectNode().put("cause",selected.getErrorCode()));
+            }
+        }
         boolean continuation=selected!=null && JobSuspensionService.suspendedExecution(selected);
         if (selected==null) target=job.getWorkflow().getStartStep();
         else if(continuation) target=selected.getStep();
@@ -202,6 +225,18 @@ public class WorkflowOrchestratorService {
         if(!executionPolicy.isServer(next,next.getResolvedInputsJson()))mqttDispatch.dispatch(next);
         wakeups.request(job);
         updates.publishEvent(new RuntimeChanged(jobId));
+    }
+
+    private boolean localizationRetryUsed(JobStep selected,List<JobStep> visits) {
+        var byId=new HashMap<UUID,JobStep>();
+        if(selected.getResumedFromJobStepId()==null)return false;
+        for(JobStep visit:visits)byId.put(visit.getJobStepId(),visit);
+        for(JobStep prior=byId.get(selected.getResumedFromJobStepId());
+                prior!=null && prior.getExecutionSequenceNo()<selected.getExecutionSequenceNo();
+                prior=byId.get(prior.getResumedFromJobStepId())) {
+            if(JobSuspensionService.stoppedForLocalizationRetry(prior))return true;
+        }
+        return false;
     }
 
     /** Called in a new transaction after a rejected server execution was rolled back. */

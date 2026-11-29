@@ -5,6 +5,7 @@ import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.repository.*;
+import com.mediassistrover.backend.service.JobSuspensionService;
 import com.mediassistrover.backend.validation.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -14,6 +15,11 @@ import java.util.*;
 
 @Service @RequiredArgsConstructor
 public class MqttStepDispatchService {
+    public enum LocalizationContinuation { UNAVAILABLE, WAIT, READY }
+    private static final Set<String> LOCALIZATION_WAIT_ERRORS = Set.of(
+            "LOCALIZATION_RECOVERY_TIMEOUT", "LOCALIZATION_RECOVERY_EXHAUSTED");
+    @org.springframework.beans.factory.annotation.Value("${app.workflow.localization-retry-wait-sec:45}")
+    private int localizationRetryWaitSec=45;
     private final MqttProperties properties;
     private final com.mediassistrover.backend.validation.StepExecutionPolicy executionPolicy;
     private final MqttSessionRegistry registry;
@@ -35,6 +41,57 @@ public class MqttStepDispatchService {
     private final org.springframework.context.ApplicationEventPublisher updates;
     @org.springframework.beans.factory.annotation.Autowired
     private org.springframework.beans.factory.ObjectProvider<com.mediassistrover.backend.service.RobotBatteryPolicyService> batteryPolicy;
+    @org.springframework.beans.factory.annotation.Autowired
+    private JobStepRepository jobSteps;
+
+    /**
+     * Reuse the graph visit only after the executed attempt has a durable stopped receipt.
+     * The caller holds Job and the normal MQTT control path has already run.
+     */
+    public LocalizationContinuation localizationContinuation(Job job,JobStep step,Instant now) {
+        if(localizationRetryWaitSec<=0 || job.getSchemaVersion()!=3 || job.getRobot()==null
+                || job.getCancelRequestedAt()!=null || step==null || step.getStatus()!=JobStepStatus.FAILED
+                || !"MOVE".equals(step.getStepTypeSnapshot()) || step.getErrorCode()==null
+                || !LOCALIZATION_WAIT_ERRORS.contains(step.getErrorCode()) || step.getStartedAt()==null
+                || step.getEndedAt()==null || !step.getEndedAt().plusSeconds(Math.min(localizationRetryWaitSec,120)).isAfter(now)
+                || step.getInterruptionReason()!=null && !"JOB_SUSPEND".equals(step.getInterruptionReason()))
+            return LocalizationContinuation.UNAVAILABLE;
+        Robot robot=robots.findByIdForUpdate(job.getRobot().getRobotId()).orElseThrow();
+        var previous=commands.findByJobStepId(step.getJobStepId()).orElse(null);
+        if(previous==null || previous.getSendAttempts()<1 || !"COMPLETED".equals(previous.getState())
+                || !Boolean.TRUE.equals(previous.getPhysicalStopConfirmed())
+                || !step.getOperationKey().equals(previous.getOperationKey()) || !job.getJobId().equals(previous.getJobId())
+                || !robot.getRobotId().equals(previous.getRobotId()) || previous.getNavigationProfileHash()==null)
+            return LocalizationContinuation.UNAVAILABLE;
+        var context=previous.getPayloadJson().path("navigationContext");
+        if(!context.isObject() || !navigationSessions.commandMatches(robot.getRobotId(),context))
+            return LocalizationContinuation.UNAVAILABLE;
+        var receipt=step.getErrorDetailsJson();
+        if(receipt!=null && "SENSORS_NOT_READY".equals(receipt.path("details").path("causeCode").asText())
+                && receipt.path("details").path("mapPoseFresh").asBoolean())
+            return LocalizationContinuation.UNAVAILABLE;
+        var session=sessions.lock(robot.getRobotId()).orElse(null);
+        if(session==null || !session.getTransportSessionId().toString().equals(previous.getPayloadJson().path("transportSessionId").asText()))
+            return LocalizationContinuation.UNAVAILABLE;
+        var heartbeat=session.getHeartbeatJson();
+        if(!registry.fresh(session) || heartbeat==null || session.getLastHeartbeatAt()==null
+                || !session.getLastHeartbeatAt().isAfter(step.getEndedAt())
+                || !session.getLastHeartbeatAt().isAfter(now.minusSeconds(5))
+                || !"IDLE".equals(heartbeat.path("status").asText()) || !heartbeat.path("activeJobStepId").isNull()
+                || !"LOCALIZED".equals(heartbeat.path("telemetry").path("localization").path("reason").asText())
+                || !navigationSessions.localized(robot.getRobotId(),session))
+            return LocalizationContinuation.WAIT;
+        var telemetry=heartbeat.path("telemetry");
+        var scan=telemetry.path("scan");
+        var odom=telemetry.path("odom_speed");
+        if(!scan.path("value").asBoolean() || scan.path("age_sec").asDouble(99)>.75
+                || odom.path("age_sec").asDouble(99)>.5 || Math.abs(odom.path("value").asDouble(99))>.02)
+            return LocalizationContinuation.WAIT;
+        var profile=navigationProfiles.ready(robot,session,step.getResolvedInputsJson());
+        if(profile==null)return LocalizationContinuation.WAIT;
+        return profile.equals(previous.getNavigationProfileHash()) ? LocalizationContinuation.READY
+                : LocalizationContinuation.UNAVAILABLE;
+    }
 
     public void requireActionSupported(Step step) {
         if(!executionPolicy.requiresMqtt(step))throw new BusinessRuleException("Step is backend-owned and cannot use MQTT dispatch");
@@ -117,6 +174,15 @@ public class MqttStepDispatchService {
         if("MOVE".equals(step.getStepTypeSnapshot())) {
             profileHash=navigationProfiles.ready(job.getRobot(),session,step.getResolvedInputsJson());
             if(profileHash==null) return;
+            if(step.getResumedFromJobStepId()!=null && jobSteps!=null && jobSteps.findById(step.getResumedFromJobStepId())
+                    .filter(JobSuspensionService::stoppedForLocalizationRetry).isPresent()) {
+                var original=commands.findByJobStepId(step.getResumedFromJobStepId()).orElseThrow();
+                if(!profileHash.equals(original.getNavigationProfileHash())
+                            || !navigationSessions.commandMatches(session.getRobotId(),original.getPayloadJson().path("navigationContext"))
+                            || !session.getTransportSessionId().toString().equals(original.getPayloadJson().path("transportSessionId").asText())
+                            || !step.getResolvedInputsJson().equals(original.getPayloadJson().path("step").path("params")))
+                    throw new BusinessRuleException("Localization retry differs from the stopped MOVE");
+            }
         }
         if (!commands.findByRobotIdAndStateIn(session.getRobotId(),List.of("PENDING","PUBLISHING","PUBLISHED","ACKNOWLEDGED","STARTED","RECOVERY_REQUIRED")).isEmpty())
             throw new BusinessRuleException("Robot already has an unresolved Pi command");

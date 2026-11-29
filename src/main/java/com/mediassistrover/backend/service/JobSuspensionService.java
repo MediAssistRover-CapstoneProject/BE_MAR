@@ -18,6 +18,7 @@ import java.util.*;
 /** Business suspension is independent of a cancelled physical operation. Callers lock Job first. */
 @Service @RequiredArgsConstructor
 public class JobSuspensionService {
+    public static final String LOCALIZATION_RETRY = "LOCALIZATION_RETRY";
     private final JobRepository jobs;
     private final RobotRepository robots;
     private final JobSuspensionHoldRepository holds;
@@ -159,7 +160,12 @@ public class JobSuspensionService {
     public static boolean suspendedExecution(JobStep step) {
         String reason = step.getInterruptionReason();
         return "JOB_SUSPEND".equals(reason) && step.getStatus() == JobStepStatus.CANCELLED
-                || stoppedForFallReview(step);
+                || stoppedForFallReview(step) || stoppedForLocalizationRetry(step);
+    }
+
+    public static boolean stoppedForLocalizationRetry(JobStep step) {
+        return LOCALIZATION_RETRY.equals(step.getInterruptionReason())
+                && "MOVE".equals(step.getStepTypeSnapshot()) && step.getStatus()==JobStepStatus.FAILED;
     }
 
     static boolean stoppedForFallReview(JobStep step) {

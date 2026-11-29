@@ -63,5 +63,6 @@ public class JobStepRuntimeGuardImpl implements JobStepRuntimeGuard {
 
     private Comparator<JobStep> order(Job job){return job.isBeOrchestrated()?Comparator.comparingLong(JobStep::getExecutionSequenceNo):Comparator.comparing(JobStep::getEndedAt,Comparator.nullsFirst(Comparator.naturalOrder())).thenComparingLong(JobStep::getExecutionSequenceNo);}
     private boolean completed(JobStep step,Job job){return COMPLETED.contains(step.getStatus())
+            && !JobSuspensionService.stoppedForLocalizationRetry(step)
             || job.isBeOrchestrated() && step.getStatus()==JobStepStatus.CANCELLED && "STEP_TIMEOUT".equals(step.getInterruptionReason());}
 }

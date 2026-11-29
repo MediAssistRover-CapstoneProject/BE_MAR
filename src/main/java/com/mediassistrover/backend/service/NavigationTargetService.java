@@ -155,7 +155,8 @@ public class NavigationTargetService {
         }
     }
     private boolean stoppedContinuation(JobStep previous,JobStep current,Job job) {
-        if(!JobOccupancyPolicy.patrol(job) || !previous.getJobStepId().equals(current.getResumedFromJobStepId())
+        if(!(JobOccupancyPolicy.patrol(job) || JobSuspensionService.stoppedForLocalizationRetry(previous))
+                || !previous.getJobStepId().equals(current.getResumedFromJobStepId())
                 || !JobSuspensionService.suspendedExecution(previous) || previous.getPatrolRound()!=current.getPatrolRound()
                 || !previous.getJobTask().getJob().getJobId().equals(job.getJobId()))return false;
         var command=commands.findByJobStepId(previous.getJobStepId()).orElse(null);

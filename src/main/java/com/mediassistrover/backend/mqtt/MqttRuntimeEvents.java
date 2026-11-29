@@ -8,11 +8,12 @@ import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.service.OrchestrationWorkService;
 import com.mediassistrover.backend.validation.StepResultContractValidator;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import java.time.*;
 import java.util.*;
 
-@Service @RequiredArgsConstructor
+@Service @RequiredArgsConstructor @Slf4j
 public class MqttRuntimeEvents {
     private final JobStepRepository steps;
     private final RobotCommandOutboxRepository commands;
@@ -216,6 +217,7 @@ public class MqttRuntimeEvents {
         JobStepStatus next;try {next=JobStepStatus.valueOf(status);} catch (IllegalArgumentException ex) {throw new BusinessRuleException("Invalid journal error status");}
         if (!Set.of(JobStepStatus.FAILED,JobStepStatus.TIMED_OUT,JobStepStatus.CANCELLED,JobStepStatus.RECOVERY_REQUIRED).contains(next)) throw new BusinessRuleException("Invalid error status");
         step.setStatus(next);step.setEndedAt(Instant.now(clock));step.setErrorCode(p.path("errorCode").isNull()?null:p.path("errorCode").asText());step.setErrorDetailsJson(p.deepCopy());
+        logMoveStop(job,step,p);
         if (p.path("result").isObject()) step.setResultJson(p.path("result").deepCopy());
         command.setState(next==JobStepStatus.RECOVERY_REQUIRED?"RECOVERY_REQUIRED":"COMPLETED");
         command.setPhysicalStopConfirmed(p.path("physicalStopConfirmed").isBoolean()?p.path("physicalStopConfirmed").asBoolean():null);
@@ -234,6 +236,24 @@ public class MqttRuntimeEvents {
             for (JobTask task:tasks.findByJobJobIdOrderBySequenceNoAsc(job.getJobId())) if (task.getStatus()==JobTaskStatus.RUNNING) {task.setStatus(JobTaskStatus.CANCELLED);task.setEndedAt(now);}
             wakeups.request(job);
         } else if (job.getStatus()==JobStatus.RUNNING) wakeups.request(job);
+    }
+
+    private void logMoveStop(Job job,JobStep step,JsonNode payload) {
+        if(!"MOVE".equals(step.getStepTypeSnapshot()))return;
+        var details=payload.path("details");
+        var diagnostic=details.path("navigationDiagnostic");
+        if(!diagnostic.isObject())diagnostic=details.path("causeDetails").path("navigationDiagnostic");
+        if(!diagnostic.isObject())return;
+        String phase=diagnostic.path("phase").asText("");
+        if(!Set.of("PREDICTED_SWEEP","CURRENT_LOCAL_FOOTPRINT","PIVOT_SWEEP","PIVOT_BRAKING_SWEEP").contains(phase))
+            phase="UNAVAILABLE";
+        var mapKind=diagnostic.path("mapFootprintKind").asText("");
+        if(!Set.of("occupied","unknown","boundary","clear").contains(mapKind))mapKind="unavailable";
+        log.info("MOVE_STOP_DIAGNOSTIC job={} step={} code={} phase={} mapFootprint={} rawTfFresh={} mapPoseFresh={} physicalStopConfirmed={}",
+                job.getJobId(),step.getJobStepId(),step.getErrorCode(),phase,mapKind,
+                diagnostic.path("rawMapTfFresh").isBoolean()?diagnostic.path("rawMapTfFresh").asBoolean():null,
+                diagnostic.path("mapPoseFresh").isBoolean()?diagnostic.path("mapPoseFresh").asBoolean():null,
+                payload.path("physicalStopConfirmed").asBoolean());
     }
     private void finishInterrupted(Job job,JobStep step,RobotCommandOutbox command,JsonNode payload) {
         if(step.getInterruptionReason()!=null) {
