@@ -62,6 +62,29 @@ class StaffVoiceQueryServiceTest {
                         StaffVoiceQueryService.StaffIntent.ROSTER), UUID.randomUUID()).code());
     }
 
+    @Test void staffCountUsesActiveDirectoryWhileShiftCountUsesDistinctCheckins() {
+        StaffProfile thanh = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
+        thanh.setJobTitle("Điều dưỡng");
+        StaffProfile trung = doctor("Trần Trung", AccountStatus.ACTIVE);
+        trung.setJobTitle("Điều dưỡng");
+        StaffProfile inactive = doctor("Mai", AccountStatus.LOCKED);
+        when(profiles.findVoiceDirectory()).thenReturn(List.of(thanh, trung, inactive));
+        var total = service.answer("Trong bệnh viện có bao nhiêu nhân viên?", null);
+        assertEquals("STAFF_COUNT", total.code());
+        assertTrue(total.answer().contains("2 nhân viên"));
+        assertEquals("STAFF_COUNT", service.answerForRobot(new StaffVoiceQueryService.Query(
+                "Bệnh viện có mấy nhân viên?", null, null, StaffVoiceQueryService.StaffIntent.COUNT),
+                UUID.randomUUID()).code());
+        verify(duty, never()).list(null, null);
+
+        when(duty.list(null, null)).thenReturn(List.of(
+                checkedIn(thanh, UUID.randomUUID(), "Phòng điều dưỡng"),
+                checkedIn(thanh, UUID.randomUUID(), "Phòng lễ tân")));
+        var onDuty = service.answer("Có bao nhiêu nhân viên đang trực?", null);
+        assertEquals("STAFF_ON_DUTY_COUNT", onDuty.code());
+        assertTrue(onDuty.answer().contains("1 nhân viên"));
+    }
+
     @Test void offDutyUnknownAndLockedHaveDifferentSafeAnswers() {
         StaffProfile doctor = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
         when(profiles.findVoiceDirectory()).thenReturn(List.of(doctor));
