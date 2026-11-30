@@ -3,14 +3,15 @@ package com.mediassistrover.backend.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.mediassistrover.backend.enums.ZoneType;
 import com.mediassistrover.backend.exception.BusinessRuleException;
+import com.mediassistrover.backend.mapping.SosRouteGrid.Point;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.List;
 
 /** Coordinates use metres in the map frame. Validate before publishing to Pi. */
 public final class ZonePolicy {
     private ZonePolicy() {}
-    public static void validate(ZoneType type, JsonNode polygon, BigDecimal speed) {
-        if(type==ZoneType.NO_STOP)return;
+    public static List<Point> validate(ZoneType type, JsonNode polygon, BigDecimal speed) {
         if(type==ZoneType.SPEED && (speed==null || speed.signum()<=0 || speed.compareTo(new BigDecimal("0.8"))>0))
             throw new BusinessRuleException("SPEED zone requires speedLimitMps in (0, 0.8]");
         JsonNode points=polygon!=null && polygon.isObject()?polygon.path("points"):polygon;
@@ -41,6 +42,7 @@ public final class ZonePolicy {
             }
         }
         if(Math.abs(area)<1e-8)throw new BusinessRuleException("Zone polygon must have nonzero area");
+        return p.stream().map(v -> new Point(v[0], v[1])).toList();
     }
     private static double cross(double[] a,double[] b,double[] c){return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);}
 }
