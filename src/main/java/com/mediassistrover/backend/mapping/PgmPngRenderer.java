@@ -13,6 +13,14 @@ final class PgmPngRenderer {
     private PgmPngRenderer() { }
 
     static byte[] render(byte[] pgm) {
+        var image = raster(pgm);
+        try(var output=new ByteArrayOutputStream()) {
+            if(!ImageIO.write(image,"png",output))throw invalid();
+            return output.toByteArray();
+        } catch(IOException e){throw new BusinessRuleException("Cannot render saved map PNG");}
+    }
+
+    static BufferedImage raster(byte[] pgm) {
         if(pgm.length>4_100_000)throw invalid();
         Parser parser=new Parser(pgm);
         String magic=parser.token();
@@ -32,10 +40,7 @@ final class PgmPngRenderer {
             }
             parser.skip();if(parser.offset!=pgm.length)throw invalid();
         }
-        try(var output=new ByteArrayOutputStream()) {
-            if(!ImageIO.write(image,"png",output))throw invalid();
-            return output.toByteArray();
-        } catch(IOException e){throw new BusinessRuleException("Cannot render saved map PNG");}
+        return image;
     }
 
     private static BusinessRuleException invalid(){return new BusinessRuleException("Invalid saved map PGM");}

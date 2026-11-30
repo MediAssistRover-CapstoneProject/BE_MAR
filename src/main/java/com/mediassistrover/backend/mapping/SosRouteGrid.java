@@ -9,12 +9,16 @@ public record SosRouteGrid(int width, int height, double resolution, double orig
     public record Route(List<Point> points, double distance) { }
     private record Visit(int cell, double cost, double estimate) { }
 
-    public int cell(Point point) {
-        if (!Double.isFinite(point.x()) || !Double.isFinite(point.y())) return -1;
+    Point gridPoint(Point point) {
         double dx = point.x() - originX, dy = point.y() - originY;
-        double x = (Math.cos(yaw) * dx + Math.sin(yaw) * dy) / resolution;
-        double y = (-Math.sin(yaw) * dx + Math.cos(yaw) * dy) / resolution;
-        if (x < 0 || y < 0 || x >= width || y >= height) return -1;
+        return new Point((Math.cos(yaw) * dx + Math.sin(yaw) * dy) / resolution,
+                (-Math.sin(yaw) * dx + Math.cos(yaw) * dy) / resolution);
+    }
+
+    public int cell(Point point) {
+        Point grid = gridPoint(point);
+        double x = grid.x(), y = grid.y();
+        if (!(x >= 0 && x < width && y >= 0 && y < height)) return -1;
         return (int) Math.floor(y) * width + (int) Math.floor(x);
     }
 

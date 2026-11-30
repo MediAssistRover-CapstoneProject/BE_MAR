@@ -60,7 +60,9 @@ public class MappingArchiveReader {
         var n=json.createObjectNode().put("width_px",width).put("height_px",height).put("resolution_m_per_pixel",resolution)
             .put("width_m",width*resolution).put("height_m",height*resolution).put("origin_x_m",number(xyz.get(0)))
             .put("origin_y_m",number(xyz.get(1))).put("origin_yaw_rad",number(xyz.get(2))).put("frame_id","map");
-        validateMap(yamlBytes,pgm,n);return n;
+        validateMap(yamlBytes,pgm,n);
+        return n.put("free_thresh",number(yaml.get("free_thresh"))).put("negate",(int)number(yaml.get("negate")))
+                .put("mode",yaml.containsKey("mode")?yaml.get("mode").toString():"trinary");
     }
     public Map<String,byte[]> mapFiles(byte[] archive) {
         try(var gzip=new GZIPInputStream(new ByteArrayInputStream(archive))) {

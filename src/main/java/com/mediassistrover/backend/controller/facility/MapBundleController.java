@@ -28,7 +28,8 @@ public class MapBundleController {
     @Operation(summary="Validate a point centre against verified saved occupancy. Nav2 still checks the full footprint and route.")
     public java.util.Map<String,Object> point(@PathVariable UUID mapId,@jakarta.validation.Valid @RequestBody NavigationPoint body){
         if(!Double.isFinite(body.xM())||!Double.isFinite(body.yM()))throw new com.mediassistrover.backend.exception.BusinessRuleException("Finite map coordinates required");
-        maps.requireFreePoint(mapId,body.xM(),body.yM());return java.util.Map.of("mapId",mapId,"knownFree",true);
+        maps.requireEndpointOnFloor(mapId,java.math.BigDecimal.valueOf(body.xM()),java.math.BigDecimal.valueOf(body.yM()));
+        return java.util.Map.of("mapId",mapId,"knownFree",true);
     }
     @PostMapping(value="/api/v1/maps/import",consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
     @PreAuthorize("hasRole('ADMIN')") @ResponseStatus(HttpStatus.CREATED)

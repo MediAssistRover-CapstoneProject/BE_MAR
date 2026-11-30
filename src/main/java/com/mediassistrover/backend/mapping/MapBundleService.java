@@ -173,31 +173,54 @@ public class MapBundleService {
         }catch(IOException e){throw new BusinessRuleException("Map bundle unavailable");}return files;
     }
     private Map<String,Object> yaml(byte[] bytes){return new org.yaml.snakeyaml.Yaml(new org.yaml.snakeyaml.constructor.SafeConstructor(new org.yaml.snakeyaml.LoaderOptions())).load(new ByteArrayInputStream(bytes));}
-    private java.awt.image.BufferedImage raster(byte[] pgm){try{return javax.imageio.ImageIO.read(new ByteArrayInputStream(PgmPngRenderer.render(pgm)));}catch(IOException e){throw new BusinessRuleException("Map raster unavailable");}}
     private boolean negated(Map<String,Object> config){var value=config.get("negate");return Boolean.TRUE.equals(value)||value instanceof Number n&&n.intValue()!=0;}
     public boolean navigationSafe(UUID id){
         var f=verifiedFiles(id);var y=yaml(f.get("map.yaml"));
         if(!"trinary".equals(Objects.toString(y.getOrDefault("mode","trinary")))||negated(y))return true;
         if(((Number)y.get("free_thresh")).doubleValue()<50./255.)return true;
-        var image=raster(f.get("map.pgm"));boolean gray=false;
+        var image=PgmPngRenderer.raster(f.get("map.pgm"));boolean gray=false;
         for(int v=0;v<image.getHeight();v++)for(int u=0;u<image.getWidth();u++){
             int value=image.getRaster().getSample(u,v,0);if(value==205)gray=true;else if(value!=0&&value!=254)return true;
         }
         return !gray;
     }
     public SosRouteGrid responseRouteGrid(UUID id) {
+        return readGrid(id, false);
+    }
+
+    public void requireEndpointOnFloor(UUID mapId, BigDecimal x, BigDecimal y) {
+        var grid = readGrid(mapId, true);
+        // Endpoints are stored as DECIMAL(12,4). Both the submitted point and the
+        // point actually persisted must be free even on a cell boundary.
+        if (!grid.walkable(new SosRouteGrid.Point(x.doubleValue(), y.doubleValue()))
+                || !grid.walkable(new SosRouteGrid.Point(x.setScale(4, RoundingMode.HALF_UP).doubleValue(),
+                        y.setScale(4, RoundingMode.HALF_UP).doubleValue()))) {
+            throw new BusinessRuleException("Điểm đích phải nằm trên phần sàn trống đã quét của bản đồ.");
+        }
+    }
+
+    public void requireZoneOnFloor(UUID mapId, List<SosRouteGrid.Point> vertices) {
+        if (!MapFloorPolygon.fits(readGrid(mapId, true), vertices)) {
+            throw new BusinessRuleException("Toàn bộ vùng phải nằm trên sàn đã quét. Hãy kiểm tra tường và phần chưa quét trong vùng.");
+        }
+    }
+
+    private SosRouteGrid readGrid(UUID id, boolean forPlacement) {
         var files = verifiedFiles(id);
         var metadata = reader.inspectMap(files.get("map.yaml"), files.get("map.pgm"));
-        var config = yaml(files.get("map.yaml"));
-        var image = raster(files.get("map.pgm"));
+        var image = PgmPngRenderer.raster(files.get("map.pgm"));
         int width = image.getWidth(), height = image.getHeight();
         boolean[] free = new boolean[width * height];
-        double threshold = ((Number) config.get("free_thresh")).doubleValue();
-        boolean negate = negated(config);
+        double threshold = metadata.get("free_thresh").asDouble();
+        boolean negate = metadata.get("negate").asInt() != 0;
+        // Older trinary scans can have a loose YAML threshold that also admits
+        // their conventional gray (205) unexplored cells.
+        boolean excludeUnknownGray = forPlacement && !negate && metadata.get("mode").asText().equals("trinary");
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
-                double shade = image.getRaster().getSample(x, height - y - 1, 0) / 255.0;
-                free[y * width + x] = (negate ? shade : 1 - shade) < threshold;
+                int sample = image.getRaster().getSample(x, height - y - 1, 0);
+                double shade = sample / 255.0;
+                free[y * width + x] = !(excludeUnknownGray && sample == 205) && (negate ? shade : 1 - shade) < threshold;
             }
         }
         return new SosRouteGrid(width, height, metadata.path("resolution_m_per_pixel").asDouble(),
@@ -209,7 +232,7 @@ public class MapBundleService {
         var f=verifiedFiles(id);var meta=reader.inspectMap(f.get("map.yaml"),f.get("map.pgm"));var config=yaml(f.get("map.yaml"));
         double a=meta.path("origin_yaw_rad").asDouble(),dx=x-meta.path("origin_x_m").asDouble(),dy=y-meta.path("origin_y_m").asDouble(),r=meta.path("resolution_m_per_pixel").asDouble();
         int u=(int)Math.floor((Math.cos(a)*dx+Math.sin(a)*dy)/r),v=(int)Math.floor((-Math.sin(a)*dx+Math.cos(a)*dy)/r);
-        var image=raster(f.get("map.pgm"));
+        var image=PgmPngRenderer.raster(f.get("map.pgm"));
         if(u<0||v<0||u>=image.getWidth()||v>=image.getHeight())throw new BusinessRuleException("Initial pose is outside the map");
         double shade=image.getRaster().getSample(u,image.getHeight()-v-1,0)/255.;
         double occupancy=negated(config)?shade:1-shade;

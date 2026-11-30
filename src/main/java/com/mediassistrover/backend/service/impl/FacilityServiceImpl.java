@@ -11,6 +11,8 @@ import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.exception.ConflictException;
 import com.mediassistrover.backend.exception.ResourceNotFoundException;
 import com.mediassistrover.backend.mapper.FacilityMapper;
+import com.mediassistrover.backend.mapping.MapBundleService;
+import com.mediassistrover.backend.service.ZonePolicy;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.service.AuditService;
 import com.mediassistrover.backend.service.FacilityService;
@@ -53,6 +55,7 @@ public class FacilityServiceImpl implements FacilityService {
     private final FacilityCatalogHardDeleteService catalogDelete;
     private final SosMonitoringRoomService sosRooms;
     private final MapHardDeleteService mapDelete;
+    private final MapBundleService mapBundles;
 
     @Override @Transactional
     public HospitalInformationResponse createHospitalInformation(HospitalInformationRequest r, UUID actorId, RequestMetadata md) {
@@ -161,14 +164,16 @@ public class FacilityServiceImpl implements FacilityService {
     }
 
     @Override @Transactional public ZoneResponse createZone(ZoneRequest r,UUID a,RequestMetadata md){
-        com.mediassistrover.backend.service.ZonePolicy.validate(r.zoneType(),r.polygonJson(),r.speedLimitMps());
+        mapBundles.requireZoneOnFloor(r.mapId(), ZonePolicy.validate(r.zoneType(),r.polygonJson(),r.speedLimitMps()));
         if(zoneRepository.existsByMapMapIdAndZoneCodeIgnoreCase(r.mapId(),r.zoneCode()))throw new ConflictException("Zone code already exists in this map");
         Zone e=mapper.toEntity(r);e.setMap(facilityMap(r.mapId()));e=zoneRepository.save(e);audit(account(a),"ZONE_CREATED","Zone",e.getZoneId(),md);return mapper.toResponse(e);}
     @Override @Transactional public ZoneResponse updateZone(UUID id,ZoneRequest r,UUID a,RequestMetadata md){Zone e=zone(id);
-        com.mediassistrover.backend.service.ZonePolicy.validate(r.zoneType(),r.polygonJson(),r.speedLimitMps());
+        mapBundles.requireZoneOnFloor(r.mapId(), ZonePolicy.validate(r.zoneType(),r.polygonJson(),r.speedLimitMps()));
         if((!e.getMap().getMapId().equals(r.mapId())||!e.getZoneCode().equalsIgnoreCase(r.zoneCode()))&&zoneRepository.existsByMapMapIdAndZoneCodeIgnoreCase(r.mapId(),r.zoneCode()))throw new ConflictException("Zone code already exists in this map");
         mapper.update(r,e);e.setMap(facilityMap(r.mapId()));audit(account(a),"ZONE_UPDATED","Zone",id,md);return mapper.toResponse(e);}
-    @Override @Transactional public ZoneResponse setZoneActive(UUID id,boolean active,String reason,UUID a,RequestMetadata md){Zone e=zone(id);if(active)com.mediassistrover.backend.service.ZonePolicy.validate(e.getZoneType(),e.getPolygonJson(),e.getSpeedLimitMps());boolean before=e.isActive();e.setActive(active);auditService.record(account(a),active?"ZONE_ACTIVATED":"ZONE_DEACTIVATED","Zone",id,Map.of("active",before),Map.of("active",active,"reason",reason),md);return mapper.toResponse(e);}
+    @Override @Transactional public ZoneResponse setZoneActive(UUID id,boolean active,String reason,UUID a,RequestMetadata md){Zone e=zone(id);
+        if(active)mapBundles.requireZoneOnFloor(e.getMap().getMapId(), ZonePolicy.validate(e.getZoneType(),e.getPolygonJson(),e.getSpeedLimitMps()));
+        boolean before=e.isActive();e.setActive(active);auditService.record(account(a),active?"ZONE_ACTIVATED":"ZONE_DEACTIVATED","Zone",id,Map.of("active",before),Map.of("active",active,"reason",reason),md);return mapper.toResponse(e);}
     @Override public Page<ZoneResponse> listZones(boolean includeDeleted,Pageable p){return(includeDeleted?zoneRepository.findAll(p):zoneRepository.findByActiveTrue(p)).map(mapper::toResponse);}
     @Override public ZoneResponse getZone(UUID id,boolean includeDeleted){Zone e=zone(id);if(!includeDeleted&&!e.isActive())throw notFound("Zone",id);return mapper.toResponse(e);}
     @Override public DeletionImpactResponse zoneDeletionImpact(UUID id){return catalogDelete.impact(FacilityDeletionResource.ZONE,id);}
@@ -190,12 +195,16 @@ public class FacilityServiceImpl implements FacilityService {
 
     @Override @Transactional public EndpointResponse createEndpoint(EndpointRequest r,UUID a,RequestMetadata md){
         if(endpointRepository.existsByMapMapIdAndEndpointCodeIgnoreCase(r.mapId(),r.endpointCode()))throw new ConflictException("Endpoint code already exists in this map");
+        mapBundles.requireEndpointOnFloor(r.mapId(),r.xM(),r.yM());
         Endpoint e=mapper.toEntity(r);bindEndpoint(e,r);e=endpointRepository.save(e);sosRooms.captureCreatedEndpoint(e);audit(account(a),"ENDPOINT_CREATED","Endpoint",e.getEndpointId(),md);return mapper.toResponse(e);}
     @Override @Transactional public EndpointResponse updateEndpoint(UUID id,EndpointRequest r,UUID a,RequestMetadata md){Endpoint e=endpoint(id);
         if((!e.getMap().getMapId().equals(r.mapId())||!e.getEndpointCode().equalsIgnoreCase(r.endpointCode()))&&endpointRepository.existsByMapMapIdAndEndpointCodeIgnoreCase(r.mapId(),r.endpointCode()))throw new ConflictException("Endpoint code already exists in this map");
+        mapBundles.requireEndpointOnFloor(r.mapId(),r.xM(),r.yM());
         Room nextRoom=r.roomId()==null?null:room(r.roomId());var transition=sosRooms.prepareEndpointChange(e,nextRoom);
         mapper.update(r,e);bindEndpoint(e,r);sosRooms.finishEndpointChange(e,transition);audit(account(a),"ENDPOINT_UPDATED","Endpoint",id,md);return mapper.toResponse(e);}
-    @Override @Transactional public EndpointResponse setEndpointActive(UUID id,boolean active,String reason,UUID a,RequestMetadata md){Endpoint e=endpoint(id);boolean before=e.isActive();e.setActive(active);auditService.record(account(a),active?"ENDPOINT_ACTIVATED":"ENDPOINT_DEACTIVATED","Endpoint",id,Map.of("active",before),Map.of("active",active,"reason",reason),md);return mapper.toResponse(e);}
+    @Override @Transactional public EndpointResponse setEndpointActive(UUID id,boolean active,String reason,UUID a,RequestMetadata md){Endpoint e=endpoint(id);
+        if(active)mapBundles.requireEndpointOnFloor(e.getMap().getMapId(),e.getXM(),e.getYM());
+        boolean before=e.isActive();e.setActive(active);auditService.record(account(a),active?"ENDPOINT_ACTIVATED":"ENDPOINT_DEACTIVATED","Endpoint",id,Map.of("active",before),Map.of("active",active,"reason",reason),md);return mapper.toResponse(e);}
     @Override public Page<EndpointResponse> listEndpoints(boolean includeDeleted,Pageable p){return(includeDeleted?endpointRepository.findAll(p):endpointRepository.findByActiveTrue(p)).map(mapper::toResponse);}
     @Override public EndpointResponse getEndpoint(UUID id,boolean includeDeleted){Endpoint e=endpoint(id);if(!includeDeleted&&!e.isActive())throw notFound("Endpoint",id);return mapper.toResponse(e);}
     @Override public DeletionImpactResponse endpointDeletionImpact(UUID id){return catalogDelete.impact(FacilityDeletionResource.ENDPOINT,id);}
