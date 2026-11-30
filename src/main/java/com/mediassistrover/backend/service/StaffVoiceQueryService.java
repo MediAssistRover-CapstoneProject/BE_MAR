@@ -27,7 +27,7 @@ public class StaffVoiceQueryService {
     private final NavigationSessionService sessions;
     private final Clock clock;
 
-    public enum StaffIntent { LOCATION, NAVIGATE, EXISTENCE, DUTY, ROSTER, COUNT }
+    public enum StaffIntent { LOCATION, NAVIGATE, EXISTENCE, DUTY, ROSTER, COUNT, DIRECTORY_LIST }
     public record Query(@NotBlank @Size(max = 300) String question, UUID mapId,
                         @Size(max = 160) String staffName, StaffIntent staffIntent) {}
     public record Answer(boolean recognized, String code, String answer, Instant checkedAt,
@@ -43,6 +43,7 @@ public class StaffVoiceQueryService {
         UUID mapId = session == null ? null : session.getMap().getMapId();
         if (query.staffIntent() == StaffIntent.ROSTER) return onDutyRoster(query.question(), clock.instant());
         if (query.staffIntent() == StaffIntent.COUNT) return staffCount(query.question(), clock.instant());
+        if (query.staffIntent() == StaffIntent.DIRECTORY_LIST) return directoryList(query.question(), clock.instant());
         if (query.staffName() != null && query.staffIntent() != null) {
             String name = normalized(query.staffName()).replaceFirst("^(?:bac si|bs|nhan vien) ", "");
             if (query.staffIntent() == StaffIntent.DUTY && name.matches("(?:ai|nao|anyone|who)"))
@@ -61,6 +62,8 @@ public class StaffVoiceQueryService {
         boolean aboutStaff = text.contains("nhan vien");
         if ((aboutDoctor || aboutStaff) && text.matches(".*\\b(?:bao nhieu|may|so luong|tong so)\\s+(?:nhan vien|bac si)\\b.*"))
             return staffCount(question, clock.instant());
+        if (directoryListQuestion(text))
+            return onDutyQuestion(text) ? onDutyRoster(question, clock.instant()) : directoryList(question, clock.instant());
         boolean rosterQuestion = ((text.contains("nhan vien nao") || text.contains("bac si nao"))
                 && text.contains("truc") && !text.contains(" ten "))
                 || text.matches(".*\\bai (?:dang )?truc\\b.*");
@@ -109,6 +112,43 @@ public class StaffVoiceQueryService {
         }
         if (shown < roomsByPerson.size()) answer.append("; và ").append(roomsByPerson.size() - shown).append(' ').append(label).append(" khác");
         return result("STAFF_ROSTER", answer.append('.').toString(), now);
+    }
+
+    private static boolean onDutyQuestion(String text) {
+        return text.matches(".*\\b(?:truc|check in)\\b.*");
+    }
+
+    private static boolean directoryListQuestion(String text) {
+        if (!text.matches(".*\\b(?:nhan vien|bac si)\\b.*")) return false;
+        return text.matches(".*\\b(?:danh sach|liet ke|ke ten|doc ten)(?: ten)? (?:tat ca |toan bo |cac |nhung )?(?:nhan vien|bac si)\\b.*")
+                || text.matches(".*\\bten (?:cua )?(?:tung|cac|nhung|tat ca|toan bo) (?:nhan vien|bac si)\\b.*")
+                || text.matches(".*\\b(?:nhung|cac|tat ca|toan bo) (?:nhan vien|bac si) nao\\b.*")
+                || text.matches(".*\\b(?:nhan vien|bac si) nao (?:co|lam viec|o) (?:trong )?benh vien\\b.*")
+                || text.matches(".*\\bten (?:nhan vien|bac si)$");
+    }
+
+    private Answer directoryList(String question, Instant now) {
+        boolean doctorsOnly = normalized(question).contains("bac si");
+        String label = doctorsOnly ? "bác sĩ" : "nhân viên";
+        List<StaffProfile> directory = profiles.findVoiceDirectory().stream()
+                .filter(this::availableStaff).filter(p -> !doctorsOnly || isDoctor(p))
+                .sorted(Comparator.comparing(p -> normalized(p.getAccount().getFullName())))
+                .toList();
+        if (directory.isEmpty())
+            return result("STAFF_DIRECTORY_EMPTY", "Bệnh viện hiện chưa có " + label + " hoạt động trong hệ thống.", now);
+        StringBuilder answer = new StringBuilder("Bệnh viện hiện có ").append(directory.size())
+                .append(' ').append(label).append(" trong danh sách: ");
+        int shown = 0;
+        for (StaffProfile profile : directory) {
+            String name = profile.getAccount().getFullName();
+            String separator = shown == 0 ? "" : ", ";
+            if (answer.length() + separator.length() + name.length() + 35 > 500) break;
+            answer.append(separator).append(name);
+            shown++;
+        }
+        if (shown < directory.size())
+            answer.append("; còn ").append(directory.size() - shown).append(' ').append(label).append(" khác");
+        return result("STAFF_DIRECTORY", answer.append('.').toString(), now);
     }
 
     private Answer staffCount(String question, Instant now) {

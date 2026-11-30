@@ -85,6 +85,53 @@ class StaffVoiceQueryServiceTest {
         assertTrue(onDuty.answer().contains("1 nhân viên"));
     }
 
+    @Test void directoryQuestionsListActiveNamesEvenWithoutCheckins() {
+        StaffProfile thanh = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
+        thanh.setJobTitle("Điều dưỡng");
+        StaffProfile trung = doctor("Trần Trung", AccountStatus.ACTIVE);
+        trung.setJobTitle("Điều dưỡng");
+        StaffProfile locked = doctor("Mai", AccountStatus.LOCKED);
+        when(profiles.findVoiceDirectory()).thenReturn(List.of(trung, locked, thanh));
+        for (String question : List.of("Tên của từng nhân viên.",
+                "Liệt kê các nhân viên trong bệnh viện", "Danh sách nhân viên là gì?",
+                "Kể tên tất cả nhân viên", "Những nhân viên nào có trong bệnh viện?")) {
+            var answer = service.answer(question, null);
+            assertEquals("STAFF_DIRECTORY", answer.code(), question);
+            assertTrue(answer.answer().contains("2 nhân viên"), question);
+            assertTrue(answer.answer().contains("Nguyễn Thanh"), question);
+            assertTrue(answer.answer().contains("Trần Trung"), question);
+            assertFalse(answer.answer().contains("Mai"), question);
+        }
+        var explicit = service.answerForRobot(new StaffVoiceQueryService.Query(
+                "Tên của từng nhân viên.", null, null, StaffVoiceQueryService.StaffIntent.DIRECTORY_LIST),
+                UUID.randomUUID());
+        assertEquals("STAFF_DIRECTORY", explicit.code());
+        verify(duty, never()).list(null, null);
+    }
+
+    @Test void dutyRosterRemainsSeparateFromActiveDirectory() {
+        StaffProfile thanh = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
+        thanh.setJobTitle("Điều dưỡng");
+        when(profiles.findVoiceDirectory()).thenReturn(List.of(thanh));
+        when(duty.list(null, null)).thenReturn(List.of());
+        for (String question : List.of("Danh sách nhân viên đang trực", "Tên của từng nhân viên đang trực"))
+            assertEquals("STAFF_NONE_ON_DUTY", service.answer(question, null).code(), question);
+        assertEquals("STAFF_DIRECTORY", service.answer("Tên của từng nhân viên", null).code());
+    }
+
+    @Test void doctorDirectoryFiltersByJobAndEmptyDirectoryIsExplicit() {
+        StaffProfile nurse = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
+        nurse.setJobTitle("Điều dưỡng");
+        StaffProfile physician = doctor("Trần An", AccountStatus.ACTIVE);
+        when(profiles.findVoiceDirectory()).thenReturn(List.of(nurse, physician));
+        var answer = service.answer("Kể tên các bác sĩ", null);
+        assertEquals("STAFF_DIRECTORY", answer.code());
+        assertTrue(answer.answer().contains("Trần An"));
+        assertFalse(answer.answer().contains("Nguyễn Thanh"));
+        when(profiles.findVoiceDirectory()).thenReturn(List.of());
+        assertEquals("STAFF_DIRECTORY_EMPTY", service.answer("Tên của từng nhân viên", null).code());
+    }
+
     @Test void offDutyUnknownAndLockedHaveDifferentSafeAnswers() {
         StaffProfile doctor = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
         when(profiles.findVoiceDirectory()).thenReturn(List.of(doctor));
