@@ -56,7 +56,7 @@ public class EmergencyController {
     }
     @GetMapping("/{id}/response-route")
     @io.swagger.v3.oas.annotations.Operation(summary="Shortest grid route from the SOS room to a confirmed incident, in centimetres",
-            description="For a suspected fall, the target is the recorded RGB-D patient location, a nearby endpoint, or the robot viewpoint saved at detection.")
+            description="SOS uses the recorded incident position. A suspected fall requires a recorded RGB-D patient location and may use a nearby walkable cell. The robot viewpoint is a map marker.")
     public com.mediassistrover.backend.service.SosResponseRouteService.Response responseRoute(
             @PathVariable UUID id, @AuthenticationPrincipal AccountPrincipal actor) {
         return responseRoutes.route(id, actor);

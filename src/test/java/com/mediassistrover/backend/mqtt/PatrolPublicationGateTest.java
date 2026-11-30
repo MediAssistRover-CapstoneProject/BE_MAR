@@ -44,6 +44,28 @@ class PatrolPublicationGateTest {
         verify(properties).manages(robotId);
     }
 
+    @Test void preparedMoveKeepsFirstSendAfterDatabaseNarrowsNavigationRevision() {
+        var now=Instant.parse("2026-11-30T12:00:00Z");var transport=UUID.randomUUID();var wire=new MqttWire();
+        ReflectionTestUtils.setField(plans,"clock",Clock.fixed(now,ZoneOffset.UTC));
+        command.setCommandType("EXECUTE_STEP");command.setState("PUBLISHING");
+        command.setSendAttempts(1);command.setExpiresAt(now.plusSeconds(30));
+        var payload=wire.object().put("transportSessionId",transport.toString());
+        payload.putObject("navigationContext").put("initialization_revision",3L);
+        var stored=wire.parse(wire.bytes(payload));
+        assertTrue(stored.path("navigationContext").path("initialization_revision").isInt());
+        command.setPayloadJson(stored);
+        var publication=new MqttPublicationPlans.Publication(id,robotId,transport,payload);
+        assertSame(publication,plans.prepared(publication));
+
+        var changed=stored.deepCopy();changed.withObject("/navigationContext").put("initialization_revision",4);
+        command.setPayloadJson(changed);
+        assertNull(plans.prepared(publication));
+
+        command.setPayloadJson(stored);
+        when(arbitration.patrolPublicationBlocked(job)).thenReturn(true);
+        assertNull(plans.prepared(publication));
+    }
+
     @Test void cancelledJobPublishesStopWhileExecutionRemainsBlocked() {
         var now=java.time.Instant.now();var transport=UUID.randomUUID();
         var session=new RobotMqttSession();session.setTransportSessionId(transport);session.setHandshakeAcked(true);session.setLastHeartbeatAt(now);

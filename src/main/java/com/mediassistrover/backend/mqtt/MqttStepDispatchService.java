@@ -226,20 +226,17 @@ public class MqttStepDispatchService {
             }
         }
         contracts.command(command);
-        // Record START/SAVE before the prepared first publication. Its final
-        // battery/cancellation check does not rebuild the navigation profile.
-        // lifecycle in this same commit before the Pi can emit its heartbeat.
-        // Non-mapping steps return immediately; no extra MOVE round trip.
-        mapping.publishing(step);
+        // A resumed MOVE rechecks localization and hold ownership after the
+        // commit before counting its first send. START/SAVE retain their
+        // prepared publication and mapping lifecycle transaction.
+        boolean resumedMove = "MOVE".equals(step.getStepTypeSnapshot()) && step.getResumedFromJobStepId()!=null;
+        if(!resumedMove)mapping.publishing(step);
         commands.save(RobotCommandOutbox.builder().commandId(commandId).robotId(session.getRobotId()).jobId(job.getJobId()).jobStepId(step.getJobStepId())
-                .operationKey(step.getOperationKey()).navigationProfileHash(profileHash).aiProfileSnapshotJson(aiProfile).payloadJson(command).expiresAt(expiresAt).state("PUBLISHING").sendAttempts(1).lastPublishAt(now).createdAt(now).build());
-        // All scope, profile, rollout, robot and TTL checks above are held by
-        // this transaction. This commit is the first publication-attempt boundary;
-        // send its immutable snapshot AFTER commit, rechecking battery and stop
-        // authority if intent changed while it waited in the receipt queue.
-        // Replays/retries still use plans.command.
+                .operationKey(step.getOperationKey()).navigationProfileHash(profileHash).aiProfileSnapshotJson(aiProfile)
+                .payloadJson(command).expiresAt(expiresAt).state(resumedMove?"PENDING":"PUBLISHING")
+                .sendAttempts(resumedMove?0:1).lastPublishAt(resumedMove?null:now).createdAt(now).build());
         updates.publishEvent(new MqttDurablePublisher.CommandQueued(commandId,
-            new MqttPublicationPlans.Publication(commandId,session.getRobotId(),session.getTransportSessionId(),command.deepCopy())));
+            resumedMove?null:new MqttPublicationPlans.Publication(commandId,session.getRobotId(),session.getTransportSessionId(),command.deepCopy())));
     }
 
     private boolean hasCapability(com.fasterxml.jackson.databind.JsonNode hello,String expected) {

@@ -43,7 +43,7 @@ public class MqttPublicationPlans {
         entityManager.refresh(command,jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
         if(!"EXECUTE_STEP".equals(command.getCommandType()) || !"PUBLISHING".equals(command.getState())
                 || command.getSendAttempts()!=1 || !snapshot.robotId().equals(command.getRobotId())
-                || !snapshot.payload().equals(command.getPayloadJson()) || !command.getExpiresAt().isAfter(clock.instant()))return null;
+                || !samePreparedPayload(snapshot.payload(),command.getPayloadJson()) || !command.getExpiresAt().isAfter(clock.instant()))return null;
         JobStep action=steps.findById(command.getJobStepId()).orElseThrow();boolean cleanup=action.isMappingCleanup();
         if(job.getStatus()!=JobStatus.RUNNING && !(cleanup && job.getStatus()==JobStatus.CANCELLED && job.stopOutstanding()))return null;
         if(!cleanup && (job.getCancelRequestedAt()!=null || action.getInterruptionReason()!=null
@@ -51,6 +51,15 @@ public class MqttPublicationPlans {
         var battery=batteryPolicy==null?null:batteryPolicy.getIfAvailable();
         if(!cleanup && battery!=null && battery.publicationBlocked(job))return null;
         return snapshot;
+    }
+
+    private static boolean samePreparedPayload(JsonNode snapshot,JsonNode stored) {
+        // JSON persistence can reload a small long (e.g. initialization_revision) as an int.
+        return snapshot.equals((before,after)->{
+            if(before.isIntegralNumber() && after.isIntegralNumber())
+                return before.bigIntegerValue().compareTo(after.bigIntegerValue());
+            return before.equals(after)?0:1;
+        },stored);
     }
     @Transactional(propagation=org.springframework.transaction.annotation.Propagation.REQUIRES_NEW,isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public Publication command(UUID id) {

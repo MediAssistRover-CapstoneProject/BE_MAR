@@ -74,8 +74,10 @@ public class SosResponseRouteService {
         FacilityMap map = incident.getMap();
         if (map == null) return unavailable(null, null, "MAP_MISSING");
         Destination destination = destination(incident, map);
-        if (destination == null) return unavailable(map, null,
-                incident.isSuspectedFall() ? "FALL_VIEWPOINT_UNAVAILABLE" : "SOS_POSITION_MISSING");
+        if (incident.isSuspectedFall() && (destination == null || destination.patient() == null))
+            return response("UNAVAILABLE", "PATIENT_LOCATION_UNAVAILABLE", map, null, null, List.of(), null,
+                    null, destination, null);
+        if (destination == null) return unavailable(map, null, "SOS_POSITION_MISSING");
         String roomSetting = settings.getString(SosResponderRouting.MONITORING_ROOM_SETTING, "").trim();
         if (roomSetting.isEmpty()) return unavailable(map, destination, "MONITORING_ROOM_MISSING");
         UUID roomId;

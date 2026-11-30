@@ -138,6 +138,13 @@ public class JobSuspensionService {
         RobotMqttSession link=sessions.findById(robot.getRobotId()).orElse(null);
         if(link==null || !registry.fresh(link) || link.getHeartbeatJson()==null || !"IDLE".equals(link.getHeartbeatJson().path("status").asText())
                 || !link.getHeartbeatJson().path("activeJobStepId").isNull())return "MQTT_ROBOT_NOT_READY";
+        // A heartbeat from the observation window may show no active MOVE.
+        // Require Pi to report idle again after BE has released the fall hold.
+        var lastFallRelease=holds.findByJobJobIdOrderByCreatedAt(job.getJobId()).stream()
+                .filter(hold->com.mediassistrover.backend.ai.FallObservationService.SOURCE.equals(hold.getSource()))
+                .map(hold->hold.getReleasedAt()).filter(Objects::nonNull).max(Instant::compareTo);
+        if(lastFallRelease.isPresent() && (link.getLastHeartbeatAt()==null
+                || !link.getLastHeartbeatAt().isAfter(lastFallRelease.get())))return "WAIT_POST_OBSERVATION_HEARTBEAT";
         if(job.getMap()==null || robot.getCurrentMap()==null || job.getMap().getStatus()!=MapStatus.ACTIVE
                 || !job.getMap().getMapId().equals(robot.getCurrentMap().getMapId())
                 || !Objects.equals(job.getSuspendedMapAssetHash(),job.getMap().getAssetHash())

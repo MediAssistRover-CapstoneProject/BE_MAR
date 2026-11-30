@@ -7,7 +7,7 @@ const manualCatalog=RobotDataCatalog.create({getToken:()=>accessToken});
 let manualCatalogEpoch=0,manualCatalogLoading=false,manualIncidents=[];
 let connectionGeneration=0;
 let patrolAlertsPending=false,fallAlertsPending=false;
-let fallIncident=null,reviewPending=false,fallRouteBasis=null;
+let fallIncident=null,reviewPending=false,fallPatientLocated=null;
 let aiOverlay=null,overlaySequence=0,overlayAt=0;
 // Sender and viewer clocks need not agree. Expire optional drawing only by
 // elapsed time since this browser received the latest authenticated packet.
@@ -153,17 +153,16 @@ function reviewButtons(){
   const handling=fallIncident?.status==='IN_PROGRESS';
   $('confirmFall').disabled=reviewPending||connecting||!fallReviewVideo();
   $('confirmFall').hidden=!pending;
-  $('showResponseRoute').hidden=!handling;
+  $('showResponseRoute').hidden=!handling||fallPatientLocated===false;
   $('showResponseRoute').disabled=reviewPending;
-  $('showResponseRoute').textContent=fallRouteBasis==='ROBOT_VIEWPOINT'
-    ?'Xem tuyến tham chiếu tới robot lúc quan sát':'Tải đường tới vị trí người';
+  $('showResponseRoute').textContent='Tải đường tới vị trí người';
   $('fallResolution').hidden=!pending&&!handling;
   $('resolveFall').hidden=!handling;
   $('dismissFall').hidden=!pending;
   $('resolveFall').disabled=$('dismissFall').disabled=reviewPending||!$('fallResolutionNote').value.trim();
 }
 function clearReview(){
-  fallIncident=null;fallRouteBasis=null;
+  fallIncident=null;fallPatientLocated=null;
   $('fallReview').hidden=true;
   $('responseMap').hidden=true;
   $('fallResolutionNote').value='';
@@ -185,14 +184,15 @@ async function loadReview(session){
   selectFall(incident);
   await drawResponseRoute(incident);
 }
-async function drawResponseRoute(incident,allowObservationRoute=false){
+async function drawResponseRoute(incident){
   const kind=incident.status==='IN_PROGRESS'?'response-route':'location';
   const route=await api('/api/v1/emergency-incidents/'+incident.incidentId+'/'+kind);
   if(fallIncident!==incident)return;
-  fallRouteBasis=route.destinationBasis;reviewButtons();
-  const observationOnly=route.destinationBasis==='ROBOT_VIEWPOINT'&&!route.patientLocation;
-  const referenceRoute=observationOnly&&allowObservationRoute&&route.status==='FOUND';
+  fallPatientLocated=!!route.patientLocation;reviewButtons();
+  const hasPatientRoute=fallPatientLocated&&route.status==='FOUND'&&['PATIENT_RGBD','PATIENT_RGBD_NEARBY_WALKABLE'].includes(route.destinationBasis);
+  const observationOnly=!fallPatientLocated&&!!route.robotObservationLocation;
   const routeIssue=route.reason==='ORIGIN_ENDPOINT_MISSING_ON_MAP'?'Phòng SOS cần một điểm xuất phát trên bản đồ này.'
+    :route.reason==='PATIENT_LOCATION_UNAVAILABLE'?'Chưa xác định được vị trí người bằng camera chiều sâu.'
     :route.reason==='FALL_VIEWPOINT_UNAVAILABLE'?'Chưa có tọa độ RGB-D hoặc pose hợp lệ tại lúc phát hiện.'
     :route.reason||'';
   if(route.status!=='FOUND'&&(!route.mapId||!route.patientLocation&&!route.robotObservationLocation)){
@@ -214,18 +214,14 @@ async function drawResponseRoute(incident,allowObservationRoute=false){
     if(bitmap.width!==meta.width_px||bitmap.height!==meta.height_px)throw Error('Kích thước ảnh không khớp bản đồ.');
     const canvas=$('responseMap');canvas.width=bitmap.width;canvas.height=bitmap.height;
     const ctx=canvas.getContext('2d');ctx.drawImage(bitmap,0,0);
-    // A saved robot viewpoint is not the person's position. Show its reference
-    // route only after the staff explicitly requests it using the labelled button.
-    const points=(!observationOnly||referenceRoute?route.points:[])
+    const points=(hasPatientRoute?route.points:[])
       .map(p=>window.SavedMapNavigation.mapToPixel(mapGeometry,p.xCm/100,p.yCm/100));
     if(points.length>1){
-      ctx.lineWidth=2;ctx.strokeStyle=referenceRoute?'#d87800':'#065fd4';ctx.lineJoin='round';
-      ctx.setLineDash(referenceRoute?[6,4]:[]);ctx.beginPath();
+      ctx.lineWidth=2;ctx.strokeStyle='#065fd4';ctx.lineJoin='round';ctx.beginPath();
       points.forEach(({u,v},i)=>i?ctx.lineTo(u,v):ctx.moveTo(u,v));ctx.stroke();
-      ctx.setLineDash([]);
     }
     const nearby=route.destinationBasis==='PATIENT_RGBD_NEARBY_WALKABLE';
-    const markers=[[observationOnly&&!referenceRoute?null:route.origin,'#065fd4'],[nearby?route.destination:null,'#065fd4'],
+    const markers=[[hasPatientRoute?route.origin:null,'#065fd4'],[hasPatientRoute&&nearby?route.destination:null,'#065fd4'],
       [route.robotObservationLocation,'#d87800'],[route.patientLocation,'#af1717']];
     for(const [position,color] of markers){
       if(!position)continue;
@@ -234,18 +230,15 @@ async function drawResponseRoute(incident,allowObservationRoute=false){
     }
     canvas.hidden=false;
     canvas.setAttribute('aria-label',observationOnly
-      ?referenceRoute?'Tuyến tham chiếu tới robot lúc quan sát; chưa xác định vị trí người':'Vị trí robot lúc quan sát; chưa xác định vị trí người'
+      ?'Vị trí robot lúc quan sát'
       :'Vị trí người từ RGB-D và đường đi từ phòng SOS');
-    const target=nearby||route.destinationBasis==='PATIENT_RGBD_STANDOFF'?'ô đi bộ gần người (xanh dương)'
-      :route.patientLocation?'người nghi té ngã (đỏ)':'vị trí robot lúc quan sát (cam)';
-    let summary=route.status==='FOUND'?'Phòng SOS (xanh dương) → '+target+' · '+(route.distanceCm/100).toFixed(1)+' m'
+    const target=nearby?'ô đi bộ gần người (xanh dương)'
+      :'người nghi té ngã (đỏ)';
+    let summary=hasPatientRoute?'Phòng SOS (xanh dương) → '+target+' · '+(route.distanceCm/100).toFixed(1)+' m'
       :route.status==='PREVIEW'?'Vị trí đã ghi nhận · Xác nhận qua camera để vẽ đường đi bộ.'
       :'Đã đánh dấu vị trí. Chưa có đường đi · '+routeIssue;
     if(observationOnly){
       summary='Chưa xác định vị trí người. Điểm cam là robot lúc quan sát.';
-      if(referenceRoute)summary+=' Tuyến nét đứt cam chỉ tham chiếu từ phòng SOS tới robot lúc quan sát · '+(route.distanceCm/100).toFixed(1)+' m.';
-      else if(route.status==='FOUND')summary+=' Bấm “Xem tuyến tham chiếu tới robot lúc quan sát” nếu cần.';
-      else if(routeIssue)summary+=' '+routeIssue;
     }
     if(route.patientLocation){
       summary+=' · Vị trí người (đỏ)';
@@ -265,7 +258,7 @@ async function reviewOperation(confirm){
       if(fallIncident?.incidentId!==incident.incidentId)return;
       selectFall(verified);
     }
-    await drawResponseRoute(fallIncident,!confirm&&fallRouteBasis==='ROBOT_VIEWPOINT');
+    await drawResponseRoute(fallIncident);
   }catch(error){if(fallIncident?.incidentId===incident.incidentId)$('routeStatus').textContent=error.message;}
   finally{reviewPending=false;reviewButtons();}
 }

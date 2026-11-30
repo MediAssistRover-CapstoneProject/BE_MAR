@@ -93,6 +93,32 @@ class PatrolInterruptionTest {
         reconciler.reconcileOne(job.getJobId());
         verify(suspensions,never()).request(any(),eq("MEDIA"),any());
     }
+
+    @Test void patrolRequiresFreshIdleHeartbeatAfterFallObservationRelease() {
+        var service=mock(JobSuspensionService.class,CALLS_REAL_METHODS);
+        var commands=mock(RobotCommandOutboxRepository.class);
+        var sessions=mock(RobotMqttSessionRepository.class);
+        var registry=mock(com.mediassistrover.backend.mqtt.MqttSessionRegistry.class);
+        Map.of("holds",holds,"voices",voice,"media",media,"incidents",incidents,"alerts",alerts,
+                "jobs",jobs,"commands",commands,"sessions",sessions,"registry",registry)
+                .forEach((name,value)->org.springframework.test.util.ReflectionTestUtils.setField(service,name,value));
+        job.setWorkflow(Workflow.builder().serviceType("PATROL").build());
+        job.setBeOrchestrated(true);job.setSchemaVersion(3);job.setResumeRequested(true);
+        robot.setStatus(RobotStatus.IDLE);
+        var release=Instant.parse("2026-11-30T12:00:00Z");
+        var observation=hold(com.mediassistrover.backend.ai.FallObservationService.SOURCE,UUID.randomUUID());
+        observation.setReleasedAt(release);
+        when(holds.findByJobJobIdOrderByCreatedAt(job.getJobId())).thenReturn(List.of(observation));
+        var heartbeat=new RobotMqttSession();
+        heartbeat.setHeartbeatJson(new com.mediassistrover.backend.mqtt.MqttWire().object()
+                .put("status","IDLE").putNull("activeJobStepId"));
+        when(sessions.findById(robot.getRobotId())).thenReturn(Optional.of(heartbeat));
+        when(registry.fresh(heartbeat)).thenReturn(true);
+        heartbeat.setLastHeartbeatAt(release.minusMillis(1));
+        assertEquals("WAIT_POST_OBSERVATION_HEARTBEAT",service.resumeBlockReason(job));
+        heartbeat.setLastHeartbeatAt(release.plusMillis(1));
+        assertEquals("PATROL_MAP_CHANGED",service.resumeBlockReason(job));
+    }
     @Test void schedulerOnlyReadsDetachedIdentifiersBeforeItsTransaction(){
         Job detached=mock(Job.class);when(detached.getJobId()).thenReturn(job.getJobId());
         when(jobs.findByBeOrchestratedTrueAndStatus(any(),any())).thenReturn(new PageImpl<>(List.of(detached)));

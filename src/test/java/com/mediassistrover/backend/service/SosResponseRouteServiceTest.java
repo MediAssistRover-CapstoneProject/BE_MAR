@@ -61,8 +61,11 @@ class SosResponseRouteServiceTest {
         assertThrows(BusinessRuleException.class, () -> service.route(incident.getIncidentId(), null));
         incident.setStatus(EmergencyIncidentStatus.IN_PROGRESS);
         var fallRoute = service.route(incident.getIncidentId(), null);
-        assertEquals("FOUND", fallRoute.status());
-        assertEquals("ROBOT_VIEWPOINT", fallRoute.destinationBasis());
+        assertEquals("UNAVAILABLE", fallRoute.status());
+        assertEquals("PATIENT_LOCATION_UNAVAILABLE", fallRoute.reason());
+        assertNull(fallRoute.destination());
+        assertTrue(fallRoute.points().isEmpty());
+        assertNotNull(fallRoute.robotObservationLocation());
         assertEquals(observedAt, fallRoute.destinationCapturedAt());
 
         // Continuous observations can carry a verified robot viewpoint without patient coordinates.
@@ -71,13 +74,14 @@ class SosResponseRouteServiceTest {
         incident.setXM(null);
         incident.setYM(null);
         var observedRoute = service.route(incident.getIncidentId(), null);
-        assertEquals("FOUND", observedRoute.status());
-        assertEquals("ROBOT_VIEWPOINT", observedRoute.destinationBasis());
-        assertEquals(observedRoute.robotObservationLocation(), observedRoute.destination());
+        assertEquals("UNAVAILABLE", observedRoute.status());
+        assertEquals("PATIENT_LOCATION_UNAVAILABLE", observedRoute.reason());
+        assertNotNull(observedRoute.robotObservationLocation());
+        assertNull(observedRoute.destination());
         assertNull(observedRoute.patientLocation());
 
         viewpoint.put("captured_at", observedAt.minusSeconds(5).toString());
-        assertEquals("FALL_VIEWPOINT_UNAVAILABLE", service.route(incident.getIncidentId(), null).reason());
+        assertNull(service.route(incident.getIncidentId(), null).robotObservationLocation());
         viewpoint.put("captured_at", observedAt.toString()).put("map_asset_hash", "changed");
         assertNull(service.route(incident.getIncidentId(), null).destination());
         viewpoint.remove("map_asset_hash");
