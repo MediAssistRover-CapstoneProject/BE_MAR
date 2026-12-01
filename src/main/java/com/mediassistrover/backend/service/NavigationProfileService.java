@@ -165,6 +165,15 @@ public class NavigationProfileService {
                 && params.path("map_id").asText().equals(ack.getMapId().toString())
                 && manifest.profile().path("endpoints").has(params.path("endpoint_id").asText())?manifest.profileHash():null;
     }
+    /** The profile digest includes the seed revision; compare the route catalog at the original revision. */
+    public boolean sameRouteAfterReseed(Robot robot, JsonNode context, String stoppedProfileHash, String currentProfileHash) {
+        if (currentProfileHash.equals(stoppedProfileHash)) return true;
+        ObjectNode profile = snapshot(robot).profile().deepCopy();
+        long originalRevision = context.path("initialization_revision").asLong(-1);
+        if (originalRevision <= 0 || originalRevision >= profile.path("initialization_revision").asLong(-1)) return false;
+        profile.put("initialization_revision", originalRevision);
+        return wire.canonicalHash(profile).equals(stoppedProfileHash);
+    }
     public boolean publicationReady(Robot robot,RobotMqttSession session,RobotCommandOutbox command) {
         return publicationCompatible(robot,session,command) && navigationSessions.localized(robot.getRobotId(),session);
     }

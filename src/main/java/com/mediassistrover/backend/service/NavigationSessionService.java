@@ -26,6 +26,7 @@ public class NavigationSessionService {
     private final RobotMqttSessionRepository links;
     private final RobotNavigationProfileRepository profiles;
     private final JobRepository jobs;
+    private final RobotCommandOutboxRepository commands;
     private final EndpointRepository endpoints;
     private final MapBundleService bundles;
     private final MqttWire wire;
@@ -75,7 +76,12 @@ public class NavigationSessionService {
     }
     @Transactional
     public ObjectNode initialize(UUID robotId,Initialize request){
-        idle(robotId);var row=required(robotId,request.sessionId());
+        var held = jobs.lockRobotJobs(robotId, HELD);
+        var robot = robot(robotId);
+        var row = required(robotId, request.sessionId());
+        var link = links.findById(robotId).orElse(null);
+        boolean stoppedRetry = "SEED".equals(request.mode()) && canReseedStoppedMove(row, link, held);
+        if (!stoppedRetry) requireIdle(robot, held);
         if("SEED".equals(request.mode())) {
             if(request.xM()==null||request.yM()==null||request.yawRad()==null||!Double.isFinite(request.xM())||!Double.isFinite(request.yM())
                     ||!Double.isFinite(request.yawRad())||Math.abs(request.yawRad())>Math.PI)throw new BusinessRuleException("SEED requires finite xM/yM and yawRad within +/-pi");
@@ -261,6 +267,43 @@ public class NavigationSessionService {
     }
     public boolean commandMatches(UUID robotId,JsonNode context){var row=current(robotId);
         return row==null?context==null||context.isMissingNode()||context.isNull():matches(row,context)&&context.path("initialization_revision").asLong(-1)==row.getInitializationRevision();}
+    /** Only stopped MOVE retries can survive an operator seed in the same session and map. */
+    public boolean matchesStoppedRetry(UUID robotId, JsonNode context) {
+        if (context == null || !context.isObject()) return false;
+        var row = current(robotId);
+        long revision = context.path("initialization_revision").asLong(-1);
+        return row != null && matches(row, context) && revision > 0 && revision <= row.getInitializationRevision();
+    }
+
+    private boolean canReseedStoppedMove(RobotNavigationSession row, RobotMqttSession link, List<Job> held) {
+        if (link == null || link.isClosed() || !link.isHandshakeAcked()
+                || link.getLastHeartbeatAt() == null || !link.getLastHeartbeatAt().isAfter(Instant.now(clock).minusSeconds(5))
+                || link.getHeartbeatJson() == null || !peer(row.getRobotId(), link)) return false;
+        var heartbeat = link.getHeartbeatJson();
+        var speed = heartbeat.path("telemetry").path("odom_speed");
+        if (!"IDLE".equals(heartbeat.path("status").asText()) || !heartbeat.path("activeJobStepId").isNull()
+                || speed.path("age_sec").asDouble(99) > .5 || Math.abs(speed.path("value").asDouble(99)) > .02) return false;
+
+        var owners = held.stream().filter(job -> !JobOccupancyPolicy.unstartedPatrolIntent(job)).toList();
+        if (owners.size() != 1) return false;
+        var job = owners.getFirst();
+        var step = job.getSelectedJobStep();
+        if (job.getStatus() != JobStatus.RUNNING || !WorkflowOrchestratorService.WAIT_LOCALIZATION.equals(job.getErrorCode())
+                || job.getCancelRequestedAt() != null || job.stopOutstanding() || job.getMap() == null
+                || !job.getMap().getMapId().equals(row.getMap().getMapId())
+                || step == null || step.getStatus() != JobStepStatus.FAILED || !"MOVE".equals(step.getStepTypeSnapshot())) return false;
+
+        return commands.findByJobStepId(step.getJobStepId()).filter(command -> command.getSendAttempts() > 0
+                && "COMPLETED".equals(command.getState()) && Boolean.TRUE.equals(command.getPhysicalStopConfirmed())
+                && job.getJobId().equals(command.getJobId()) && row.getRobotId().equals(command.getRobotId())
+                && step.getOperationKey().equals(command.getOperationKey())
+                && link.getTransportSessionId().toString().equals(command.getPayloadJson().path("transportSessionId").asText())
+                && matchesStoppedRetry(row.getRobotId(), command.getPayloadJson().path("navigationContext")))
+                .filter(command -> commands.findByRobotIdAndStateIn(row.getRobotId(),
+                        List.of("PENDING", "PUBLISHING", "PUBLISHED", "ACKNOWLEDGED", "STARTED", "RECOVERY_REQUIRED")).isEmpty())
+                .isPresent();
+    }
+
     private ObjectNode describe(RobotNavigationSession row){
         Instant now=Instant.now(clock);var link=links.findById(row.getRobotId()).orElse(null);
         boolean fresh=link!=null&&!link.isClosed()&&link.getLastHeartbeatAt()!=null&&link.getLastHeartbeatAt().isAfter(now.minusSeconds(5));
@@ -271,11 +314,22 @@ public class NavigationSessionService {
         out.putObject("initialization").put("mode",row.getInitializationMode()).put("revision",row.getInitializationRevision())
                 .set("pose",row.getInitialPoseJson()==null?wire.object().nullNode():row.getInitialPoseJson());
         if(fresh&&peer(row.getRobotId(),link))out.set("localization",link.getHeartbeatJson().path("telemetry").path("localization"));
+        if ("LOCALIZING".equals(state)) {
+            var held = jobs.findByRobotRobotIdAndStatusIn(row.getRobotId(), HELD);
+            if (canReseedStoppedMove(row, link, held)) out.put("canReseedStoppedMove", true);
+        }
         return out;
     }
     private RobotNavigationSession required(UUID robotId,UUID id){var row=current(robotId);if(row==null||!row.getSessionId().equals(id))throw new BusinessRuleException("NAVIGATION_SESSION_CLOSED_OR_CHANGED");return row;}
     private Robot robot(UUID id){return robots.findByIdForUpdate(id).orElseThrow(()->new ResourceNotFoundException("Robot not found"));}
-    private void idle(UUID id){if(jobs.lockRobotJobs(id,HELD).stream().anyMatch(j->!JobOccupancyPolicy.unstartedPatrolIntent(j)))throw new BusinessRuleException("End/cancel the robot's current Job before changing navigation context or initial pose");
-        var robot=robot(id);if(robot.getStatus()==RobotStatus.BUSY)throw new BusinessRuleException("Stop manual movement first");}
+    private void idle(UUID id) {
+        var held = jobs.lockRobotJobs(id, HELD);
+        requireIdle(robot(id), held);
+    }
+    private void requireIdle(Robot robot, List<Job> held) {
+        if (held.stream().anyMatch(j -> !JobOccupancyPolicy.unstartedPatrolIntent(j)))
+            throw new BusinessRuleException("End/cancel the robot's current Job before changing navigation context or initial pose");
+        if (robot.getStatus() == RobotStatus.BUSY) throw new BusinessRuleException("Stop manual movement first");
+    }
     private void requireDevice(DevicePrincipal p){if(p==null)throw new org.springframework.security.access.AccessDeniedException("DEVICE identity required");var r=robots.findById(p.robotId()).orElseThrow();if(r.getDeviceTokenVersion()!=p.tokenVersion()||!r.getRobotCode().equals(p.robotCode())||p.expiresAt()==null||!p.expiresAt().isAfter(Instant.now(clock)))throw new org.springframework.security.access.AccessDeniedException("Current DEVICE token required");}
 }

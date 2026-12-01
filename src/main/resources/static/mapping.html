@@ -426,7 +426,7 @@ function setWorkflowField(field,id,label){
 $('prepareMapping').onclick=async()=>{const b=$('prepareMapping');b.disabled=true;try{await prepareWorkflow('mapping-workflow.json','WF_MAPPING','workflow');refreshConnectionData();notice('Workflow quét và lưu đã sẵn sàng.')}catch(e){notice(e.message)}finally{b.disabled=false}};
 $('prepareVoiceNavigation').onclick=async()=>{const b=$('prepareVoiceNavigation');b.disabled=true;try{await prepareWorkflow('voice-navigation-workflow.json','WF_VOICE_ENDPOINT_V1','voiceNavigationWorkflow',true);notice('Workflow voice đã sẵn sàng. Robot mời đi theo trước khi MOVE và báo khi đã tới nơi.')}catch(e){notice(e.message)}finally{b.disabled=false}};
 </script>
-<script src="/map-navigation.js?v=20261124-room-endpoints"></script>
+<script src="/map-navigation.js?v=20261201-stopped-reseed"></script>
 <script>
 autoMapping=MappingAutonomy.mount({
   context:()=>({job,session,mapping,busy,jogActive:jog.active}),buttons,
@@ -438,7 +438,7 @@ autoMapping=MappingAutonomy.mount({
 </script>
 <script src="/robot-test-workflow.js?v=20261117-speed"></script>
 <script src="/published-workflow-runner.js?v=20261126-blocked-checkpoint"></script>
-<script src="/patrol-workflow-builder.js?v=20261125-patrol-templates"></script>
+<script src="/patrol-workflow-builder.js?v=20261201-patrol-v4"></script>
 <script src="/endpoint-group-editor.js?v=20261127-single-fallback"></script>
 <script>
 let workflowRunner,publishedRunner,patrolBuilder,savedMapNavigation;

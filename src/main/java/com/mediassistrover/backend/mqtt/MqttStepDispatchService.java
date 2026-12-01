@@ -17,7 +17,8 @@ import java.util.*;
 public class MqttStepDispatchService {
     public enum LocalizationContinuation { UNAVAILABLE, WAIT, READY }
     private static final Set<String> LOCALIZATION_WAIT_ERRORS = Set.of(
-            "LOCALIZATION_RECOVERY_TIMEOUT", "LOCALIZATION_RECOVERY_EXHAUSTED");
+            "LOCALIZATION_RECOVERY_TIMEOUT", "LOCALIZATION_RECOVERY_EXHAUSTED",
+            "LOCALIZATION_LOST", "LOCALIZATION_LOST_AT_GOAL");
     @org.springframework.beans.factory.annotation.Value("${app.workflow.localization-retry-wait-sec:45}")
     private int localizationRetryWaitSec=45;
     private final MqttProperties properties;
@@ -64,7 +65,7 @@ public class MqttStepDispatchService {
                 || !robot.getRobotId().equals(previous.getRobotId()) || previous.getNavigationProfileHash()==null)
             return LocalizationContinuation.UNAVAILABLE;
         var context=previous.getPayloadJson().path("navigationContext");
-        if(!context.isObject() || !navigationSessions.commandMatches(robot.getRobotId(),context))
+        if(!context.isObject() || !navigationSessions.matchesStoppedRetry(robot.getRobotId(),context))
             return LocalizationContinuation.UNAVAILABLE;
         var receipt=step.getErrorDetailsJson();
         if(receipt!=null && "SENSORS_NOT_READY".equals(receipt.path("details").path("causeCode").asText())
@@ -89,7 +90,7 @@ public class MqttStepDispatchService {
             return LocalizationContinuation.WAIT;
         var profile=navigationProfiles.ready(robot,session,step.getResolvedInputsJson());
         if(profile==null)return LocalizationContinuation.WAIT;
-        return profile.equals(previous.getNavigationProfileHash()) ? LocalizationContinuation.READY
+        return navigationProfiles.sameRouteAfterReseed(robot, context, previous.getNavigationProfileHash(), profile) ? LocalizationContinuation.READY
                 : LocalizationContinuation.UNAVAILABLE;
     }
 
@@ -177,8 +178,10 @@ public class MqttStepDispatchService {
             if(step.getResumedFromJobStepId()!=null && jobSteps!=null && jobSteps.findById(step.getResumedFromJobStepId())
                     .filter(JobSuspensionService::stoppedForLocalizationRetry).isPresent()) {
                 var original=commands.findByJobStepId(step.getResumedFromJobStepId()).orElseThrow();
-                if(!profileHash.equals(original.getNavigationProfileHash())
-                            || !navigationSessions.commandMatches(session.getRobotId(),original.getPayloadJson().path("navigationContext"))
+                var originalContext = original.getPayloadJson().path("navigationContext");
+                if(!"COMPLETED".equals(original.getState()) || !Boolean.TRUE.equals(original.getPhysicalStopConfirmed())
+                            || !navigationSessions.matchesStoppedRetry(session.getRobotId(), originalContext)
+                            || !navigationProfiles.sameRouteAfterReseed(job.getRobot(), originalContext, original.getNavigationProfileHash(), profileHash)
                             || !session.getTransportSessionId().toString().equals(original.getPayloadJson().path("transportSessionId").asText())
                             || !step.getResolvedInputsJson().equals(original.getPayloadJson().path("step").path("params")))
                     throw new BusinessRuleException("Localization retry differs from the stopped MOVE");
@@ -187,6 +190,10 @@ public class MqttStepDispatchService {
         if (!commands.findByRobotIdAndStateIn(session.getRobotId(),List.of("PENDING","PUBLISHING","PUBLISHED","ACKNOWLEDGED","STARTED","RECOVERY_REQUIRED")).isEmpty())
             throw new BusinessRuleException("Robot already has an unresolved Pi command");
         ObjectNode params=((ObjectNode)step.getResolvedInputsJson()).deepCopy();
+        if ("EXECUTE_SENSING".equals(step.getStepTypeSnapshot()) && "PATROL_FALL".equals(params.path("sensing_type").asText())
+                && params.path("window_sec").asDouble(3) < 3
+                && !hasCapability(session.getHelloJson(), "patrol-fall-short-v1"))
+            throw new BusinessRuleException("Short patrol observation requires an updated Pi with continuous fall monitoring");
         if(params.has("path_search") && !hasCapability(session.getHelloJson(),"group-path-budget-v1"))
             throw new BusinessRuleException("Grouped path-search policy requires Pi group-path-budget-v1 capability");
         // Metadata permitted in BE templates is never sent as GPIO/authorization or unrelated business data.

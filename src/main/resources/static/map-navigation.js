@@ -251,6 +251,7 @@
     function selected() { return state.endpoints.find(e => e.endpointId === $('navEndpoints').value); }
     function pose() { return state.meta ? currentNavigationPose(state.snapshot,state.meta,performance.now()-state.receivedAt,
       state.livePose?.value,performance.now()-(state.livePose?.at||0)) : null; }
+    const canReseed = () => state.snapshot?.navigationSession?.canReseedStoppedMove === true;
     function controls() {
       const loaded = !!state.meta && $('navMapId').value.trim() === state.meta.map_id;
       const locked = state.busy || !!active();
@@ -272,9 +273,10 @@
         !loaded?'Tải map để mở phiên.':open?'Phiên đang mở; dùng lệnh Pi bên dưới.':
         state.meta?.navigation_reload_safe===false?'Map cần sửa ô xám trước khi mở phiên.':
         state.map?.status!=='ACTIVE'?'Kích hoạt map trước khi mở phiên.':'Có thể mở phiên mới; phiên cũ đã đóng hoặc chưa có phiên.';
-      $('navSendSeed').disabled=locked||!open||!state.seed;
+      const seedLocked=state.busy || (active() && !canReseed());
+      $('navSendSeed').disabled=seedLocked||!open||!state.seed;
       $('navGlobal').disabled=locked||!open;
-      for(const id of ['navSeedMode','navSeedX','navSeedY','navSeedYaw'])$(id).disabled=!loaded||locked;
+      for(const id of ['navSeedMode','navSeedX','navSeedY','navSeedYaw'])$(id).disabled=!loaded||seedLocked;
       for (const id of ['navNewPoint', 'navEndpoints', 'navPointCode', 'navPointName', 'navX', 'navY', 'navYaw']) $(id).disabled = !loaded || locked;
       $('navSavePoint').disabled = !loaded || locked || !state.draft;
       $('navDeletePoint').disabled = !loaded || locked || !selected()?.active;
@@ -706,9 +708,9 @@
         state.follow=false;state.pan={x:event.clientX,y:event.clientY,center:{...state.camera.center}};
         canvas.setPointerCapture(event.pointerId);draw();return;
       }
-      if (!state.meta || state.busy || active() || event.button !== 0) return;
+      if (!state.meta || state.busy || (active() && !(canReseed() && $('navSeedMode').checked)) || event.button !== 0) return;
       const p = pointer(event); if (p.u < 0 || p.v < 0 || p.u >= state.meta.width_px || p.v >= state.meta.height_px) return;
-      if($('navZoneMode').checked){if(state.zonePoints.length>=256)return;const point=pixelToMap(state.meta,Math.floor(p.u)+.5,Math.floor(p.v)+.5);state.zonePoints=[...state.zonePoints,[point.xM,point.yM]];zoneDraft();return;}
+      if(!active() && $('navZoneMode').checked){if(state.zonePoints.length>=256)return;const point=pixelToMap(state.meta,Math.floor(p.u)+.5,Math.floor(p.v)+.5);state.zonePoints=[...state.zonePoints,[point.xM,point.yM]];zoneDraft();return;}
       if($('navSeedMode').checked){
         const point=pixelToMap(state.meta,Math.floor(p.u)+.5,Math.floor(p.v)+.5);
         $('navSeedX').value=point.xM;$('navSeedY').value=point.yM;

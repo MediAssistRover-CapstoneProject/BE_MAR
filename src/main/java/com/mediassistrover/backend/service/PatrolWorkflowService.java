@@ -98,21 +98,24 @@ public class PatrolWorkflowService {
     public record Result(UUID workflowId, UUID mapId, int checkpointCount) { }
 
     public record PrepareTemplate(@Min(3) @Max(11) int checkpointCount) { }
-    public record TemplateResult(UUID workflowId, int checkpointCount, boolean available) { }
+    public record TemplateResult(UUID workflowId, int checkpointCount, boolean available) {
+        public String getWorkflowCode() { return PatrolTemplateDefinition.CODE; }
+    }
 
     @Transactional(readOnly = true)
     public List<TemplateResult> templates(AccountPrincipal actor) {
         requireAdmin(actor);
+        var existing = publishedDynamicTemplate();
         List<TemplateResult> result = new ArrayList<>();
-        for (int count = 3; count <= 11; count++) {
-            var existing = definitions.findFirstByWorkflowCodeIgnoreCaseAndStatusAndAcceptsNewJobsTrueOrderByVersionNoDesc(
-                    PatrolTemplateDefinition.code(count), WorkflowStatus.PUBLISHED).orElse(null);
-            if (existing != null && (!isTemplate(existing) || existing.getDefinitionHash() == null
-                    || existing.getInputUiJson().path("patrol_template").path("version").asInt() != PatrolTemplateDefinition.VERSION
-                    || existing.getInputUiJson().path("patrol_template").path("checkpointCount").asInt() != count)) existing = null;
+        for (int count = PatrolTemplateDefinition.MIN_CHECKPOINTS; count <= PatrolTemplateDefinition.MAX_CHECKPOINTS; count++) {
             result.add(new TemplateResult(existing == null ? null : existing.getWorkflowId(), count, existing != null));
         }
         return result;
+    }
+
+    private Workflow publishedDynamicTemplate() {
+        return definitions.findFirstByWorkflowCodeIgnoreCaseAndStatusAndAcceptsNewJobsTrueOrderByVersionNoDesc(
+                PatrolTemplateDefinition.CODE, WorkflowStatus.PUBLISHED).orElse(null);
     }
 
     @Transactional
@@ -121,16 +124,15 @@ public class PatrolWorkflowService {
         PatrolTemplateDefinition.requireCount(request.checkpointCount());
         // The runtime policy row serializes concurrent preparation before checking the unique code/version.
         rollout.lockForRuntimeCreation();
-        String code = PatrolTemplateDefinition.code(request.checkpointCount());
-        var existing = definitions.findFirstByWorkflowCodeIgnoreCaseAndStatusAndAcceptsNewJobsTrueOrderByVersionNoDesc(
-                code, WorkflowStatus.PUBLISHED).orElse(null);
+        String code = PatrolTemplateDefinition.CODE;
+        var existing = publishedDynamicTemplate();
         if (existing != null) {
             requireTemplateDefinition(existing);
             return new TemplateResult(existing.getWorkflowId(), request.checkpointCount(), true);
         }
         if (definitions.existsByWorkflowCodeIgnoreCaseAndVersionNo(code, 1))
             throw new BusinessRuleException("This patrol template definition is unavailable; restore its published version");
-        var graph = PatrolTemplateDefinition.graph(json, request.checkpointCount(), code);
+        var graph = PatrolTemplateDefinition.graph(json, PatrolTemplateDefinition.MAX_CHECKPOINTS, code);
         UUID id = workflows.createGraph(graph, actor.accountId(), metadata).workflow().workflowId();
         workflows.validate(id, actor.accountId(), metadata);
         workflows.publish(id, actor.accountId(), metadata);
@@ -420,6 +422,8 @@ public class PatrolWorkflowService {
         if (template) {
             validateSchedule(workflow, robot, priority, null, inputs);
             if (!fallCapable(link)) return null;
+            if (PatrolTemplateDefinition.CODE.equals(workflow.getWorkflowCode())
+                    && !hasCapability(link, PatrolTemplateDefinition.SHORT_OBSERVATION_CAPABILITY)) return null;
             for (var checkpoint : templateCheckpoints(inputs)) {
                 requireTemplateCheckpoint(mapId, checkpoint);
                 if (checkpoint.endpointGroupId() == null) {
@@ -505,14 +509,15 @@ public class PatrolWorkflowService {
 
     private void requireTemplateDefinition(Workflow workflow) {
         var metadata = workflow.getInputUiJson() == null ? json.missingNode() : workflow.getInputUiJson().path("patrol_template");
+        int version = metadata.path("version").asInt();
         if (!isTemplate(workflow) || metadata.size() != 2 || !metadata.path("version").isIntegralNumber()
-                || (metadata.path("version").asInt()!=1 && metadata.path("version").asInt()!=2
-                    && metadata.path("version").asInt()!=PatrolTemplateDefinition.VERSION)
+                || version < 1 || version > PatrolTemplateDefinition.VERSION
                 || !metadata.path("checkpointCount").isIntegralNumber())
             throw new BusinessRuleException("Patrol template metadata is invalid");
         int count = metadata.path("checkpointCount").asInt();
         PatrolTemplateDefinition.requireCount(count);
-        int version=metadata.path("version").asInt();
+        if (version == PatrolTemplateDefinition.VERSION && count != PatrolTemplateDefinition.MAX_CHECKPOINTS)
+            throw new BusinessRuleException("Dynamic patrol template must support up to 11 checkpoints");
         if (!PatrolTemplateDefinition.code(count,version).equals(workflow.getWorkflowCode()) || workflow.getSchemaVersion() != 3
                 || workflow.getGraphVersion() != 3 || workflow.getVersionNo() != 1 || workflow.getDefinitionHash() == null)
             throw new BusinessRuleException("Patrol template identity differs from its immutable definition");
@@ -627,9 +632,13 @@ public class PatrolWorkflowService {
     }
 
     public static boolean fallCapable(RobotMqttSession link) {
+        return hasCapability(link, FALL_CAPABILITY);
+    }
+
+    private static boolean hasCapability(RobotMqttSession link, String expected) {
         if (link == null || link.getHelloJson() == null) return false;
         for (JsonNode capability : link.getHelloJson().path("capabilities")) {
-            if (FALL_CAPABILITY.equals(capability.asText())) return true;
+            if (expected.equals(capability.asText())) return true;
         }
         return false;
     }

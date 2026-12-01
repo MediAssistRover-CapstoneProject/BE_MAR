@@ -18,7 +18,7 @@ import java.util.*;
 /** One durable unit of work per transaction; the selected graph edge is the only source of next steps. */
 @Service @RequiredArgsConstructor
 public class WorkflowOrchestratorService {
-    private static final String WAIT_LOCALIZATION = "WAIT_LOCALIZATION";
+    static final String WAIT_LOCALIZATION = "WAIT_LOCALIZATION";
     private final JobRepository jobs;
     private final JobStepRepository steps;
     private final JobTaskRepository tasks;

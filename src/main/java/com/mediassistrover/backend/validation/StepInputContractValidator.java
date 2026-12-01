@@ -1106,12 +1106,10 @@ public class StepInputContractValidator {
                    && !Set.of("CROWD_DENSITY", "RESTRICTED_ZONE", "PATROL_FALL").contains(type))) {
             fail(s, "fall_detection", "requires a boolean on a patrol fall, crowd or restricted-zone sensing step");
         }
-        if (fall != null && fall.asBoolean()) number(s,n,"window_sec",3,30,false,required,template);
+        if (fall != null && fall.asBoolean())
+            number(s,n,"window_sec","PATROL_FALL".equals(type) ? 1.5 : 3,30,false,required,template);
         if ("PATROL_FALL".equals(type)) {
             fields(s,n,Set.of("sensing_type", "window_sec", "fall_detection"));
-            JsonNode window = n.get("window_sec");
-            if (literal(window, template) && !window.isIntegralNumber())
-                fail(s,"window_sec","PATROL_FALL requires an integer");
             if ((required && fall == null || literal(fall, template)) && !n.path("fall_detection").asBoolean())
                 fail(s,"fall_detection","PATROL_FALL requires true");
         }

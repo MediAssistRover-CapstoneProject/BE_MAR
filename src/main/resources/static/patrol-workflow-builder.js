@@ -74,7 +74,7 @@
       #patrolWorkflowBuilder .patrol-point label{margin:0}#patrolWorkflowBuilder .patrol-point small{margin:4px 0}
       @media(max-width:650px){#patrolWorkflowBuilder .patrol-point .fields{grid-template-columns:1fr}}
     </style><h2>Tuần tra theo mẫu 3–11 điểm</h2>
-      <p>Chọn số điểm, bản đồ và điểm đến cho lần chạy. Mỗi điểm đi tới nơi rồi quan sát té ngã 3 giây. Mẫu được dùng lại; đổi tuyến không tạo workflow mới. Số vòng 0 là tuần tra liên tục.</p>
+      <p>Chọn số điểm, bản đồ và điểm đến cho lần chạy. Robot quan sát thêm 1,5 giây tại mỗi điểm. Chọn tuyến mới để dùng lại cùng một mẫu. Số vòng 0 là tuần tra liên tục.</p>
       <p>Theo dõi té ngã khi di chuyển/chờ và người trong vùng cấm hoạt động riêng với lượt quan sát tại điểm. Bật hai tùy chọn khi mở phiên robot trên Desktop; camera, đo khoảng cách và vị trí camera trên map cần sẵn sàng.</p>
       <small id="patrolMonitorStatus" role="status">Mở phiên robot để kiểm tra trạng thái theo dõi liên tục.</small>
       <button id="patrolLoad" type="button">Tải mẫu, bản đồ và điểm đến</button><button id="patrolUseMap" type="button">Dùng map đang mở</button>
@@ -118,7 +118,7 @@
     }
     function monitorStatus(){
       const nav=options.getNavigation?.(),snapshot=nav?.snapshot;
-      if(!snapshot?.mqttConnected||!snapshot.heartbeatFresh||!Number.isFinite(nav.receivedAt)||performance.now()-nav.receivedAt>15000){$('patrolMonitorStatus').textContent='Chưa có xác nhận mới từ robot về theo dõi liên tục. Lượt quan sát 3 giây không tự bật camera AI.';return;}
+      if(!snapshot?.mqttConnected||!snapshot.heartbeatFresh||!Number.isFinite(nav.receivedAt)||performance.now()-nav.receivedAt>15000){$('patrolMonitorStatus').textContent='Chưa có xác nhận mới từ robot về theo dõi liên tục. Kiểm tra chế độ giám sát trên phiên robot.';return;}
       const capabilities=snapshot.robot?.capabilitiesJson;
       $('patrolMonitorStatus').textContent=Array.isArray(capabilities)?'Phiên robot hiện tại: té ngã khi di chuyển/chờ '+(capabilities.includes('continuous-fall-v1')?'đã bật':'chưa bật')+' · vùng cấm khi tuần tra '+(capabilities.includes('continuous-restricted-v1')?'đã bật':'chưa bật')+'. Camera chỉ quan sát người trong khung hình.':'Phiên robot đã kết nối; chưa có thông tin về hai chế độ theo dõi liên tục.';
     }
@@ -139,7 +139,7 @@
         const targetLabel=document.createElement('label'),target=document.createElement('select');targetLabel.append(document.createTextNode(mode.value==='group'?'Nhóm điểm đến':'Endpoint'),target);
         fill(target,mode.value==='group'?groups:state.endpoints,'Chọn '+(mode.value==='group'?'nhóm':'endpoint'),point.endpointGroupId||point.endpointId);mode.disabled=target.disabled=lock;
         mode.onchange=()=>{state.points[index]={mode:mode.value};render();};target.onchange=()=>{state.points[index]=mode.value==='group'?{mode:'group',endpointGroupId:target.value}:{mode:'endpoint',endpointId:target.value};};
-        fields.append(modeLabel,targetLabel);line.append(fields);const help=document.createElement('small');help.textContent=mode.value==='group'?'Robot thử điểm chính, rồi điểm dự phòng khi cần; chỉ quan sát sau khi đã đến nơi.':'Đi tới endpoint → quan sát té ngã 3 giây.';line.append(help);
+        fields.append(modeLabel,targetLabel);line.append(fields);const help=document.createElement('small');help.textContent=mode.value==='group'?'Robot thử điểm chính, rồi điểm dự phòng khi cần; chỉ quan sát sau khi đã đến nơi.':'Đi tới điểm đã chọn rồi quan sát thêm 1,5 giây.';line.append(help);
         for(const [label,delta]of [['↑',-1],['↓',1]]){const button=document.createElement('button');button.type='button';button.textContent=label;button.setAttribute('aria-label',(delta<0?'Đưa lên':'Đưa xuống')+' điểm '+(index+1));button.disabled=lock||index+delta<0||index+delta>=state.points.length;button.onclick=()=>{[state.points[index],state.points[index+delta]]=[state.points[index+delta],state.points[index]];render();};line.append(button);}
         $('patrolPoints').append(line);
       });
@@ -185,8 +185,8 @@
     async function prepare(){
       const checkpointCount=count(),result=await api('/api/v1/admin/patrol-workflows/templates',{checkpointCount});
       if(result?.checkpointCount!==checkpointCount||!result.available||!UUID.test(result.workflowId||''))throw Error('BE chưa trả về mẫu workflow hợp lệ. Tải lại danh sách để kiểm tra.');
-      state.templates=state.templates.filter(row=>row.checkpointCount!==checkpointCount).concat(result);$('patrolJson').textContent=JSON.stringify(result,null,2);
-      say('Mẫu Tuần tra '+checkpointCount+' điểm đã sẵn sàng. Chưa tạo job; bấm Chạy tuần tra để bắt đầu.');return result;
+      state.templates=state.templates.map(row=>({...result,checkpointCount:row.checkpointCount}));$('patrolJson').textContent=JSON.stringify(result,null,2);
+      say('Mẫu tuần tra đã sẵn sàng. Bấm Chạy tuần tra để tạo nhiệm vụ.');return result;
     }
     function requiredTemplate(){const template=selectedTemplate();if(!template)throw Error('Bấm Chuẩn bị mẫu workflow hoặc tải lại mẫu đã có trước.');return template;}
     async function findSchedule(body){
