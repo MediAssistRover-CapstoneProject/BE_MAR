@@ -516,6 +516,18 @@ async function syncWatchedConnectionJob(epoch,observedJob){
 }
 $('loadConnectionData').onclick=refreshConnectionData;
 $('token').addEventListener('change',refreshConnectionData);
+const linkedMappingJob=new URLSearchParams(location.search).get('mappingJobId');
+if(linkedMappingJob&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(linkedMappingJob)){
+  $('job').value=linkedMappingJob;
+  function followLinkedMapping(){
+    if(job||$('job').value!==linkedMappingJob||!$('token').value.trim())return;
+    watch().catch(error=>notice(error.message));
+  }
+  $('token').addEventListener('change',followLinkedMapping);
+  $('loadConnectionData').addEventListener('click',followLinkedMapping);
+  if($('token').value.trim())followLinkedMapping();
+  else notice('Đã chọn nhiệm vụ quét từ Desktop. Dán access token ADMIN để theo dõi bản đồ.');
+}
 $('robot').addEventListener('change',()=>{
   if(mapping||jog.active||workflowRunner?.isActive()||publishedRunner?.isActive()||patrolBuilder?.isActive()){
     $('robot').value=selectedConnectionRobot;notice('Kết thúc hoặc ngừng theo dõi nhiệm vụ hiện tại trước khi đổi robot.');return;

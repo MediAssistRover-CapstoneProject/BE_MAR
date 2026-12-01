@@ -291,6 +291,8 @@ public class JobExecutionServiceImpl implements JobExecutionService {
         return create(workflow,request,schedule,robot,map,priority,input,fireAt,itemKey,false);
     }
     private Job create(Workflow workflow,ServiceRequest request,Schedule schedule,Robot robot,FacilityMap map,int priority,JsonNode input,Instant fireAt,String itemKey,boolean batteryReturn){
+        if (input.path("patrol_mission").asBoolean(false) && !PatrolWorkflowService.isPatrol(workflow))
+            throw new BusinessRuleException("PATROL_WORKFLOW_REQUIRED: submit the complete route as checkpoints on a PATROL workflow");
         if(!batteryReturn && robot!=null && batteryPolicy.getObject().foregroundBlocked(robot.getRobotId()))
             throw new BusinessRuleException("BATTERY_POLICY_ACTIVE: return/recovery must settle before accepting new foreground work");
         if(robot!=null && !readiness.acceptsRobot(workflow,robot))throw new BusinessRuleException("Selected robot does not support this workflow transport; enrolled MQTT robots require schema 3");

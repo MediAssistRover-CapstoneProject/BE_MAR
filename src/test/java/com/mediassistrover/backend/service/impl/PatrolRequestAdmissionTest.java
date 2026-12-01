@@ -16,6 +16,19 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class PatrolRequestAdmissionTest {
+    @Test
+    void patrolFlagCannotCreateAStandaloneNavigationJob() {
+        var service = mock(JobExecutionServiceImpl.class, CALLS_REAL_METHODS);
+        var workflow = Workflow.builder().serviceType("NAVIGATION").schemaVersion(3).build();
+        var inputs = new ObjectMapper().createObjectNode().put("patrol_mission", true);
+
+        var failure = assertThrows(BusinessRuleException.class,
+                () -> ReflectionTestUtils.invokeMethod(service, "create", workflow, null, null,
+                        null, null, 5, inputs, null, null, false));
+
+        assertTrue(failure.getMessage().startsWith("PATROL_WORKFLOW_REQUIRED"));
+    }
+
     @Test void anEmergencyForBusyRobotNeverFallsBackToAnUnrelatedIdleRobot(){
         var service=mock(JobExecutionServiceImpl.class,CALLS_REAL_METHODS);
         var rollout=mock(MqttRolloutService.class);
