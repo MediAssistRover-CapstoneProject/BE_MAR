@@ -85,6 +85,39 @@ class StaffVoiceQueryServiceTest {
         assertTrue(onDuty.answer().contains("1 nhân viên"));
     }
 
+    @Test void locationPhraseIsNotALookupNameButExplicitTrongStillResolves() {
+        StaffProfile trong = doctor("Trọng", AccountStatus.ACTIVE);
+        trong.setJobTitle("Điều dưỡng");
+        when(profiles.findVoiceDirectory()).thenReturn(List.of(trong));
+        var general = "Có nhân viên trong bệnh viện đang trực không?";
+        assertEquals("STAFF_NONE_ON_DUTY", service.answer(general, null).code());
+        assertEquals("STAFF_NONE_ON_DUTY", service.answerForRobot(new StaffVoiceQueryService.Query(
+                general, null, "trong benh vien", StaffVoiceQueryService.StaffIntent.DUTY), UUID.randomUUID()).code());
+        var named = service.answerForRobot(new StaffVoiceQueryService.Query(
+                "Nhân viên Trọng đang trực không?", null, "Trọng", StaffVoiceQueryService.StaffIntent.DUTY),
+                UUID.randomUUID());
+        assertEquals("STAFF_OFF_DUTY", named.code());
+        assertEquals("Trọng", named.staffName());
+    }
+
+    @Test void explicitDoctorNavigationRejectsWrongRoleAndRefusal() {
+        StaffProfile thanh = doctor("Thanh", AccountStatus.ACTIVE);
+        thanh.setJobTitle("Điều dưỡng");
+        when(profiles.findVoiceDirectory()).thenReturn(List.of(thanh));
+        UUID robot = UUID.randomUUID();
+        var doctor = service.answerForRobot(new StaffVoiceQueryService.Query(
+                "Bạn có thể đưa tôi tới bác sĩ Thanh không?", null, "Thanh",
+                StaffVoiceQueryService.StaffIntent.NAVIGATE, StaffVoiceQueryService.StaffType.DOCTOR, null), robot);
+        assertEquals("STAFF_ROLE_MISMATCH", doctor.code());
+        assertNull(doctor.endpointId());
+        var refusal = service.answerForRobot(new StaffVoiceQueryService.Query(
+                "Tôi không muốn bạn dẫn đến phòng của nhân viên Thanh.", null, "Thanh",
+                StaffVoiceQueryService.StaffIntent.NAVIGATE), robot);
+        assertEquals("NAVIGATION_NOT_REQUESTED", refusal.code());
+        assertNull(refusal.endpointId());
+        verifyNoInteractions(duty);
+    }
+
     @Test void directoryQuestionsListActiveNamesEvenWithoutCheckins() {
         StaffProfile thanh = doctor("Nguyễn Thanh", AccountStatus.ACTIVE);
         thanh.setJobTitle("Điều dưỡng");
@@ -299,5 +332,44 @@ class StaffVoiceQueryServiceTest {
     @Test void unrelatedLocationQuestionIsLeftForKnowledgeAndNavigation() {
         assertFalse(service.answer("Xe lăn ở đâu?", UUID.randomUUID()).recognized());
         assertFalse(service.answer("Phòng x quang ở đâu?", UUID.randomUUID()).recognized());
+    }
+
+    @Test void staffRosterUsesOnlyARoomOnTheRobotsCurrentMap() {
+        UUID robotId = UUID.randomUUID(), mapId = UUID.randomUUID(), roomId = UUID.randomUUID();
+        UUID foreignRoomId = UUID.randomUUID();
+        RobotNavigationSession session = mock(RobotNavigationSession.class);
+        FacilityMap map = mock(FacilityMap.class);
+        Room room = mock(Room.class);
+        Endpoint endpoint = mock(Endpoint.class);
+        StaffProfile thanh = doctor("Thanh", AccountStatus.ACTIVE);
+        thanh.setJobTitle("Điều dưỡng");
+        StaffProfile trung = doctor("Trung", AccountStatus.ACTIVE);
+        when(sessions.current(robotId)).thenReturn(session);
+        when(session.getMap()).thenReturn(map);
+        when(map.getMapId()).thenReturn(mapId);
+        when(map.getStatus()).thenReturn(MapStatus.ACTIVE);
+        when(maps.findById(mapId)).thenReturn(Optional.of(map));
+        when(room.getRoomId()).thenReturn(roomId);
+        when(room.getRoomName()).thenReturn("Phòng điều dưỡng");
+        when(room.isOperationalOn(map)).thenReturn(true);
+        when(endpoint.isActive()).thenReturn(true);
+        when(endpoint.getRoom()).thenReturn(room);
+        when(endpoints.findByMapMapIdOrderByEndpointCodeAsc(mapId)).thenReturn(List.of(endpoint));
+        when(profiles.findVoiceDirectory()).thenReturn(List.of(thanh, trung));
+        when(duty.list(mapId, roomId)).thenReturn(List.of(checkedIn(thanh, roomId, "Phòng điều dưỡng")));
+        var answer = service.answerForRobot(new StaffVoiceQueryService.Query("Ở đó hiện có ai trực?", null, null,
+                StaffVoiceQueryService.StaffIntent.ROOM_ROSTER, null, roomId), robotId);
+        assertEquals("ROOM_STAFF_ROSTER", answer.code());
+        assertTrue(answer.answer().contains("Thanh"));
+        assertFalse(answer.answer().contains("Trung"));
+        assertEquals("ROOM_STAFF_ROSTER", service.answer("Ở Phòng điều dưỡng hiện có ai đang trực không?", mapId).code());
+        assertEquals("ROOM_STAFF_ROSTER", service.answerForRobot(new StaffVoiceQueryService.Query(
+                "Ở Phòng điều dưỡng hiện có ai đang trực không?", null, null,
+                StaffVoiceQueryService.StaffIntent.ROSTER), robotId).code());
+        var elsewhere = service.answerForRobot(new StaffVoiceQueryService.Query("Ở đó hiện có ai trực?", null, null,
+                StaffVoiceQueryService.StaffIntent.ROOM_ROSTER, null, foreignRoomId), robotId);
+        assertEquals("ROOM_NOT_FOUND", elsewhere.code());
+        verify(duty, never()).list(null, null);
+        verify(duty, never()).list(mapId, foreignRoomId);
     }
 }

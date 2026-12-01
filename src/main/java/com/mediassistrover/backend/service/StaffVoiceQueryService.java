@@ -27,9 +27,14 @@ public class StaffVoiceQueryService {
     private final NavigationSessionService sessions;
     private final Clock clock;
 
-    public enum StaffIntent { LOCATION, NAVIGATE, EXISTENCE, DUTY, ROSTER, COUNT, DIRECTORY_LIST }
+    public enum StaffIntent { LOCATION, NAVIGATE, EXISTENCE, DUTY, ROSTER, ROOM_ROSTER, COUNT, DIRECTORY_LIST, DUTY_POLICY }
+    public enum StaffType { STAFF, DOCTOR }
     public record Query(@NotBlank @Size(max = 300) String question, UUID mapId,
-                        @Size(max = 160) String staffName, StaffIntent staffIntent) {}
+                        @Size(max = 160) String staffName, StaffIntent staffIntent, StaffType staffType, UUID roomId) {
+        public Query(String question, UUID mapId, String staffName, StaffIntent staffIntent) {
+            this(question, mapId, staffName, staffIntent, null, null);
+        }
+    }
     public record Answer(boolean recognized, String code, String answer, Instant checkedAt,
                          UUID endpointId, String destinationLabel, String staffName) {
         public Answer(boolean recognized, String code, String answer, Instant checkedAt) {
@@ -37,42 +42,55 @@ public class StaffVoiceQueryService {
         }
     }
     private static final Pattern NAME = Pattern.compile("(?:^| )(?:bac si|bs|nhan vien) (?:nao )?(?:co )?(?:ten(?: la)? |la )?(.+?)(?= (?:dang|hien|o|co|truc|ca|hom|check|lam|trong|khong|chua|hay)(?: |$)|$)");
+    private static final Pattern GENERAL_DUTY = Pattern.compile("\\b(?:ai (?:(?:hien|dang) )*truc|(?:nhan vien|bac si) (?:nao |trong benh vien )(?:(?:hien|dang) )*truc)\\b");
+    private static final Pattern NAMED_ROOM_SCOPE = Pattern.compile("\\b(?:o|tai|trong) phong (?!nao\\b)\\w");
+    private static final Pattern NAVIGATION_REFUSAL = Pattern.compile("\\b(?:dung|(?:khong|chua)(?: (?:muon|can|nen|yeu cau))?) (?:ban )?(?:dan|dua|chay|di|den)\\b");
 
     public Answer answerForRobot(Query query, UUID robotId) {
         RobotNavigationSession session = sessions.current(robotId);
         UUID mapId = session == null ? null : session.getMap().getMapId();
-        if (query.staffIntent() == StaffIntent.ROSTER) return onDutyRoster(query.question(), clock.instant());
-        if (query.staffIntent() == StaffIntent.COUNT) return staffCount(query.question(), clock.instant());
-        if (query.staffIntent() == StaffIntent.DIRECTORY_LIST) return directoryList(query.question(), clock.instant());
+        Instant now = clock.instant();
+        String text = normalizeQuestion(query.question());
+        boolean doctorsOnly = query.staffType() == null ? doctorQuestion(text) : query.staffType() == StaffType.DOCTOR;
+        if (query.staffIntent() == StaffIntent.NAVIGATE && NAVIGATION_REFUSAL.matcher(text).find())
+            return result("NAVIGATION_NOT_REQUESTED", "Được ạ, tôi sẽ không đề xuất dẫn đường.", now);
+        if (query.staffIntent() == StaffIntent.DUTY_POLICY) return dutyPolicy(now);
+        if (query.staffIntent() == StaffIntent.ROOM_ROSTER) return roomRoster(text, mapId, query.roomId(), doctorsOnly, now);
+        if (query.staffIntent() == StaffIntent.ROSTER)
+            return NAMED_ROOM_SCOPE.matcher(text).find() ? roomRoster(text, mapId, null, doctorsOnly, now)
+                    : onDutyRoster(doctorsOnly, now);
+        if (query.staffIntent() == StaffIntent.COUNT) return staffCount(doctorsOnly, onDutyQuestion(text), now);
+        if (query.staffIntent() == StaffIntent.DIRECTORY_LIST) return directoryList(doctorsOnly, now);
         if (query.staffName() != null && query.staffIntent() != null) {
             String name = normalized(query.staffName()).replaceFirst("^(?:bac si|bs|nhan vien) ", "");
-            if (query.staffIntent() == StaffIntent.DUTY && name.matches("(?:ai|nao|anyone|who)"))
-                return onDutyRoster(query.question(), clock.instant());
+            if (query.staffIntent() == StaffIntent.DUTY && (name.matches("(?:ai|nao|anyone|who)")
+                    || name.equals("trong benh vien") && GENERAL_DUTY.matcher(text).find()))
+                return text.contains("phong") ? roomRoster(text, mapId, null, doctorsOnly, now)
+                        : onDutyRoster(doctorsOnly, now);
             if (name.isBlank() || name.length() > 120 || name.split(" ").length > 8) return unknown();
-            return findPersonByName(name, false, query.staffIntent() == StaffIntent.NAVIGATE,
-                    mapId, clock.instant());
+            // An explicit title in the spoken question must survive a wrong or missing classifier tag.
+            return findPersonByName(name, doctorsOnly || doctorQuestion(text),
+                    query.staffIntent() == StaffIntent.NAVIGATE, mapId, now);
         }
         return answer(query.question(), mapId);
     }
 
     public Answer answer(String question, UUID mapId) {
-        String text = normalized(question).replaceAll("\\bdg\\b", "dang");
+        String text = normalizeQuestion(question);
         if (text.isBlank()) return unknown();
-        boolean aboutDoctor = text.contains("bac si") || text.startsWith("bs ") || text.contains(" bs ");
+        boolean aboutDoctor = doctorQuestion(text);
         boolean aboutStaff = text.contains("nhan vien");
+        Instant now = clock.instant();
         if ((aboutDoctor || aboutStaff) && text.matches(".*\\b(?:bao nhieu|may|so luong|tong so)\\s+(?:nhan vien|bac si)\\b.*"))
-            return staffCount(question, clock.instant());
-        if (directoryListQuestion(text))
-            return onDutyQuestion(text) ? onDutyRoster(question, clock.instant()) : directoryList(question, clock.instant());
-        boolean rosterQuestion = ((text.contains("nhan vien nao") || text.contains("bac si nao"))
-                && text.contains("truc") && !text.contains(" ten "))
-                || text.matches(".*\\bai (?:dang )?truc\\b.*");
-        if (rosterQuestion
-                && !text.contains("phong"))
-            return onDutyRoster(question, clock.instant());
+            return staffCount(aboutDoctor, onDutyQuestion(text), now);
+        boolean listing = directoryListQuestion(text);
+        if (listing && !onDutyQuestion(text)) return directoryList(aboutDoctor, now);
+        if (listing || GENERAL_DUTY.matcher(text).find())
+            return text.contains("phong") ? roomRoster(text, mapId, null, aboutDoctor, now)
+                    : onDutyRoster(aboutDoctor, now);
         boolean navigateToStaff = (aboutDoctor || aboutStaff) && text.contains("phong")
                 && (text.matches(".*\\b(?:dan|dua|huong dan|di den|di toi|muon den)\\b.*"))
-                && !text.matches(".*\\b(?:dung|khong|chua)\\s+(?:(?:muon|can|nen)\\s+)?(?:dan|dua|di|den)\\b.*");
+                && !NAVIGATION_REFUSAL.matcher(text).find();
         boolean roomQuery = text.contains("phong") &&
                 (text.contains("bac si nao") || text.contains("ai dang truc") || text.contains("ai truc")
                         || text.contains("nhan vien nao dang truc"));
@@ -82,12 +100,11 @@ public class StaffVoiceQueryService {
                         || text.contains("hien o") || text.contains("benh vien") || text.contains("ca lam")
                         || text.contains(" ten ") || text.startsWith("co ") || navigateToStaff);
         if (!roomQuery && !personQuery) return unknown();
-        Instant now = clock.instant();
-        return roomQuery ? inRoom(text, mapId, now) : findPerson(text, aboutDoctor, navigateToStaff, mapId, now);
+        return roomQuery ? roomRoster(text, mapId, null, aboutDoctor, now)
+                : findPerson(text, aboutDoctor, navigateToStaff, mapId, now);
     }
 
-    private Answer onDutyRoster(String question, Instant now) {
-        boolean doctorsOnly = normalized(question).contains("bac si");
+    private Answer onDutyRoster(boolean doctorsOnly, Instant now) {
         String label = doctorsOnly ? "bác sĩ" : "nhân viên";
         Set<UUID> directory = profiles.findVoiceDirectory().stream().filter(this::availableStaff)
                 .filter(p -> !doctorsOnly || isDoctor(p))
@@ -114,6 +131,18 @@ public class StaffVoiceQueryService {
         return result("STAFF_ROSTER", answer.append('.').toString(), now);
     }
 
+    private static Answer dutyPolicy(Instant now) {
+        return result("STAFF_DUTY_POLICY", "Danh sách đang trực chỉ tính người đã check-in, chưa check-out và còn trong ca. Người chưa check-in chưa được tính.", now);
+    }
+
+    private static boolean doctorQuestion(String text) {
+        return matches("bac si", text) || matches("bs", text);
+    }
+
+    private static String normalizeQuestion(String question) {
+        return normalized(question).replaceAll("\\bdg\\b", "dang");
+    }
+
     private static boolean onDutyQuestion(String text) {
         return text.matches(".*\\b(?:truc|check in)\\b.*");
     }
@@ -127,8 +156,7 @@ public class StaffVoiceQueryService {
                 || text.matches(".*\\bten (?:nhan vien|bac si)$");
     }
 
-    private Answer directoryList(String question, Instant now) {
-        boolean doctorsOnly = normalized(question).contains("bac si");
+    private Answer directoryList(boolean doctorsOnly, Instant now) {
         String label = doctorsOnly ? "bác sĩ" : "nhân viên";
         List<StaffProfile> directory = profiles.findVoiceDirectory().stream()
                 .filter(this::availableStaff).filter(p -> !doctorsOnly || isDoctor(p))
@@ -151,10 +179,7 @@ public class StaffVoiceQueryService {
         return result("STAFF_DIRECTORY", answer.append('.').toString(), now);
     }
 
-    private Answer staffCount(String question, Instant now) {
-        String text = normalized(question);
-        boolean doctorsOnly = text.contains("bac si");
-        boolean onDuty = text.contains("truc") || text.contains("check in");
+    private Answer staffCount(boolean doctorsOnly, boolean onDuty, Instant now) {
         String label = doctorsOnly ? "bác sĩ" : "nhân viên";
         Set<UUID> eligible = profiles.findVoiceDirectory().stream().filter(this::availableStaff)
                 .filter(p -> !doctorsOnly || isDoctor(p))
@@ -188,6 +213,10 @@ public class StaffVoiceQueryService {
                 .filter(p -> target.equals(normalized(p.getAccount().getFullName()))
                         || target.equals(normalized(p.getStaffCode()))).toList();
         if (!exact.isEmpty()) candidates = exact;
+        if (askedForDoctor) {
+            List<StaffProfile> doctors = candidates.stream().filter(this::isDoctor).toList();
+            if (!doctors.isEmpty()) candidates = doctors;
+        }
         if (candidates.isEmpty())
             return result(askedForDoctor ? "DOCTOR_NOT_FOUND" : "STAFF_NOT_FOUND",
                     "Tôi chưa tìm thấy " + (askedForDoctor ? "bác sĩ" : "nhân viên")
@@ -198,6 +227,10 @@ public class StaffVoiceQueryService {
                             + " trùng tên. Bạn vui lòng nói đầy đủ họ tên hoặc mã nhân viên.", now);
         StaffProfile profile = candidates.getFirst();
         String fullName = profile.getAccount().getFullName();
+        // A named match with a different role can be explained, but cannot authorize navigation.
+        if (navigate && askedForDoctor && !isDoctor(profile))
+            return named("STAFF_ROLE_MISMATCH", "Hồ sơ của " + fullName
+                    + " chưa xác nhận người này là bác sĩ. Bạn vui lòng nói rõ người cần gặp.", now, fullName, null);
         List<String> rooms = duty.list(null, null).stream()
                 .filter(s -> s.accountId().equals(profile.getAccount().getAccountId()))
                 .map(StaffDutyService.Duty::roomName).distinct().toList();
@@ -239,15 +272,17 @@ public class StaffVoiceQueryService {
                 now, fullName, rooms.size()==1 ? rooms.getFirst() : null);
     }
 
-    private Answer inRoom(String question, UUID mapId, Instant now) {
+    private Answer roomRoster(String question, UUID mapId, UUID roomId, boolean doctorsOnly, Instant now) {
         if (mapId == null) return result("MAP_REQUIRED", "Robot chưa có bản đồ đang hoạt động để tra phòng trực.", now);
         FacilityMap map = maps.findById(mapId).orElse(null);
         if (map == null || map.getStatus() != MapStatus.ACTIVE)
             return result("MAP_REQUIRED", "Bản đồ này hiện không hoạt động để tra phòng trực.", now);
         List<Room> rooms = endpoints.findByMapMapIdOrderByEndpointCodeAsc(mapId).stream()
                 .filter(e -> e.isActive() && e.getRoom() != null && e.getRoom().isOperationalOn(map))
-                .map(Endpoint::getRoom).distinct().filter(r -> question.contains(normalized(r.getRoomName())))
-                .toList();
+                .map(Endpoint::getRoom)
+                .filter(r -> roomId == null ? matches(normalized(r.getRoomName()), question) : roomId.equals(r.getRoomId()))
+                .collect(Collectors.toMap(Room::getRoomId, room -> room, (first, second) -> first, LinkedHashMap::new))
+                .values().stream().toList();
         if (rooms.isEmpty()) return result("ROOM_NOT_FOUND", "Tôi không tìm thấy phòng đó trên bản đồ đang hoạt động.", now);
         int longest = rooms.stream().mapToInt(r -> normalized(r.getRoomName()).length()).max().orElse(0);
         rooms = rooms.stream().filter(r -> normalized(r.getRoomName()).length() == longest).toList();
@@ -260,6 +295,12 @@ public class StaffVoiceQueryService {
                 .map(p -> p.getAccount().getAccountId()).collect(Collectors.toSet());
         List<StaffDutyService.Duty> onDuty = duty.list(mapId, room.getRoomId()).stream()
                 .filter(s -> staffAccounts.contains(s.accountId())).toList();
+        if (!doctorsOnly) {
+            if (onDuty.isEmpty()) return result("ROOM_NO_STAFF", "Hiện tại không có nhân viên nào check-in trực tại "
+                    + room.getRoomName() + ".", now);
+            return result("ROOM_STAFF_ROSTER", "Nhân viên đang check-in trực tại " + room.getRoomName() + ": "
+                    + onDuty.stream().map(StaffDutyService.Duty::fullName).distinct().collect(Collectors.joining(", ")) + ".", now);
+        }
         List<String> names = onDuty.stream()
                 .filter(s -> doctorAccounts.contains(s.accountId()))
                 .map(StaffDutyService.Duty::fullName).distinct().toList();
