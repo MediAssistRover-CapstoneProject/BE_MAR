@@ -48,6 +48,34 @@ class MapPresentationHttpContractTest {
             """.formatted(hash,rotationProperty);
     }
 
+    String roomRequest(String labelProperty) {
+        return """
+            {"expectedRevision":4,"sourceAssetHash":"%s","document":{"schemaVersion":1,
+             "backgroundColor":"#ffffff","features":[{"id":"room","type":"ROOM","label":"Phòng X quang",
+             "color":"#ffffff","points":[{"x":0,"y":0},{"x":3,"y":0},{"x":0,"y":3}],
+             "lineWidthM":0.05,"fontSizeM":0.3%s}]}}
+            """.formatted(hash, labelProperty);
+    }
+
+    @Test void putBindsCustomRoomLabelAndStillAcceptsLegacyRooms() throws Exception {
+        mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON)
+                .content(roomRequest(",\"labelPosition\":{\"x\":1.25,\"y\":0.5}")))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.draft.features[0].labelPosition.x").value(1.25))
+            .andExpect(jsonPath("$.draft.features[0].labelPosition.y").value(.5));
+        for (String property : List.of("", ",\"labelPosition\":null")) {
+            mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON).content(roomRequest(property)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.draft.features[0].labelPosition").doesNotExist());
+        }
+    }
+
+    @Test void incompleteRoomLabelCoordinatesAreRejectedBeforeServiceCall() throws Exception {
+        mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON)
+                .content(roomRequest(",\"labelPosition\":{\"x\":1.25}")))
+            .andExpect(status().isBadRequest());
+        verifyNoInteractions(service);
+    }
+
     @Test void putBindsAndReturnsRotationIncludingZeroAndBoundary() throws Exception {
         for(double angle:new double[]{-23.5,0.,180.,-180.}) {
             mvc.perform(put(path).contentType(MediaType.APPLICATION_JSON)

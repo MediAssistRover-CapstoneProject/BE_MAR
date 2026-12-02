@@ -128,6 +128,12 @@ public class MapPresentationService {
                     || point.x()>source.widthM() || point.y()>source.heightM())
                     throw new BusinessRuleException("Đối tượng nằm ngoài phạm vi map gốc.");
             }
+            Point label = feature.labelPosition();
+            if (label != null && (feature.type() != FeatureType.ROOM || label.x() == null || label.y() == null
+                    || !Double.isFinite(label.x()) || !Double.isFinite(label.y()) || label.x() < 0 || label.y() < 0
+                    || label.x() > source.widthM() || label.y() > source.heightM() || !pointInRoom(label, feature.points()))) {
+                throw new BusinessRuleException("Vị trí tên phòng phải nằm trong phạm vi phòng.");
+            }
             if(feature.endpointId()!=null) linked.add(feature.endpointId());
         }
         // Batch lookup, and reject links into other maps. No endpoint is created by drawing.
@@ -135,6 +141,24 @@ public class MapPresentationService {
         if(found.size()!=linked.size() || found.stream().anyMatch(e->!e.getMap().getMapId().equals(source.mapId()) || !e.isActive() || !e.isAccessible()))
             throw new BusinessRuleException("Điểm liên kết phải đang hoạt động, có thể tiếp cận và thuộc map này.");
     }
+
+    private static boolean pointInRoom(Point point, List<Point> vertices) {
+        boolean inside = false;
+        for (int i = 0, j = vertices.size() - 1; i < vertices.size(); j = i++) {
+            Point a = vertices.get(j), b = vertices.get(i);
+            double dx = b.x() - a.x(), dy = b.y() - a.y();
+            double lengthSquared = dx * dx + dy * dy;
+            double t = lengthSquared == 0 ? 0
+                    : Math.clamp(((point.x() - a.x()) * dx + (point.y() - a.y()) * dy) / lengthSquared, 0., 1.);
+            // The editor permits anchors on the boundary, including rounded projections onto an edge.
+            if (Math.hypot(point.x() - (a.x() + t * dx), point.y() - (a.y() + t * dy)) <= 1e-9) return true;
+            if ((a.y() > point.y()) != (b.y() > point.y()) && point.x() < a.x() + dx * (point.y() - a.y()) / dy) {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
     private Document syncRooms(Document document,FacilityMap map) {
         List<Feature> result=new ArrayList<>(document.features().size());
         Set<UUID> endpointIds=new HashSet<>();

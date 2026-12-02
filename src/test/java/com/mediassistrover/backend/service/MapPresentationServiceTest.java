@@ -176,20 +176,42 @@ class MapPresentationServiceTest {
         when(endpoints.findAllById(Set.of(endpointId))).thenReturn(List.of(endpoint));
         assertThrows(BusinessRuleException.class,()->service.validate(new Document(1,"#ffffff",List.of(feature)),source));
     }
+    @Test void labelMustBelongToItsActualRoomPolygonIncludingEdges() {
+        var outline = List.of(new Point(1.,1.), new Point(5.,1.), new Point(5.,2.),
+            new Point(2.,2.), new Point(2.,5.), new Point(1.,5.));
+        var edge = new Feature("room",FeatureType.ROOM,"Phòng X quang","#ffffff",outline,.05,.3,null,
+            null,null,null,null,null,null,null,null,new Point(3.,2.));
+        assertDoesNotThrow(() -> service.validate(new Document(1,"#ffffff",List.of(edge)),source));
+        var outside = new Feature("room",FeatureType.ROOM,"Phòng X quang","#ffffff",outline,.05,.3,null,
+            null,null,null,null,null,null,null,null,new Point(3.,3.));
+        assertThrows(BusinessRuleException.class, () -> service.save(id,new Save(0,hash,new Document(1,"#ffffff",List.of(outside)))));
+        var wall = new Feature("wall",FeatureType.WALL,"","#334155",outline.subList(0,2),.05,.3,null,
+            null,null,null,null,null,null,null,null,new Point(2.,1.));
+        assertThrows(BusinessRuleException.class, () -> service.save(id,new Save(0,hash,new Document(1,"#ffffff",List.of(wall)))));
+        verify(rows,never()).save(any());
+    }
+
     @Test void publishCreatesRoomAndLinksEndpointInSameDocument() {
         UUID endpointId=UUID.randomUUID(),roomId=UUID.randomUUID();
         var endpoint=Endpoint.builder().endpointId(endpointId).map(map).endpointName("Cửa phòng 01").active(true).accessible(true).build();
+        var label = new Point(2.75,1.4);
         var feature=new Feature("room-01",FeatureType.ROOM,"Phòng 01","#ffffff",room.points(),.1,.3,endpointId,
-            null,"ROOM_01","Phòng 01","PATIENT_ROOM","WARD_A","Phòng nội trú",true);
-        draft=new Document(1,"#ffffff",List.of(feature)); row(1);
+            null,null,"ROOM_01","Phòng 01","PATIENT_ROOM","WARD_A","Phòng nội trú",true,label);
+        var stored = row(1);
         when(endpoints.findAllById(Set.of(endpointId))).thenReturn(List.of(endpoint));
         when(endpoints.findById(endpointId)).thenReturn(Optional.of(endpoint));
         when(rooms.findByRoomCodeIgnoreCase("ROOM_01")).thenReturn(Optional.empty());
         when(rooms.save(any(Room.class))).thenAnswer(invocation->{Room value=invocation.getArgument(0);value.setRoomId(roomId);return value;});
 
-        var result=service.publish(id,new Change(1));
+        var result=service.save(id,new Save(1,hash,new Document(1,"#ffffff",List.of(feature),-38.7)));
+        assertEquals(label,result.draft().features().getFirst().labelPosition());
+        assertEquals(json.valueToTree(label),stored.getDraftJson().at("/features/0/labelPosition"));
+        assertEquals(label,service.editor(id).draft().features().getFirst().labelPosition());
+        result=service.publish(id,new Change(2));
 
         assertEquals(roomId,result.published().features().getFirst().roomId());
+        assertEquals(label,service.published(id).document().features().getFirst().labelPosition());
+        assertEquals(room.points(),result.published().features().getFirst().points());
         assertEquals(roomId,endpoint.getRoom().getRoomId());
         assertTrue(endpoint.isPublicVisible());
         verify(endpoints).save(endpoint);

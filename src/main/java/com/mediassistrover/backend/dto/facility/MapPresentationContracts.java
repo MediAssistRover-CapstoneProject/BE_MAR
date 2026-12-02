@@ -1,5 +1,6 @@
 package com.mediassistrover.backend.dto.facility;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.time.Instant;
@@ -26,7 +27,8 @@ public final class MapPresentationContracts {
         @Size(max=64) String roomType,
         @Size(max=64) String departmentCode,
         String roomDescription,
-        Boolean roomPublicVisible) {
+        Boolean roomPublicVisible,
+        @JsonInclude(JsonInclude.Include.NON_NULL) @Valid Point labelPosition) {
         public Feature(String id,FeatureType type,String label,String color,List<Point> points,
                        Double lineWidthM,Double fontSizeM,UUID endpointId) {
             this(id,type,label,color,points,lineWidthM,fontSizeM,endpointId,null,null,null,null,null,null,null,null);
@@ -38,10 +40,17 @@ public final class MapPresentationContracts {
             this(id,type,label,color,points,lineWidthM,fontSizeM,endpointId,null,roomId,roomCode,roomName,
                     roomType,departmentCode,roomDescription,roomPublicVisible);
         }
+        public Feature(String id,FeatureType type,String label,String color,List<Point> points,
+                       Double lineWidthM,Double fontSizeM,UUID endpointId,String endpointName,UUID roomId,
+                       String roomCode,String roomName,String roomType,String departmentCode,String roomDescription,
+                       Boolean roomPublicVisible) {
+            this(id,type,label,color,points,lineWidthM,fontSizeM,endpointId,endpointName,roomId,roomCode,roomName,
+                    roomType,departmentCode,roomDescription,roomPublicVisible,null);
+        }
         public Feature withRoom(UUID value,String code,String name,String type,String department,String description,
                                 boolean visible,String synchronizedEndpointName) {
             return new Feature(id,this.type,label,color,points,lineWidthM,fontSizeM,endpointId,synchronizedEndpointName,
-                    value,code,name,type,department,description,visible);
+                    value,code,name,type,department,description,visible,labelPosition);
         }
     }
     /** Coordinates stay in the map's local grid; rotation affects presentation only. */
