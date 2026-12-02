@@ -190,6 +190,7 @@ async function drawResponseRoute(incident){
   if(fallIncident!==incident)return;
   fallPatientLocated=!!route.patientLocation;reviewButtons();
   const hasPatientRoute=fallPatientLocated&&route.status==='FOUND'&&['PATIENT_RGBD','PATIENT_RGBD_NEARBY_WALKABLE'].includes(route.destinationBasis);
+  const estimated=route.estimatedPatientLocation;
   const observationOnly=!fallPatientLocated&&!!route.robotObservationLocation;
   const routeIssue=route.reason==='ORIGIN_ENDPOINT_MISSING_ON_MAP'?'Phòng SOS cần một điểm xuất phát trên bản đồ này.'
     :route.reason==='PATIENT_LOCATION_UNAVAILABLE'?'Chưa xác định được vị trí người bằng camera chiều sâu.'
@@ -222,14 +223,14 @@ async function drawResponseRoute(incident){
     }
     const nearby=route.destinationBasis==='PATIENT_RGBD_NEARBY_WALKABLE';
     const markers=[[hasPatientRoute?route.origin:null,'#065fd4'],[hasPatientRoute&&nearby?route.destination:null,'#065fd4'],
-      [route.robotObservationLocation,'#d87800'],[route.patientLocation,'#af1717']];
+      [route.robotObservationLocation,'#d87800'],[route.patientLocation,'#af1717'],[estimated,'#7c3aed']];
     for(const [position,color] of markers){
       if(!position)continue;
       const point=window.SavedMapNavigation.mapToPixel(mapGeometry,position.xCm/100,position.yCm/100);
       ctx.fillStyle=color;ctx.beginPath();ctx.arc(point.u,point.v,3,0,Math.PI*2);ctx.fill();
     }
     canvas.hidden=false;
-    canvas.setAttribute('aria-label',observationOnly
+    canvas.setAttribute('aria-label',estimated?'Vị trí ước lượng của người và vị trí robot lúc quan sát':observationOnly
       ?'Vị trí robot lúc quan sát'
       :'Vị trí người từ RGB-D và đường đi từ phòng SOS');
     const target=nearby?'ô đi bộ gần người (xanh dương)'
@@ -237,7 +238,9 @@ async function drawResponseRoute(incident){
     let summary=hasPatientRoute?'Phòng SOS (xanh dương) → '+target+' · '+(route.distanceCm/100).toFixed(1)+' m'
       :route.status==='PREVIEW'?'Vị trí đã ghi nhận · Xác nhận qua camera để vẽ đường đi bộ.'
       :'Đã đánh dấu vị trí. Chưa có đường đi · '+routeIssue;
-    if(observationOnly){
+    if(estimated){
+      summary='Vị trí người ước lượng (tím). Đối chiếu qua camera. Chưa có đường đi bộ tới điểm này.';
+    }else if(observationOnly){
       summary='Chưa xác định vị trí người. Điểm cam là robot lúc quan sát.';
     }
     if(route.patientLocation){

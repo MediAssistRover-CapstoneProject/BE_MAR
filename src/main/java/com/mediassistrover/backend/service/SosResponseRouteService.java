@@ -39,13 +39,15 @@ public class SosResponseRouteService {
     public record Response(String status, String reason, UUID mapId, String mapAssetHash,
                            String unit, Point origin, Point destination, List<Point> points, Double distanceCm,
                            String destinationBasis, Instant destinationCapturedAt, Point patientLocation,
-                           Point robotObservationLocation, Double cameraRangeM, RobotApproach robotApproach) { }
+                           Point robotObservationLocation, Double cameraRangeM, RobotApproach robotApproach,
+                           Point estimatedPatientLocation) { }
 
     public record RobotApproach(UUID endpointId, String endpointCode, String endpointName,
                                 Point position, double distanceToPatientCm) { }
 
     private record Destination(SosRouteGrid.Point point, String basis, Instant capturedAt,
-                               SosRouteGrid.Point patient, SosRouteGrid.Point observation, Double cameraRangeM) { }
+                               SosRouteGrid.Point patient, SosRouteGrid.Point observation, Double cameraRangeM,
+                               SosRouteGrid.Point estimatedPatient) { }
 
     private record Candidate(Endpoint endpoint, SosRouteGrid.Point point, double metres) {
         RobotApproach proposal() {
@@ -171,7 +173,7 @@ public class SosResponseRouteService {
         BigDecimal x = incident.getXM(), y = incident.getYM();
         var point = x == null || y == null ? null : new SosRouteGrid.Point(x.doubleValue(), y.doubleValue());
         if (!incident.isSuspectedFall()) return point == null ? null : new Destination(point, "INCIDENT_POSITION",
-                incident.getOccurredAt(), null, null, null);
+                incident.getOccurredAt(), null, null, null, null);
 
         // Both the estimated patient position and robot viewpoint are frozen at detection time.
         DetectionEvent detection = incident.getDetectionEvent();
@@ -196,8 +198,14 @@ public class SosResponseRouteService {
         }
         Instant captured = capture(viewpoint, detection, map);
         var observed = storedPoint(viewpoint);
-        return captured == null || observed == null ? null
-                : new Destination(observed, "ROBOT_VIEWPOINT", captured, null, observed, null);
+        if (captured == null || observed == null) return null;
+        JsonNode estimate = data.path("patient_location_estimate");
+        SosRouteGrid.Point estimated = "PATIENT_RGBD_ESTIMATE".equals(estimate.path("basis").asText())
+                && map.getMapId().toString().equals(estimate.path("map_id").asText())
+                && estimate.hasNonNull("map_asset_hash")
+                && detection.getDetectedAt().equals(capture(estimate, detection, map))
+                ? storedPoint(estimate) : null;
+        return new Destination(observed, "ROBOT_VIEWPOINT", captured, null, observed, null, estimated);
     }
 
     private Destination patientDestination(SosRouteGrid.Point point, BigDecimal x, BigDecimal y,
@@ -210,7 +218,7 @@ public class SosResponseRouteService {
         double range = patient.path("range_m").asDouble(Double.NaN);
         if (!detection.getDetectedAt().equals(captured) || !(range >= .2 && range <= 5.)) return null;
         var observed = capture(viewpoint, detection, map) == null ? null : storedPoint(viewpoint);
-        return new Destination(point, "PATIENT_RGBD", captured, point, observed, range);
+        return new Destination(point, "PATIENT_RGBD", captured, point, observed, range, null);
     }
 
     private Instant capture(JsonNode data, DetectionEvent detection, FacilityMap map) {
@@ -242,7 +250,9 @@ public class SosResponseRouteService {
                 destination == null ? null : destination.capturedAt(),
                 destination == null || destination.patient() == null ? null : Point.centimetres(destination.patient()),
                 destination == null || destination.observation() == null ? null : Point.centimetres(destination.observation()),
-                destination == null ? null : destination.cameraRangeM(), approach == null ? null : approach.proposal());
+                destination == null ? null : destination.cameraRangeM(), approach == null ? null : approach.proposal(),
+                destination == null || destination.estimatedPatient() == null
+                        ? null : Point.centimetres(destination.estimatedPatient()));
     }
 
     private static SosRouteGrid.Point storedPoint(JsonNode data) {

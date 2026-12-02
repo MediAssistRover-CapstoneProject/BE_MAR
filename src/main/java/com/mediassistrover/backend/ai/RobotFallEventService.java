@@ -24,6 +24,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 /** Independent observations never complete, cancel or replace the current robot Job. */
@@ -33,7 +34,14 @@ public class RobotFallEventService {
     public record Request(@NotNull UUID eventId, @NotNull UUID monitoringSessionId, @NotNull Instant detectedAt,
                           @NotNull @DecimalMin("0") @DecimalMax("1") BigDecimal confidence,
                           @NotBlank @Size(max = 100) String algorithm, @NotNull DetectionKind detectionKind,
-                          PatientLocation patientLocation, boolean visualReview, UUID observationId) {
+                          PatientLocation patientLocation, boolean visualReview, UUID observationId,
+                          PatientLocation patientLocationEstimate) {
+        public Request(UUID eventId, UUID monitoringSessionId, Instant detectedAt, BigDecimal confidence,
+                       String algorithm, DetectionKind detectionKind, PatientLocation patientLocation,
+                       boolean visualReview, UUID observationId) {
+            this(eventId, monitoringSessionId, detectedAt, confidence, algorithm, detectionKind, patientLocation,
+                    visualReview, observationId, null);
+        }
         public Request(UUID eventId, UUID monitoringSessionId, Instant detectedAt, BigDecimal confidence,
                        String algorithm, DetectionKind detectionKind, PatientLocation patientLocation, boolean visualReview) {
             this(eventId, monitoringSessionId, detectedAt, confidence, algorithm, detectionKind, patientLocation, visualReview, null);
@@ -76,6 +84,8 @@ public class RobotFallEventService {
         if (request.visualReview()) payload.put("visual_review", true);
         if (request.observationId() != null) payload.put("observation_id",request.observationId().toString());
         if (request.patientLocation() != null) payload.set("patient_location_candidate", PatrolFallEventService.patientPayload(request.patientLocation(), wire));
+        if (request.patientLocationEstimate() != null)
+            payload.set("patient_location_estimate_candidate", PatrolFallEventService.patientPayload(request.patientLocationEstimate(), wire));
         var replay = receipts.duplicateContinuousFall(request.eventId(), robot, payload);
         if (replay.isPresent()) {
             var value = replay.get();
@@ -99,6 +109,7 @@ public class RobotFallEventService {
         var session = sessions.findById(robot.getRobotId()).orElse(null);
         PatrolFallEventService.Viewpoint viewpoint = null;
         PatientLocation patient = null;
+        PatientLocation estimate = null;
         if (session != null && session.open(now) && map.getStatus() == MapStatus.ACTIVE
                 && session.getMap().getMapId().equals(map.getMapId())) {
             try {
@@ -106,6 +117,9 @@ public class RobotFallEventService {
                 viewpoint = locationEvidence.viewpoint(session, request.detectedAt());
                 if (request.patientLocation() != null)
                     patient = PatrolFallEventService.verifiedPatientLocation(request.detectedAt(), request.patientLocation(),
+                            session, map, viewpoint);
+                if (cameraOnly && belowFloorEstimate(request.patientLocationEstimate()))
+                    estimate = PatrolFallEventService.verifiedPatientLocation(request.detectedAt(), request.patientLocationEstimate(),
                             session, map, viewpoint);
             } catch (BusinessRuleException unavailable) {
                 // The suspicion still reaches staff; invalid map data is not presented as a patient location.
@@ -128,10 +142,10 @@ public class RobotFallEventService {
         }
         if (detections.existsById(request.eventId())) throw new ConflictException("Detection event ID already exists");
         var data = payload.deepCopy().put("staff_review_required", true);
-        data.remove("patient_location_candidate");
+        data.remove(List.of("patient_location_candidate", "patient_location_estimate_candidate"));
         if (personOnFloor) data.put("floor_evidence", cameraOnly ? "CAMERA_ONLY" : "RGBD_VERIFIED");
         data.put("patient_location_status", patient != null ? "AVAILABLE"
-                : request.patientLocation() == null ? "UNAVAILABLE" : "REJECTED");
+                : estimate != null ? "ESTIMATED" : request.patientLocation() == null ? "UNAVAILABLE" : "REJECTED");
         if (viewpoint != null) data.putObject("robot_viewpoint").put("x_m", viewpoint.x()).put("y_m", viewpoint.y())
                 .put("captured_at", viewpoint.capturedAt().toString()).put("map_asset_hash", session.getMapAssetHash());
         BigDecimal x = null, y = null;
@@ -146,6 +160,12 @@ public class RobotFallEventService {
                     .put("initialization_revision", patient.initializationRevision())
                     .put("depth_skew_ms", patient.depthSkewMs());
             if (patient.floorHeightM() != null) position.put("floor_height_m", patient.floorHeightM());
+        }
+        if (estimate != null) {
+            data.putObject("patient_location_estimate").put("basis", "PATIENT_RGBD_ESTIMATE")
+                    .put("x_m", estimate.xM()).put("y_m", estimate.yM()).put("range_m", estimate.rangeM())
+                    .put("captured_at", estimate.capturedAt().toString()).put("map_id", map.getMapId().toString())
+                    .put("map_asset_hash", estimate.mapAssetHash()).put("floor_height_m", estimate.floorHeightM());
         }
         var basis = patient == null ? DetectionLocationBasis.UNKNOWN : DetectionLocationBasis.OBJECT;
         data.put("location_basis", basis.name());
@@ -166,6 +186,12 @@ public class RobotFallEventService {
         remember(request, robot, payload, result);
         if(request.observationId()!=null)observations.incidentCommitted(request.observationId(),robot.getRobotId(),request.monitoringSessionId(),request.detectedAt(),incident.incident());
         return result;
+    }
+
+    private static boolean belowFloorEstimate(PatientLocation location) {
+        if (location == null || location.floorHeightM() == null || location.rangeM() == null) return false;
+        double height = location.floorHeightM().doubleValue();
+        return height >= -.45 && height <= -.15 && location.rangeM().doubleValue() <= 4.;
     }
 
     static boolean coalesces(EmergencyIncident previous, PatientLocation patient, FacilityMap map,
