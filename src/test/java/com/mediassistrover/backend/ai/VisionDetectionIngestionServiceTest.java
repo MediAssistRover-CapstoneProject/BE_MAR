@@ -145,6 +145,23 @@ class VisionDetectionIngestionServiceTest {
     }
 
     @Test
+    void stalePatientPositionStillCreatesStaffReviewWhenDeviceAllowsIt() {
+        var f = new ContinuousFixture(now);
+        var stale = new PatrolFallEventService.PatientLocation(java.math.BigDecimal.ONE, java.math.BigDecimal.ONE,
+                java.math.BigDecimal.ONE, now, UUID.randomUUID(), f.map.getMapId(), f.map.getAssetHash(), 1L,
+                java.math.BigDecimal.ZERO, new java.math.BigDecimal("0.2"));
+        assertThrows(com.mediassistrover.backend.exception.BusinessRuleException.class,
+                () -> f.service.record(f.request(PatrolFallEventService.DetectionKind.PERSON_ON_FLOOR, stale), f.device, null));
+        var request = new RobotFallEventService.Request(UUID.randomUUID(), UUID.randomUUID(), now,
+                new java.math.BigDecimal(".9"), "test-model", PatrolFallEventService.DetectionKind.PERSON_ON_FLOOR, stale, true);
+        assertFalse(f.service.record(request, f.device, null).duplicate());
+        verify(f.emergencies).createForStaffReview(argThat(command -> command.xM() == null && command.yM() == null
+                && !command.data().has("patient_location")
+                && command.data().path("patient_location_status").asText().equals("REJECTED")
+                && command.data().path("floor_evidence").asText().equals("CAMERA_ONLY")));
+    }
+
+    @Test
     void continuousSuspicionCoalescesAnActiveIncidentInsteadOfOpeningAnotherCall() {
         var f = new ContinuousFixture(now);
         var detectionId = UUID.randomUUID();

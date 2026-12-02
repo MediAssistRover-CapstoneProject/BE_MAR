@@ -104,7 +104,7 @@ public class RobotFallEventService {
         if (map == null) throw new BusinessRuleException("Fall observation requires an assigned robot map");
 
         boolean personOnFloor = request.detectionKind() == DetectionKind.PERSON_ON_FLOOR;
-        boolean cameraOnly = personOnFloor && request.visualReview() && request.patientLocation() == null;
+        boolean allowCameraReview = personOnFloor && request.visualReview();
         // A camera-only report may still have a verified robot viewpoint, independent of the patient position.
         var session = sessions.findById(robot.getRobotId()).orElse(null);
         PatrolFallEventService.Viewpoint viewpoint = null;
@@ -118,13 +118,14 @@ public class RobotFallEventService {
                 if (request.patientLocation() != null)
                     patient = PatrolFallEventService.verifiedPatientLocation(request.detectedAt(), request.patientLocation(),
                             session, map, viewpoint);
-                if (cameraOnly && belowFloorEstimate(request.patientLocationEstimate()))
+                if (allowCameraReview && patient == null && belowFloorEstimate(request.patientLocationEstimate()))
                     estimate = PatrolFallEventService.verifiedPatientLocation(request.detectedAt(), request.patientLocationEstimate(),
                             session, map, viewpoint);
             } catch (BusinessRuleException unavailable) {
                 // The suspicion still reaches staff; invalid map data is not presented as a patient location.
             }
         }
+        boolean cameraOnly = allowCameraReview && patient == null;
         if (!cameraOnly) PatrolFallEventService.requireFloorEvidence(request.detectionKind(), patient);
 
         var previous = incidents.findFirstByRobotRobotIdAndIncidentTypeAndArchivedAtIsNullOrderByOccurredAtDesc(

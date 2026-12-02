@@ -97,7 +97,7 @@ public class JobExecutionServiceImpl implements JobExecutionService {
         int rank=priority==null?(patrolRun?5:"MAPPING".equals(workflow.getServiceType())?1:50):priority;
         if(rank<0 || rank>100 || patrolRun && rank>10)throw new BusinessRuleException("Priority must be 0..100; patrol priority must be 0..10");
         boolean move=actions.stream().anyMatch(s->s.getStepType()==StepType.MOVE);
-        if(patrolRun && !move)throw new BusinessRuleException("Patrol requires MOVE and sensing checkpoint pairs");
+        if(patrolRun && !move)throw new BusinessRuleException("Patrol requires MOVE checkpoints");
         if(mapId!=null) {
             if(input.hasNonNull("map_id") && !mapId.toString().equals(input.path("map_id").asText()))
                 throw new BusinessRuleException("Selected map differs from workflow inputs");

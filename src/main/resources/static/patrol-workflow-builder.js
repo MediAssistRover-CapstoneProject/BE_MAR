@@ -73,20 +73,19 @@
       #patrolWorkflowBuilder .patrol-point .fields{grid-template-columns:minmax(140px,1fr) minmax(200px,3fr)}
       #patrolWorkflowBuilder .patrol-point label{margin:0}#patrolWorkflowBuilder .patrol-point small{margin:4px 0}
       @media(max-width:650px){#patrolWorkflowBuilder .patrol-point .fields{grid-template-columns:1fr}}
-    </style><h2>Tuần tra theo mẫu 3–11 điểm</h2>
-      <p>Chọn số điểm, bản đồ và điểm đến cho lần chạy. Robot quan sát thêm 1,5 giây tại mỗi điểm. Chọn tuyến mới để dùng lại cùng một mẫu. Số vòng 0 là tuần tra liên tục.</p>
-      <p>Theo dõi té ngã khi di chuyển/chờ và người trong vùng cấm hoạt động riêng với lượt quan sát tại điểm. Bật hai tùy chọn khi mở phiên robot trên Desktop; camera, đo khoảng cách và vị trí camera trên map cần sẵn sàng.</p>
+    </style><h2>Chạy tuần tra</h2>
+      <p>Chọn 3–11 điểm theo thứ tự robot sẽ ghé. Phát hiện té ngã chạy liên tục trong phiên robot.</p>
       <small id="patrolMonitorStatus" role="status">Mở phiên robot để kiểm tra trạng thái theo dõi liên tục.</small>
-      <button id="patrolLoad" type="button">Tải mẫu, bản đồ và điểm đến</button><button id="patrolUseMap" type="button">Dùng map đang mở</button>
+      <button id="patrolLoad" type="button">Tải bản đồ và điểm đến</button><button id="patrolUseMap" type="button">Dùng bản đồ đang mở</button>
       <div id="patrolConfig"><div class="fields">
-      <label>Mẫu tuần tra<select id="patrolCount">${Array.from({length:9},(_,i)=>'<option value="'+(i+3)+'">Tuần tra '+(i+3)+' điểm</option>').join('')}</select></label>
+      <label>Số điểm ghé<select id="patrolCount">${Array.from({length:9},(_,i)=>'<option value="'+(i+3)+'">'+(i+3)+' điểm</option>').join('')}</select></label>
       <label>Bản đồ<select id="patrolMap"><option value="">Chọn map</option></select></label>
       <label>Tốc độ MOVE (m/s)<input id="patrolSpeed" type="number" min="0.05" max="0.35" step="0.01" value="0.25"></label>
       <label>Số vòng, 0 = liên tục<input id="patrolRepeats" type="number" min="0" max="1000" step="1" value="1"></label>
-      </div><small id="patrolTemplateStatus" role="status">Tải danh sách để xem mẫu đã có.</small>
+      </div>
       <ol id="patrolPoints"></ol><small id="patrolMapStatus" role="status">Chọn map để tải endpoint và nhóm cùng phòng.</small></div>
-      <button id="patrolPreview" type="button">Xem trước inputs</button><button id="patrolPrepare" type="button">Chuẩn bị mẫu workflow</button><button id="patrolRun" type="button">Chạy tuần tra</button>
-      <small>Chuẩn bị mẫu chỉ lưu workflow. Bấm Chạy tuần tra mới tạo job cho robot ở đầu trang; theo dõi, tạm dừng và hủy tại mục Chạy workflow đã xuất bản.</small>
+      <button id="patrolRun" type="button">Chạy tuần tra</button>
+      <small>Theo dõi, tạm dừng hoặc hủy lượt tại mục Chạy workflow đã xuất bản.</small>
       <details id="patrolSchedule"><summary>Đặt lịch tuần tra</summary><div id="patrolScheduleConfig"><div class="fields">
       <label>Mã lịch<input id="patrolScheduleCode" maxlength="64" placeholder="PATROL_MORNING"></label><label>Tên lịch<input id="patrolScheduleName" maxlength="160" placeholder="Tuần tra buổi sáng"></label>
       <label>Kiểu lịch<select id="patrolScheduleType"><option value="ONCE">Một lần</option><option value="INTERVAL">Lặp theo khoảng thời gian</option><option value="CRON">Cron</option></select></label>
@@ -123,14 +122,13 @@
       $('patrolMonitorStatus').textContent=Array.isArray(capabilities)?'Phiên robot hiện tại: té ngã khi di chuyển/chờ '+(capabilities.includes('continuous-fall-v1')?'đã bật':'chưa bật')+' · vùng cấm khi tuần tra '+(capabilities.includes('continuous-restricted-v1')?'đã bật':'chưa bật')+'. Camera chỉ quan sát người trong khung hình.':'Phiên robot đã kết nối; chưa có thông tin về hai chế độ theo dõi liên tục.';
     }
     function render(){
-      monitorStatus();const lock=state.busy||state.loading||!!state.pendingSchedule,template=selectedTemplate(),groups=validGroups(state.mapId,state.endpoints,state.groups,state.members);
+      monitorStatus();const lock=state.busy||state.loading||!!state.pendingSchedule,groups=validGroups(state.mapId,state.endpoints,state.groups,state.members);
       for(const el of host.querySelectorAll('#patrolConfig input,#patrolConfig select,#patrolConfig button,#patrolScheduleConfig input,#patrolScheduleConfig select'))el.disabled=lock;
       $('patrolLoad').disabled=$('patrolUseMap').disabled=lock;
-      $('patrolPrepare').disabled=$('patrolPreview').disabled=$('patrolRun').disabled=lock;
+      $('patrolRun').disabled=lock;
       $('patrolCreateSchedule').disabled=state.busy||state.loading;
       $('patrolCreateSchedule').textContent=state.pendingSchedule?'Kiểm tra / gửi lại cùng lịch':'Tạo lịch tạm dừng';
       $('patrolActivateSchedule').disabled=lock||!state.schedule||state.schedule.status!=='PAUSED';
-      $('patrolTemplateStatus').textContent=template?'Mẫu Tuần tra '+count()+' điểm đã sẵn sàng · '+template.workflowId:'Mẫu Tuần tra '+count()+' điểm chưa được tải hoặc chưa chuẩn bị. Bấm Chuẩn bị mẫu workflow trước khi chạy/đặt lịch.';
       $('patrolIntervalLabel').hidden=$('patrolScheduleType').value!=='INTERVAL';$('patrolCronLabel').hidden=$('patrolScheduleType').value!=='CRON';
       $('patrolPoints').replaceChildren();
       state.points.forEach((point,index)=>{
@@ -139,7 +137,7 @@
         const targetLabel=document.createElement('label'),target=document.createElement('select');targetLabel.append(document.createTextNode(mode.value==='group'?'Nhóm điểm đến':'Endpoint'),target);
         fill(target,mode.value==='group'?groups:state.endpoints,'Chọn '+(mode.value==='group'?'nhóm':'endpoint'),point.endpointGroupId||point.endpointId);mode.disabled=target.disabled=lock;
         mode.onchange=()=>{state.points[index]={mode:mode.value};render();};target.onchange=()=>{state.points[index]=mode.value==='group'?{mode:'group',endpointGroupId:target.value}:{mode:'endpoint',endpointId:target.value};};
-        fields.append(modeLabel,targetLabel);line.append(fields);const help=document.createElement('small');help.textContent=mode.value==='group'?'Robot thử điểm chính, rồi điểm dự phòng khi cần; chỉ quan sát sau khi đã đến nơi.':'Đi tới điểm đã chọn rồi quan sát thêm 1,5 giây.';line.append(help);
+        fields.append(modeLabel,targetLabel);line.append(fields);
         for(const [label,delta]of [['↑',-1],['↓',1]]){const button=document.createElement('button');button.type='button';button.textContent=label;button.setAttribute('aria-label',(delta<0?'Đưa lên':'Đưa xuống')+' điểm '+(index+1));button.disabled=lock||index+delta<0||index+delta>=state.points.length;button.onclick=()=>{[state.points[index],state.points[index+delta]]=[state.points[index+delta],state.points[index]];render();};line.append(button);}
         $('patrolPoints').append(line);
       });
@@ -173,7 +171,7 @@
         if(result[1].status==='fulfilled'&&Array.isArray(result[1].value))state.templates=result[1].value;else{state.templates=[];errors.push('Mẫu workflow: '+(result[1].reason?.message||'phản hồi không hợp lệ'));}
         if(result[0].status==='rejected')throw result[0].reason;
         fill($('patrolMap'),result[0].value.filter(row=>row.raw.status==='ACTIVE'),'Chọn map',preferred||state.mapId||options.getNavigation?.()?.meta?.map_id);
-        state.loading=false;const loaded=await loadMap($('patrolMap').value);if(loaded)say(errors.length?errors.join('\n'):'Đã tải danh sách. Chọn đủ '+count()+' điểm rồi chuẩn bị mẫu hoặc chạy.');
+        state.loading=false;const loaded=await loadMap($('patrolMap').value);if(loaded)say(errors.length?errors.join('\n'):'Đã tải danh sách. Chọn đủ '+count()+' điểm.');
       }catch(error){if(epoch===state.generation)say(error.message);}
       finally{if(epoch===state.generation){state.loading=false;render();}}
     }
@@ -183,12 +181,12 @@
     }
     async function mutate(action){if(state.busy||state.loading)return;state.busy=true;render();try{await action();}catch(error){say(error.message);}finally{state.busy=false;render();}}
     async function prepare(){
+      const ready=selectedTemplate();if(ready)return ready;
       const checkpointCount=count(),result=await api('/api/v1/admin/patrol-workflows/templates',{checkpointCount});
       if(result?.checkpointCount!==checkpointCount||!result.available||!UUID.test(result.workflowId||''))throw Error('BE chưa trả về mẫu workflow hợp lệ. Tải lại danh sách để kiểm tra.');
-      state.templates=state.templates.map(row=>({...result,checkpointCount:row.checkpointCount}));$('patrolJson').textContent=JSON.stringify(result,null,2);
-      say('Mẫu tuần tra đã sẵn sàng. Bấm Chạy tuần tra để tạo nhiệm vụ.');return result;
+      state.templates=Array.from({length:MAX_CHECKPOINTS-MIN_CHECKPOINTS+1},(_,index)=>({...result,checkpointCount:MIN_CHECKPOINTS+index}));
+      return result;
     }
-    function requiredTemplate(){const template=selectedTemplate();if(!template)throw Error('Bấm Chuẩn bị mẫu workflow hoặc tải lại mẫu đã có trước.');return template;}
     async function findSchedule(body){
       for(let page=0;page<100;page++){
         const data=await api('/api/v1/schedules?includeDeleted=true&page='+page+'&size=100'),rows=Array.isArray(data)?data:data?.content;
@@ -209,21 +207,25 @@
     $('patrolMap').onchange=()=>loadMap($('patrolMap').value);
     $('patrolCount').onchange=()=>{const previous=state.points.length;state.points=Array.from({length:count()},(_,index)=>state.points[index]||{});say(previous>count()?'Đã bỏ các điểm sau vị trí '+count()+'. Kiểm tra lại thứ tự tuyến.':'Chọn đủ '+count()+' điểm theo thứ tự.');render();};
     $('patrolScheduleType').onchange=render;
-    $('patrolPreview').onclick=()=>mutate(()=>{const value=inputs();$('patrolJson').textContent=JSON.stringify({workflowId:selectedTemplate()?.workflowId||null,inputs:value},null,2);say('Inputs hợp lệ trên dữ liệu vừa tải. Chưa tạo job hoặc lịch.');});
-    $('patrolPrepare').onclick=()=>mutate(prepare);
     $('patrolRun').onclick=()=>mutate(async()=>{
       if(options.isMappingActive?.())throw Error('Kết thúc phiên quét bản đồ trước khi chạy tuần tra.');
       if(options.isWorkflowActive?.())throw Error('Đối chiếu yêu cầu chưa xác nhận hoặc kết thúc phiên điều khiển cũ trước khi thêm lượt tuần tra.');
-      const value=inputs(),template=requiredTemplate(),nav=options.getNavigation?.();
+      const value=inputs(),nav=options.getNavigation?.();
       if(!sameId(nav?.meta?.map_id,value.map_id))throw Error('Mở đúng map đã chọn ở phần dẫn đường trước khi chạy.');
       if(typeof options.onRun!=='function')throw Error('Mục chạy workflow chưa sẵn sàng. Tải lại trang.');
+      const template=await prepare();
+      const capabilities=nav.snapshot?.robot?.capabilitiesJson;
+      if(template.workflowCode==='WF_PATROL_TEMPLATE_V5'&&nav.snapshot?.mqttConnected&&nav.snapshot.heartbeatFresh
+          &&performance.now()-nav.receivedAt<=15000&&Array.isArray(capabilities)&&!capabilities.includes('continuous-fall-v1'))
+        throw Error('Phiên robot chưa bật phát hiện té ngã liên tục. Bật theo dõi té ngã khi mở phiên rồi thử lại.');
+      $('patrolJson').textContent=JSON.stringify({workflowId:template.workflowId,inputs:value},null,2);
       await options.onRun(template.workflowId,value);say('Đã chuyển yêu cầu sang mục Chạy workflow đã xuất bản. Xem Job ID, trạng thái hoặc nút gửi lại cùng yêu cầu tại đó.');
     });
     $('patrolCreateSchedule').onclick=()=>mutate(async()=>{
       let body=state.pendingSchedule;
       if(body){const found=await findSchedule(body);if(found){state.schedule=found;state.pendingSchedule=null;persist();say('Đã tìm thấy lịch từ yêu cầu trước. Kiểm tra trạng thái lịch bên trên.');return;}}
       else{
-        const value=inputs(),template=requiredTemplate();body=scheduleRequest({scheduleCode:$('patrolScheduleCode').value,scheduleName:$('patrolScheduleName').value,scheduleType:$('patrolScheduleType').value,timezone:$('patrolTimezone').value,startsAt:$('patrolStartsAt').value,endsAt:$('patrolEndsAt').value,intervalSec:$('patrolInterval').value,cronExpression:$('patrolCron').value},template.workflowId,String(options.getRobotId?.()||'').trim(),value);
+        const value=inputs(),template=await prepare();body=scheduleRequest({scheduleCode:$('patrolScheduleCode').value,scheduleName:$('patrolScheduleName').value,scheduleType:$('patrolScheduleType').value,timezone:$('patrolTimezone').value,startsAt:$('patrolStartsAt').value,endsAt:$('patrolEndsAt').value,intervalSec:$('patrolInterval').value,cronExpression:$('patrolCron').value},template.workflowId,String(options.getRobotId?.()||'').trim(),value);
         state.pendingSchedule=body;persist();
       }
       try{const result=await api('/api/v1/schedules',body);if(!UUID.test(result?.scheduleId||''))throw Error('BE chưa trả về Schedule ID hợp lệ.');state.schedule=result;state.pendingSchedule=null;persist();$('patrolJson').textContent=JSON.stringify(result,null,2);say('Đã tạo lịch '+body.scheduleName+' ở trạng thái '+result.status+'. Bấm Kích hoạt lịch để cho phép chạy.');}

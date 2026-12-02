@@ -12,14 +12,23 @@ import java.util.List;
 
 /** A bounded, route-independent patrol round. All destination authority comes from frozen Job inputs. */
 final class PatrolTemplateDefinition {
-    static final int VERSION = 4;
+    static final int VERSION = 5;
     static final int MIN_CHECKPOINTS = 3;
     static final int MAX_CHECKPOINTS = 11;
-    static final String CODE = "WF_PATROL_TEMPLATE_V4";
+    static final String V4_CODE = "WF_PATROL_TEMPLATE_V4";
+    static final String CODE = "WF_PATROL_TEMPLATE_V5";
     static final String SHORT_OBSERVATION_CAPABILITY = "patrol-fall-short-v1";
+    static final String CONTINUOUS_FALL_CAPABILITY = "continuous-fall-v1";
     private PatrolTemplateDefinition() { }
 
-    static String code(int count,int version) { requireCount(count); return version == VERSION ? CODE : "WF_PATROL_TEMPLATE_V"+version+"_"+count; }
+    static String code(int count, int version) {
+        requireCount(count);
+        return switch (version) {
+            case 4 -> V4_CODE;
+            case 5 -> CODE;
+            default -> "WF_PATROL_TEMPLATE_V" + version + "_" + count;
+        };
+    }
 
     static void requireCount(int count) {
         if (count < MIN_CHECKPOINTS || count > MAX_CHECKPOINTS) throw new BusinessRuleException("Patrol templates require 3..11 checkpoints");
@@ -31,9 +40,10 @@ final class PatrolTemplateDefinition {
 
     static GraphCreateRequest graph(ObjectMapper json, int count, String code, int version) {
         requireCount(count);
-        if (version < 1 || version > VERSION || version == VERSION && count != MAX_CHECKPOINTS)
+        if (version < 1 || version > VERSION || version >= 4 && count != MAX_CHECKPOINTS)
             throw new BusinessRuleException("Unsupported patrol template version or checkpoint limit");
-        boolean dynamic = version == VERSION;
+        boolean dynamic = version >= 4;
+        boolean observeAtCheckpoint = version < 5;
         List<GraphStepRequest> actions = new ArrayList<>();
         List<GraphTransitionRequest> routes = new ArrayList<>();
         for (int index = 0; index < count; index++) {
@@ -43,6 +53,7 @@ final class PatrolTemplateDefinition {
             String sense = "SENSE_" + number;
             String path = "/inputs/checkpoints/" + index;
             String next = number == count ? null : checkpointEntry(number + 1, dynamic);
+            String afterArrival = observeAtCheckpoint ? sense : next;
             if (!branch.equals(choose)) {
                 var present = json.createObjectNode();
                 present.putObject("expression").put("path", path).put("operator", "EXISTS");
@@ -66,10 +77,10 @@ final class PatrolTemplateDefinition {
             directInputs.set("max_speed_mps", ref(json, "/inputs/max_speed_mps"));
             int moveTimeout=version>=3 ? 120 : 60;
             add(json, actions, StepType.MOVE, direct, moveTimeout, json.createObjectNode().put("mode", "PATROL"), directInputs);
-            success(routes, direct, sense); failures(routes, direct);
+            success(routes, direct, afterArrival); failures(routes, direct);
             EndpointGroupWorkflowSupport.append(json, actions, routes, "PATROL", group,
                     ref(json, path + "/endpoint_group_id"), ref(json, "/inputs/map_id"), "PATROL", .25,
-                    moveTimeout, 2, sense, TerminalStatus.FAILED, version>=2,
+                    moveTimeout, 2, afterArrival, TerminalStatus.FAILED, version>=2,
                     next);
             // Keep the shared group's committed SELECT_TARGET reference, while speed remains a Job input.
             for (int position = 0; position < actions.size(); position++) {
@@ -82,11 +93,13 @@ final class PatrolTemplateDefinition {
                         action.stepName(), action.sequenceNo(), action.description(), params, mapping, action.timeoutSec(),
                         action.maxAttempts(), action.retryDelaySec(), action.retryCodesJson(), action.maxVisits(), action.auditLevel()));
             }
-            var sensing = json.createObjectNode().put("sensing_type", "PATROL_FALL").put("fall_detection", true);
-            if (dynamic) sensing.put("window_sec", 1.5);
-            else sensing.put("window_sec", 3);
-            add(json, actions, StepType.EXECUTE_SENSING, sense, 13, sensing, json.createObjectNode());
-            success(routes, sense, next); failures(routes, sense);
+            if (observeAtCheckpoint) {
+                var sensing = json.createObjectNode().put("sensing_type", "PATROL_FALL").put("fall_detection", true);
+                if (dynamic) sensing.put("window_sec", 1.5);
+                else sensing.put("window_sec", 3);
+                add(json, actions, StepType.EXECUTE_SENSING, sense, 13, sensing, json.createObjectNode());
+                success(routes, sense, next); failures(routes, sense);
+            }
         }
         var schema = json.createObjectNode().put("type", "object").put("additionalProperties", false);
         schema.putArray("required").add("map_id").add("checkpoints");
@@ -108,7 +121,8 @@ final class PatrolTemplateDefinition {
         var defaults = json.createObjectNode().put("patrol_repeat_count", 1).put("max_speed_mps", .25);
         int duration = actions.stream().mapToInt(action -> action.timeoutSec() * action.maxVisits()).sum() + 300;
         var workflow = new WorkflowUpsertRequest(code, 1, dynamic ? "Tuần tra linh hoạt" : "Tuần tra " + count + " điểm", "PATROL",
-                dynamic ? "Patrol with 3..11 destinations selected per job or schedule and 1.5-second checkpoint observation"
+                !observeAtCheckpoint ? "Patrol with 3..11 destinations and continuous fall monitoring"
+                        : dynamic ? "Patrol with 3..11 destinations selected per job or schedule and 1.5-second checkpoint observation"
                         : "Reusable patrol with destinations selected per job or schedule and a 3-second checkpoint observation",
                 schema, ui, defaults, json.createObjectNode(), json.createArrayNode(), duration,
                 actions.stream().mapToInt(GraphStepRequest::maxVisits).sum(), 3, 3);

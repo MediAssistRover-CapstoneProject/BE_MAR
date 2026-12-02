@@ -36,6 +36,24 @@ class PatrolRepeatDefinitionTest {
         assertTrue(graph.graph().steps().stream().allMatch(step->step.maxVisits()==1));
         assertTrue(graph.workflow().maxDurationSec()>0);
     }
+    @Test void continuousMonitoringTemplateAdvancesStraightToTheNextDestination(){
+        var current=PatrolTemplateDefinition.graph(new ObjectMapper(),11,PatrolTemplateDefinition.CODE);
+        var graph=current.graph();
+        assertTrue(graph.steps().stream().noneMatch(step->step.stepType()==StepType.EXECUTE_SENSING));
+        assertEquals(3,current.workflow().inputSchemaJson().at("/properties/checkpoints/minItems").asInt());
+        assertEquals(11,current.workflow().inputSchemaJson().at("/properties/checkpoints/maxItems").asInt());
+        for(String source:List.of("MOVE_3","GROUP_3_MOVE")) {
+            assertTrue(graph.transitions().stream().anyMatch(edge->source.equals(edge.fromStepCode())
+                    &&"HAS_CHECKPOINT_4".equals(edge.toStepCode())&&edge.outcome()==TransitionOutcome.SUCCESS));
+        }
+        for(String source:List.of("MOVE_11","GROUP_11_MOVE")) {
+            assertTrue(graph.transitions().stream().anyMatch(edge->source.equals(edge.fromStepCode())
+                    &&edge.toStepCode()==null&&edge.outcome()==TransitionOutcome.SUCCESS&&edge.terminalStatus()==TerminalStatus.SUCCEEDED));
+        }
+        var legacy=PatrolTemplateDefinition.graph(new ObjectMapper(),11,PatrolTemplateDefinition.V4_CODE,4);
+        assertEquals(11,legacy.graph().steps().stream().filter(step->step.stepType()==StepType.EXECUTE_SENSING
+                &&step.paramsJson().path("window_sec").asDouble()==1.5).count());
+    }
     @Test void unboundedConfigurationValuesAreRejected(){
         assertThrows(BusinessRuleException.class,()->service.graph(request(-1),"WF_TEST"));
         assertThrows(BusinessRuleException.class,()->service.graph(request(1001),"WF_TEST"));

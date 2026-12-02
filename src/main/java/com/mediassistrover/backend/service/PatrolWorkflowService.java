@@ -392,8 +392,9 @@ public class PatrolWorkflowService {
     }
 
     public FacilityMap readyMap(Workflow workflow, Robot robot, int priority, UUID candidateJobId, JsonNode inputs) {
+        boolean continuous = PatrolTemplateDefinition.CODE.equals(workflow.getWorkflowCode());
         if (robot == null || robot.getStatus() != RobotStatus.IDLE || !mqtt.dispatches(StepType.MOVE)
-                || !mqtt.dispatches(StepType.EXECUTE_SENSING) || !mqtt.manages(robot.getRobotId())) return null;
+                || (!continuous && !mqtt.dispatches(StepType.EXECUTE_SENSING)) || !mqtt.manages(robot.getRobotId())) return null;
         UUID robotId = robot.getRobotId();
         boolean template = isTemplate(workflow);
         UUID mapId = template ? requiredUuid(inputs, "map_id") : mapId(workflow);
@@ -415,14 +416,14 @@ public class PatrolWorkflowService {
                 || !commands.findByRobotIdAndStateIn(robotId, List.of("PENDING", "PUBLISHING", "PUBLISHED",
                         "ACKNOWLEDGED", "STARTED", "RECOVERY_REQUIRED")).isEmpty()) return null;
         var link = links.findById(robotId).orElse(null);
-        if (!registry.fresh(link) || !registry.advertises(link, "MOVE") || !registry.advertises(link, "EXECUTE_SENSING")
+        if (!registry.fresh(link) || !registry.advertises(link, "MOVE") || (!continuous && !registry.advertises(link, "EXECUTE_SENSING"))
                 || link.getHeartbeatJson() == null || !"IDLE".equals(link.getHeartbeatJson().path("status").asText())
                 || !link.getHeartbeatJson().path("activeJobStepId").isNull()
                 || (link.getHelloJson().path("simulation").asBoolean() && !mqtt.isAllowSimulation())) return null;
         if (template) {
             validateSchedule(workflow, robot, priority, null, inputs);
-            if (!fallCapable(link)) return null;
-            if (PatrolTemplateDefinition.CODE.equals(workflow.getWorkflowCode())
+            if (continuous ? !hasCapability(link, PatrolTemplateDefinition.CONTINUOUS_FALL_CAPABILITY) : !fallCapable(link)) return null;
+            if (PatrolTemplateDefinition.V4_CODE.equals(workflow.getWorkflowCode())
                     && !hasCapability(link, PatrolTemplateDefinition.SHORT_OBSERVATION_CAPABILITY)) return null;
             for (var checkpoint : templateCheckpoints(inputs)) {
                 requireTemplateCheckpoint(mapId, checkpoint);
@@ -516,7 +517,7 @@ public class PatrolWorkflowService {
             throw new BusinessRuleException("Patrol template metadata is invalid");
         int count = metadata.path("checkpointCount").asInt();
         PatrolTemplateDefinition.requireCount(count);
-        if (version == PatrolTemplateDefinition.VERSION && count != PatrolTemplateDefinition.MAX_CHECKPOINTS)
+        if (version >= 4 && count != PatrolTemplateDefinition.MAX_CHECKPOINTS)
             throw new BusinessRuleException("Dynamic patrol template must support up to 11 checkpoints");
         if (!PatrolTemplateDefinition.code(count,version).equals(workflow.getWorkflowCode()) || workflow.getSchemaVersion() != 3
                 || workflow.getGraphVersion() != 3 || workflow.getVersionNo() != 1 || workflow.getDefinitionHash() == null)
