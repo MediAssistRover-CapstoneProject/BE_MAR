@@ -32,6 +32,29 @@ class PatrolPersistenceTest {
     @Autowired JobSuspensionHoldRepository holds;
     @Autowired ScheduleRepository schedules;
 
+    @Test void robotPermissionSetsPersistIndependentlyAndLegacyNullMeansNoGrant() {
+        var now = Instant.now();
+        var account = Account.builder().accountCode("PERMISSIONS").username("permissions")
+                .fullName("Permissions Test").role(Role.STAFF).status(AccountStatus.ACTIVE)
+                .authProvider(AuthProvider.LOCAL).createdAt(now).updatedAt(now).build();
+        em.persist(account);
+        em.flush();
+        UUID accountId = account.getAccountId();
+        em.clear();
+        var stored = em.find(Account.class, accountId);
+        assertTrue(stored.getPatrolScheduleRobotIds().isEmpty());
+        assertTrue(stored.getBatteryTestRobotIds().isEmpty());
+
+        UUID patrolId = UUID.randomUUID(), batteryId = UUID.randomUUID();
+        stored.setPatrolScheduleRobotIds(Set.of(patrolId));
+        stored.setBatteryTestRobotIds(Set.of(batteryId));
+        em.flush();
+        em.clear();
+        var reloaded = em.find(Account.class, accountId);
+        assertEquals(Set.of(patrolId), reloaded.getPatrolScheduleRobotIds());
+        assertEquals(Set.of(batteryId), reloaded.getBatteryTestRobotIds());
+    }
+
     @Test void suspendedJobAndIndependentHoldsPersistAndRoundQueriesCompile(){
         var json=new ObjectMapper();var now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
         var workflow=Workflow.builder().workflowCode("WF_TEST_PATROL").versionNo(1).workflowName("Patrol")

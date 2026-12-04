@@ -28,6 +28,7 @@ public class StaffServiceImpl implements StaffService {
     private final Clock clock;
     private final S3ObjectStorageService storage;
     private final StaffHardDeleteService hardDeleteService;
+    private final RobotRepository robots;
 
     @Override @Transactional
     public StaffResponse create(StaffRequests.Create r, UUID actorId, RequestMetadata md) {
@@ -36,11 +37,13 @@ public class StaffServiceImpl implements StaffService {
         String phone=phone(r.phone());
         if(accounts.existsByUsernameIgnoreCase(username)) throw new ConflictException("Username already exists");
         unique(null,email,phone,r.staffCode().trim());
-        Account account=accounts.save(Account.builder().accountCode("STF-"+UUID.randomUUID())
+        Account account=Account.builder().accountCode("STF-"+UUID.randomUUID())
                 .username(username).fullName(r.fullName().trim()).email(email).phone(phone)
                 .role(Role.STAFF).authProvider(AuthProvider.LOCAL).status(AccountStatus.ACTIVE)
                 .passwordHash(encoder.encode(r.temporaryPassword())).mustChangePassword(true)
-                .passwordChangedAt(Instant.now(clock)).build());
+                .passwordChangedAt(Instant.now(clock)).build();
+        updateRobotPermissions(account, r.patrolScheduleRobotIds(), r.batteryTestRobotIds());
+        account=accounts.save(account);
         StaffProfile profile=profiles.save(StaffProfile.builder().account(account).staffCode(r.staffCode().trim())
                 .departmentCode(r.departmentCode()).jobTitle(r.jobTitle()).contactExtension(r.contactExtension())
                 .url(staffImageUrl(r.url()))
@@ -53,6 +56,7 @@ public class StaffServiceImpl implements StaffService {
         StaffProfile profile=require(id); Account account=profile.getAccount();
         String email=r.email().trim().toLowerCase(Locale.ROOT), phone=phone(r.phone());
         unique(profile,email,phone,r.staffCode().trim());
+        updateRobotPermissions(account, r.patrolScheduleRobotIds(), r.batteryTestRobotIds());
         account.setFullName(r.fullName().trim());account.setEmail(email);account.setPhone(phone);
         profile.setStaffCode(r.staffCode().trim());profile.setDepartmentCode(r.departmentCode());
         profile.setJobTitle(r.jobTitle());profile.setContactExtension(r.contactExtension());
@@ -98,9 +102,25 @@ public class StaffServiceImpl implements StaffService {
     private String phone(String value){return value==null||value.isBlank()?null:value.trim().replaceAll("[ .-]","");}
     private String staffImageUrl(String value){if(value==null||value.isBlank())return null;String normalized=value.trim();try{storage.keyFromPublicUrl(normalized,Set.of("images"));return normalized;}catch(IllegalArgumentException e){throw new BusinessRuleException("url must be a fixed image URL from the configured S3 bucket");}}
     private StaffProfile require(UUID id){return profiles.findById(id).orElseThrow(()->new ResourceNotFoundException("Staff not found"));}
+    private void updateRobotPermissions(Account account, Set<UUID> patrolIds, Set<UUID> batteryIds) {
+        Set<UUID> ids = new HashSet<>();
+        if (patrolIds != null) ids.addAll(patrolIds);
+        if (batteryIds != null) ids.addAll(batteryIds);
+        if (!ids.isEmpty() && robots.findAllById(ids).stream()
+                .filter(robot -> robot.getStatus() != RobotStatus.RETIRED).count() != ids.size()) {
+            throw new BusinessRuleException("Staff robot permissions require existing, non-retired robots");
+        }
+        if (patrolIds != null) account.setPatrolScheduleRobotIds(Set.copyOf(patrolIds));
+        if (batteryIds != null) account.setBatteryTestRobotIds(Set.copyOf(batteryIds));
+    }
+
     private void record(UUID actorId,String action,StaffProfile profile,RequestMetadata md){
         Account actor=accounts.findById(actorId).orElseThrow(()->new ResourceNotFoundException("Account not found"));
-        audit.record(actor,action,"StaffProfile",profile.getStaffProfileId(),null,Map.of("accountId",profile.getAccount().getAccountId(),"active",profile.isActive()),md);
+        Account account = profile.getAccount();
+        audit.record(actor, action, "StaffProfile", profile.getStaffProfileId(), null, Map.of(
+                "accountId", account.getAccountId(), "active", profile.isActive(),
+                "patrolScheduleRobotIds", account.getPatrolScheduleRobotIds(),
+                "batteryTestRobotIds", account.getBatteryTestRobotIds()), md);
     }
     private void record(UUID actorId,String action,StaffProfile profile,String reason,RequestMetadata md){
         Account actor=accounts.findById(actorId).orElseThrow(()->new ResourceNotFoundException("Account not found"));
