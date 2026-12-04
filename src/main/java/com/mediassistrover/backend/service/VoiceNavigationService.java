@@ -6,6 +6,7 @@ import com.mediassistrover.backend.dto.request.response.ServiceRequestResponses.
 import com.mediassistrover.backend.entity.Endpoint;
 import com.mediassistrover.backend.entity.EndpointGroup;
 import com.mediassistrover.backend.entity.EndpointGroupMember;
+import com.mediassistrover.backend.entity.Room;
 import com.mediassistrover.backend.entity.Workflow;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.*;
@@ -97,6 +98,7 @@ public class VoiceNavigationService {
         var mapEndpoints=endpoints.findByMapMapIdOrderByEndpointCodeAsc(mapId);
         var rooms=result.putArray("rooms");
         var seenRooms=new HashSet<UUID>();
+        var roomDefaults=new HashMap<UUID,Optional<VoiceRoomTarget>>();
         mapEndpoints.stream().filter(e->e.getRoom()!=null&&e.getRoom().isOperationalOn(e.getMap()))
                 .forEach(e->{
                     var room=e.getRoom();
@@ -108,7 +110,12 @@ public class VoiceNavigationService {
             var p=points.addObject().put("endpointId",e.getEndpointId().toString()).put("mapId",mapId.toString())
                 .put("endpointCode",e.getEndpointCode()).put("endpointName",e.getEndpointName())
                 .put("spokenLabel",spokenDestination(e));
-            if(e.getRoom()!=null&&e.getRoom().isActive())p.put("roomCode",e.getRoom().getRoomCode()).put("roomName",e.getRoom().getRoomName());
+            var room=e.getRoom();
+            if(room!=null&&room.isActive()){
+                p.put("roomId",room.getRoomId().toString()).put("roomCode",room.getRoomCode()).put("roomName",room.getRoomName());
+                var target=roomDefaults.computeIfAbsent(room.getRoomId(),id->Optional.ofNullable(defaultRoomTarget(room,mapId)));
+                if(target.isPresent() && target.get().primaryId().equals(e.getEndpointId()))p.put("roomDefaultEndpoint",true);
+            }
         });
         return result;
     }
@@ -153,7 +160,8 @@ public class VoiceNavigationService {
                 "VOICE_NAVIGATION_WORKFLOW_NOT_PREPARED: prepare WF_VOICE_ENDPOINT_V1 on mapping.html"));
         if(input.workflowOwnsInvite()!=null && input.workflowOwnsInvite()!=ownsInvite(workflow))
             throw new ConflictException("VOICE_NAVIGATION_WORKFLOW_CHANGED: refresh the catalog and confirm again");
-        EndpointGroup group=input.workflowOwnsInvite()==null?null:fallbackGroup(target,mapId);
+        var roomTarget=input.workflowOwnsInvite()==null?null:defaultRoomTarget(target.getRoom(),mapId);
+        EndpointGroup group=roomTarget!=null && roomTarget.primaryId().equals(target.getEndpointId())?roomTarget.group():null;
         if(group!=null && (!workflow.getInputSchemaJson().path("properties").has("endpoint_group_id")
                 || !java.util.stream.StreamSupport.stream(workflow.getInputSchemaJson().path("properties")
                     .path("target_mode").path("enum").spliterator(),false).anyMatch(value->"ENDPOINT_GROUP".equals(value.asText()))))
@@ -170,20 +178,21 @@ public class VoiceNavigationService {
         return requests.getDeviceRequest(created.request().serviceRequestId(),device);
     }
 
-    private EndpointGroup fallbackGroup(Endpoint primary,UUID mapId) {
-        if(members==null || primary.getRoom()==null || !primary.getRoom().isActive())return null;
-        var group=primary.getRoom().getDefaultEndpointGroup();
+    private record VoiceRoomTarget(EndpointGroup group,UUID primaryId) {}
+
+    private VoiceRoomTarget defaultRoomTarget(Room room,UUID mapId) {
+        if(members==null || room==null || !room.isActive())return null;
+        var group=room.getDefaultEndpointGroup();
         if(group==null || !group.isActive() || !group.isAllowFallback() || group.getRoom()==null
                 || group.getSelectionPolicy()!=SelectionPolicy.PRIORITY || !mapId.equals(group.getMap().getMapId())
-                || !primary.getRoom().getRoomId().equals(group.getRoom().getRoomId()))return null;
+                || !room.getRoomId().equals(group.getRoom().getRoomId()))return null;
         var pair=members.findByEndpointGroupEndpointGroupIdOrderBySequenceNo(group.getEndpointGroupId()).stream()
                 .filter(EndpointGroupMember::isActive).toList();
         if(pair.size()!=2 || pair.getFirst().getSequenceNo()!=1 || pair.get(1).getSequenceNo()!=2
-                || !primary.getEndpointId().equals(pair.getFirst().getEndpoint().getEndpointId())
                 || pair.stream().anyMatch(m->!m.getEndpoint().isActive() || !m.getEndpoint().isAccessible()
                     || !mapId.equals(m.getMap().getMapId()) || !mapId.equals(m.getEndpoint().getMap().getMapId())
                     || m.getEndpoint().getRoom()==null || !m.getEndpoint().getRoom().getRoomId().equals(group.getRoom().getRoomId())))return null;
-        return group;
+        return new VoiceRoomTarget(group,pair.getFirst().getEndpoint().getEndpointId());
     }
 
     private static boolean ownsInvite(Workflow workflow) {
