@@ -55,9 +55,10 @@ public class AlertServiceImpl implements AlertService {
         for(Account account:recipients)recipientRepository.save(AlertRecipient.builder().alert(alert).account(account).channel(AlertChannel.WEB).recipientAddressSnapshot(account.getUsername()).resolvedRoleSnapshot(account.getRole().name()).deliveryStatus(AlertDeliveryStatus.PENDING).createdAt(now).build());
         return alert;
     }
-    @Override @Transactional public List<AlertResponse> deliveryInbox(AccountPrincipal actor){
+    @Override @Transactional public List<AlertResponse> staffInbox(AccountPrincipal actor, boolean includePatrol){
         requireCurrentActor(actor);
-        return alertRepository.findDeliveryInbox(actor.accountId(),PageRequest.of(0,100)).stream().map(a->{
+        Set<UUID> mapIds = includePatrol ? scopePolicy.restrictedAlertMapIds(actor.accountId(),clock.instant()) : Set.of();
+        return alertRepository.findStaffInbox(actor.accountId(),mapIds,PageRequest.of(0,100)).stream().map(a->{
             Alert current=alertRepository.lockById(a.getAlertId()).orElseThrow();
             markDelivered(current,actor);return response(current,actor);
         }).toList();
@@ -67,8 +68,14 @@ public class AlertServiceImpl implements AlertService {
         requireCurrentActor(actor);validateWindow(from,to);String normalized=normalize(type);
         if(includeDeleted&&actor.role()!=Role.ADMIN)throw new org.springframework.security.access.AccessDeniedException("includeDeleted requires ADMIN");
         if(actor.role()==Role.ADMIN){Page<Alert> page=alertRepository.search(status,severity,normalized,from,to,includeDeleted?pageable:Pageable.unpaged(pageable.getSort()));if(includeDeleted)return page.map(a->response(a,actor));List<Alert> visible=page.getContent().stream().filter(a->a.getArchivedAt()==null).toList();int start=(int)Math.min(pageable.getOffset(),visible.size());int end=Math.min(start+pageable.getPageSize(),visible.size());return new PageImpl<>(visible.subList(start,end).stream().map(a->response(a,actor)).toList(),pageable,visible.size());}
+        boolean restrictedOnly = RestrictedIntrusionAlertService.TYPE.equalsIgnoreCase(normalized);
+        Set<UUID> mapIds = restrictedOnly || normalized == null
+                ? scopePolicy.restrictedAlertMapIds(actor.accountId(),clock.instant()) : Set.of();
+        if (restrictedOnly && mapIds.isEmpty())
+            throw new org.springframework.security.access.AccessDeniedException("Restricted-zone alerts require the on-duty SOS responder or ADMIN");
         List<Alert> scoped=alertRepository.search(status,severity,normalized,from,to,Pageable.unpaged(pageable.getSort())).getContent().stream().filter(a->a.getArchivedAt()==null)
-                .filter(a->scopePolicy.canAccessAlert(a,actor)).toList();
+                .filter(a->RestrictedIntrusionAlertService.isRestrictedAlert(a)
+                        ? scopePolicy.restrictedAlertOnMaps(a,mapIds) : scopePolicy.canAccessAlert(a,actor)).toList();
         int start=(int)Math.min(pageable.getOffset(),scoped.size());int end=Math.min(start+pageable.getPageSize(),scoped.size());
         List<AlertResponse> content=scoped.subList(start,end).stream().map(a->{Alert current=lockForMutation(a.getAlertId());markDelivered(current,actor);return response(current,actor);}).toList();
         return new PageImpl<>(content,pageable,scoped.size());
@@ -83,21 +90,22 @@ public class AlertServiceImpl implements AlertService {
         boolean unassignedSos=actor.role()==Role.ADMIN && incident!=null && incident.isRoutedSos()
                 && incident.getSosResponder()==null;
         boolean patrolAlert = RestrictedIntrusionAlertService.isRoutedAlert(alert);
-        boolean unassignedPatrol = actor.role() == Role.ADMIN && patrolAlert && alert.getRequestedRecipientsJson().isEmpty();
+        boolean restricted = RestrictedIntrusionAlertService.isRestrictedAlert(alert);
+        if (restricted) scopePolicy.requireAlertAccess(alert,actor);
         if(!alert.isRequireAck())throw new BusinessRuleException("Alert does not require acknowledgement");
         if(!unassignedSos && alert.getExpiresAt()!=null && !alert.getExpiresAt().isAfter(now))
             throw new BusinessRuleException("Alert acknowledgement window has expired");
         if(alert.getStatus()==AlertStatus.RESOLVED||alert.getStatus()==AlertStatus.CLOSED)
             throw new BusinessRuleException("Resolved or closed Alert cannot be acknowledged");
-        if(unassignedSos || unassignedPatrol){
+        if(unassignedSos){
             if(alert.getStatus()!=AlertStatus.ACKNOWLEDGED){
                 alert.setStatus(AlertStatus.ACKNOWLEDGED);
-                audit(actor,unassignedSos ? "UNASSIGNED_SOS_ACKNOWLEDGED" : "UNASSIGNED_PATROL_ALERT_ACKNOWLEDGED",alert,md);
+                audit(actor,"UNASSIGNED_SOS_ACKNOWLEDGED",alert,md);
             }
             return response(alert,actor);
         }
         Optional<AlertRecipient> assigned=recipientRepository.lockRecipient(id,actor.accountId(),AlertChannel.WEB);
-        if(assigned.isEmpty()){
+        if(assigned.isEmpty() && !restricted){
             if(actor.role()!=Role.STAFF)throw new org.springframework.security.access.AccessDeniedException(
                     "Alert is not assigned to this account or an authorized Staff delegate");
             scopePolicy.requireAlertAccess(alert,actor);
@@ -156,7 +164,7 @@ public class AlertServiceImpl implements AlertService {
     }
     private Account requireCurrentActor(AccountPrincipal actor){
         Account account=accountRepository.findById(actor.accountId()).orElseThrow(()->new org.springframework.security.access.AccessDeniedException("Account unavailable"));
-        if(account.getStatus()!=AccountStatus.ACTIVE || account.getRole()!=actor.role() || account.getTokenVersion()!=actor.tokenVersion()
+        if(account.getStatus()!=AccountStatus.ACTIVE || account.isMustChangePassword() || account.getRole()!=actor.role() || account.getTokenVersion()!=actor.tokenVersion()
                 || !Set.of(Role.ADMIN,Role.STAFF).contains(account.getRole()))throw new org.springframework.security.access.AccessDeniedException("Alert requires an active STAFF/ADMIN account");
         return account;
     }

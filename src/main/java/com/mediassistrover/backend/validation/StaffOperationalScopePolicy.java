@@ -1,6 +1,8 @@
 package com.mediassistrover.backend.validation;
 
 import com.mediassistrover.backend.ai.RestrictedIntrusionAlertService;
+import com.mediassistrover.backend.ai.AiProperties;
+import com.mediassistrover.backend.service.SosResponderRouting;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.AccountStatus;
 import com.mediassistrover.backend.enums.Role;
@@ -33,6 +35,8 @@ public class StaffOperationalScopePolicy {
     private final EscortRequestRepository escortRequestRepository;
     private final DeliveryRequestRepository deliveryRequestRepository;
     private final EndpointRepository endpointRepository;
+    private final SosResponderRouting sosRouting;
+    private final AiProperties aiProperties;
     private final Clock clock;
 
     public Account requireCurrentStaffOrAdmin(AccountPrincipal principal) {
@@ -121,12 +125,25 @@ public class StaffOperationalScopePolicy {
                 || isAlertInScope(alert, account.getAccountId(), Instant.now(clock));
     }
 
+    public Set<UUID> restrictedAlertMapIds(UUID accountId, Instant now) {
+        var assignment = sosRouting.resolve(null, now, aiProperties.getRestrictedAlertRoomId());
+        if (assignment.responder() == null || !accountId.equals(assignment.responder().getAccountId()))
+            return Set.of();
+        return endpointRepository.findActiveSosMapIds(assignment.roomId());
+    }
+
+    public boolean restrictedAlertOnMaps(Alert alert, Set<UUID> mapIds) {
+        var event = alert.getDetectionEvent();
+        return event != null && event.getMap() != null && mapIds.contains(event.getMap().getMapId());
+    }
+
     private boolean isAlertInScope(Alert alert, UUID accountId, Instant now) {
+        if (RestrictedIntrusionAlertService.isRestrictedAlert(alert))
+            return restrictedAlertOnMaps(alert, restrictedAlertMapIds(accountId, now));
         if (alert != null && alert.getIncident() != null && alert.getIncident().isRoutedSos())
             return alert.getIncident().isSosResponder(accountId);
         boolean recipient = alert != null
                 && alertRecipientRepository.existsByAlertAlertIdAndAccountAccountId(alert.getAlertId(), accountId);
-        if (RestrictedIntrusionAlertService.isRoutedAlert(alert)) return recipient;
         boolean requestScope = alert != null && alert.getServiceRequest() != null
                 && isServiceRequestInScope(alert.getServiceRequest(), accountId, now);
         boolean jobScope = alert != null && alert.getJobStep() != null

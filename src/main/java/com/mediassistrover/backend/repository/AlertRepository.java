@@ -10,8 +10,18 @@ import java.util.*;
 import java.time.Instant;
 public interface AlertRepository extends JpaRepository<Alert,UUID> {
     @Query("select a.jobStep.jobTask.job.jobId from Alert a where a.alertId=:id") Optional<UUID> findJobId(@Param("id") UUID id);
-    @Query("select distinct a from Alert a join AlertRecipient r on r.alert=a where r.account.accountId=:accountId and a.archivedAt is null and a.notificationType in ('DELIVERY_CREATED','DELIVERY_APPROACHING','DELIVERY_ARRIVED') order by a.createdAt desc")
-    List<Alert> findDeliveryInbox(@Param("accountId") UUID accountId, Pageable pageable);
+    @Query("""
+            select a from Alert a
+            where a.archivedAt is null and (
+                (a.notificationType in ('DELIVERY_CREATED', 'DELIVERY_APPROACHING', 'DELIVERY_ARRIVED')
+                    and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))
+                or (a.notificationType = 'PATROL_RESTRICTED_INTRUSION' and a.status in ('OPEN', 'ACKNOWLEDGED')
+                    and exists (select d from DetectionEvent d where d = a.detectionEvent and d.map.mapId in :mapIds))
+            )
+            order by a.createdAt desc, a.alertId desc
+            """)
+    List<Alert> findStaffInbox(@Param("accountId") UUID accountId, @Param("mapIds") Set<UUID> mapIds,
+                              Pageable pageable);
     Optional<Alert> findByOperationKey(String operationKey);
     @Query("select a from Alert a where a.notificationType='PATROL_RESTRICTED_INTRUSION' " +
             "and a.archivedAt is null and a.status in ('OPEN','ACKNOWLEDGED') " +

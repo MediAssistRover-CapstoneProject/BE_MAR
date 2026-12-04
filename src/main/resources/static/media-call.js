@@ -472,7 +472,10 @@ async function refreshPatrolAlerts(){
       return item;
     }));
   }catch(error){
-    if(token===accessToken)status.textContent='Chưa tải được cảnh báo tuần tra: '+error.message;
+    if(token===accessToken){
+      if(error.status===403 || error.status===401)list.replaceChildren();
+      status.textContent=error.status===403?'Cảnh báo vùng cấm dành cho admin và nhân viên đang trực SOS.':'Chưa tải được cảnh báo tuần tra: '+error.message;
+    }
   }finally{patrolAlertsPending=false;}
 }
 async function refreshFallAlerts(){

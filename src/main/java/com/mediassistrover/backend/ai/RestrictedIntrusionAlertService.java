@@ -36,8 +36,12 @@ public class RestrictedIntrusionAlertService {
     private final Clock clock;
     private final PatrolInterruptionEvents interruptions;
 
+    public static boolean isRestrictedAlert(Alert alert) {
+        return alert != null && TYPE.equalsIgnoreCase(alert.getNotificationType());
+    }
+
     public static boolean isRoutedAlert(Alert alert) {
-        return alert != null && TYPE.equals(alert.getNotificationType()) && alert.getDetectionEvent() != null;
+        return isRestrictedAlert(alert) && alert.getDetectionEvent() != null;
     }
 
     public static boolean isReviewOpen(Alert alert) {

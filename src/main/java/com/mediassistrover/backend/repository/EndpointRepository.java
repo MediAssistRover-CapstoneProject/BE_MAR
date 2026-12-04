@@ -12,6 +12,12 @@ import java.util.UUID;
 import java.util.List;
 
 public interface EndpointRepository extends JpaRepository<Endpoint, UUID> {
+    @Query("""
+            select distinct e.map.mapId from Endpoint e where e.room.roomId = :roomId
+            and upper(e.room.roomType) = 'SOS' and e.active = true
+            and e.map.floor = e.room.floor and e.map.status = com.mediassistrover.backend.enums.MapStatus.ACTIVE
+            """)
+    java.util.Set<UUID> findActiveSosMapIds(@Param("roomId") UUID roomId);
     boolean existsByMapMapIdAndEndpointCodeIgnoreCase(UUID mapId, String endpointCode);
     Page<Endpoint> findByActiveTrueAndPublicVisibleTrue(Pageable pageable);
     Page<Endpoint> findByActiveTrue(Pageable pageable);
