@@ -19,15 +19,20 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import org.hibernate.annotations.UuidGenerator;
+import org.hibernate.annotations.DynamicUpdate;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 import org.springframework.data.annotation.CreatedDate;
 import org.springframework.data.annotation.LastModifiedDate;
 import org.springframework.data.jpa.domain.support.AuditingEntityListener;
 import jakarta.persistence.EntityListeners;
 
 import java.time.Instant;
+import java.util.Set;
 import java.util.UUID;
 
 @Entity
+@DynamicUpdate
 @Table(name = "Account")
 @EntityListeners(AuditingEntityListener.class)
 @Getter
@@ -75,6 +80,22 @@ public class Account {
     @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false, length = 32)
     private AccountStatus status;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "patrol_schedule_robot_ids", columnDefinition = "JSON")
+    private Set<UUID> patrolScheduleRobotIds;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "battery_test_robot_ids", columnDefinition = "JSON")
+    private Set<UUID> batteryTestRobotIds;
+
+    public Set<UUID> getPatrolScheduleRobotIds() {
+        return patrolScheduleRobotIds == null ? Set.of() : patrolScheduleRobotIds;
+    }
+
+    public Set<UUID> getBatteryTestRobotIds() {
+        return batteryTestRobotIds == null ? Set.of() : batteryTestRobotIds;
+    }
 
     @Column(name = "last_login_at")
     private Instant lastLoginAt;

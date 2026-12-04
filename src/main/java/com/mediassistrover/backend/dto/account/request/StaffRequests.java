@@ -2,6 +2,9 @@ package com.mediassistrover.backend.dto.account.request;
 
 import jakarta.validation.constraints.*;
 
+import java.util.Set;
+import java.util.UUID;
+
 public final class StaffRequests {
     private StaffRequests() {}
     public record Create(
@@ -14,7 +17,9 @@ public final class StaffRequests {
             @Size(max=64) String departmentCode,
             @Size(max=100) String jobTitle,
             @Size(max=20) String contactExtension,
-            @Size(max=2048) String url) {}
+            @Size(max=2048) String url,
+            @Size(max=100) Set<@NotNull UUID> patrolScheduleRobotIds,
+            @Size(max=100) Set<@NotNull UUID> batteryTestRobotIds) {}
     /** Omitted avatar keeps the current image; an explicit null still clears it. */
     public static final class Update {
         @NotBlank @Size(max=160) private final String fullName;
@@ -25,6 +30,8 @@ public final class StaffRequests {
         @Size(max=100) private final String jobTitle;
         @Size(max=20) private final String contactExtension;
         @Size(max=2048) private String url;
+        @Size(max=100) private Set<@NotNull UUID> patrolScheduleRobotIds;
+        @Size(max=100) private Set<@NotNull UUID> batteryTestRobotIds;
         @com.fasterxml.jackson.annotation.JsonIgnore private boolean urlProvided;
 
         @com.fasterxml.jackson.annotation.JsonCreator
@@ -44,6 +51,12 @@ public final class StaffRequests {
         }
         @com.fasterxml.jackson.annotation.JsonSetter(value="url",nulls=com.fasterxml.jackson.annotation.Nulls.SET)
         public void setUrl(String value){url=value;urlProvided=true;}
+        @com.fasterxml.jackson.annotation.JsonSetter
+        public void setPatrolScheduleRobotIds(Set<UUID> ids) { patrolScheduleRobotIds = ids; }
+        @com.fasterxml.jackson.annotation.JsonSetter
+        public void setBatteryTestRobotIds(Set<UUID> ids) { batteryTestRobotIds = ids; }
+        public Set<UUID> patrolScheduleRobotIds() { return patrolScheduleRobotIds; }
+        public Set<UUID> batteryTestRobotIds() { return batteryTestRobotIds; }
         public String fullName(){return fullName;} public String email(){return email;} public String phone(){return phone;}
         public String staffCode(){return staffCode;} public String departmentCode(){return departmentCode;}
         public String jobTitle(){return jobTitle;} public String contactExtension(){return contactExtension;}

@@ -31,10 +31,55 @@ public class ScheduleServiceImpl implements ScheduleService {
     private final StaffOperationalScopePolicy staffScope; private final WorkflowExecutionReadiness readiness;
     private final ScheduleHardDeleteService scheduleDelete;
     private final PatrolWorkflowService patrol;
-    @Override @Transactional public ScheduleResponse create(ScheduleCreateRequest r,AccountPrincipal a,RequestMetadata md){staffScope.requireCurrentStaffOrAdmin(a);if(repository.existsByScheduleCodeIgnoreCase(r.scheduleCode()))throw new ConflictException("Schedule code already exists");validateShape(r);if(!r.inputTemplateJson().isObject())throw new BusinessRuleException("inputTemplateJson must be a JSON object");Workflow w=workflowRepository.findById(r.workflowId()).orElseThrow(()->new ResourceNotFoundException("Workflow not found: "+r.workflowId()));requireUsableWorkflow(w,a);if(a.role()==Role.STAFF&&r.robotId()!=null)throw new BusinessRuleException("Staff schedules use server-side robot selection");Robot robot=r.robotId()==null?null:robotRepository.findById(r.robotId()).orElseThrow(()->new ResourceNotFoundException("Robot not found: "+r.robotId()));patrol.validateScheduledRoute(w,robot,r.priority(),r.intervalSec(),r.inputTemplateJson());Schedule s=repository.save(Schedule.builder().workflow(w).robot(robot).createdByAccount(account(a.accountId())).scheduleCode(r.scheduleCode()).scheduleName(r.scheduleName()).scheduleType(r.scheduleType()).timezone(r.timezone()).startsAt(r.startsAt()).endsAt(r.endsAt()).intervalSec(r.intervalSec()).cronExpression(r.cronExpression()).inputTemplateJson(r.inputTemplateJson()).priority(r.priority()).misfirePolicy(r.misfirePolicy()).status(ScheduleStatus.PAUSED).build());audit(a,"SCHEDULE_CREATED",s,md);return mapper.toResponse(s);}
+    @Override @Transactional public ScheduleResponse create(ScheduleCreateRequest r, AccountPrincipal actor, RequestMetadata md) {
+        Account owner = staffScope.requireCurrentStaffOrAdmin(actor);
+        if (repository.existsByScheduleCodeIgnoreCase(r.scheduleCode())) throw new ConflictException("Schedule code already exists");
+        validateShape(r);
+        if (!r.inputTemplateJson().isObject()) throw new BusinessRuleException("inputTemplateJson must be a JSON object");
+        Workflow workflow = workflowRepository.findById(r.workflowId())
+                .orElseThrow(() -> new ResourceNotFoundException("Workflow not found: " + r.workflowId()));
+        requireUsableWorkflow(workflow, actor, r.robotId());
+        Robot robot = r.robotId() == null ? null : robotRepository.findById(r.robotId())
+                .orElseThrow(() -> new ResourceNotFoundException("Robot not found: " + r.robotId()));
+        patrol.validateScheduledRoute(workflow, robot, r.priority(), r.intervalSec(), r.inputTemplateJson());
+        Schedule schedule = repository.save(Schedule.builder().workflow(workflow).robot(robot).createdByAccount(owner)
+                .scheduleCode(r.scheduleCode()).scheduleName(r.scheduleName()).scheduleType(r.scheduleType())
+                .timezone(r.timezone()).startsAt(r.startsAt()).endsAt(r.endsAt()).intervalSec(r.intervalSec())
+                .cronExpression(r.cronExpression()).inputTemplateJson(r.inputTemplateJson()).priority(r.priority())
+                .misfirePolicy(r.misfirePolicy()).status(ScheduleStatus.PAUSED).build());
+        audit(actor, "SCHEDULE_CREATED", schedule, md);
+        return mapper.toResponse(schedule);
+    }
     @Override public ScheduleResponse get(UUID id,boolean includeDeleted,AccountPrincipal a){Schedule s=schedule(id);scope(s,a);if(!includeDeleted&&s.getStatus()==ScheduleStatus.RETIRED)throw new ResourceNotFoundException("Schedule not found: "+id);return mapper.toResponse(s);}
     @Override public Page<ScheduleResponse> list(ScheduleStatus status,boolean includeDeleted,AccountPrincipal a,Pageable p){staffScope.requireCurrentStaffOrAdmin(a);if(includeDeleted&&a.role()!=Role.ADMIN)throw new AccessDeniedException("includeDeleted requires ADMIN");Page<Schedule> page;if(a.role()==Role.ADMIN)page=status==null?(includeDeleted?repository.findAll(p):repository.findByStatusNot(ScheduleStatus.RETIRED,p)):repository.findByStatus(status,p);else page=status==null?repository.findByCreatedByAccountAccountIdAndStatusNot(a.accountId(),ScheduleStatus.RETIRED,p):repository.findByCreatedByAccountAccountIdAndStatus(a.accountId(),status,p);return page.map(mapper::toResponse);}
-    @Override @Transactional public ScheduleResponse activate(UUID id,AccountPrincipal a,RequestMetadata md){Schedule s=schedule(id);scope(s,a);if(s.getStatus()==ScheduleStatus.ACTIVE)return mapper.toResponse(s);if(s.getStatus()==ScheduleStatus.RETIRED)throw new BusinessRuleException("RETIRED schedule cannot be activated");requireUsableWorkflow(s.getWorkflow(),a);readiness.requireReady(s.getWorkflow());patrol.validateScheduledRoute(s.getWorkflow(),s.getRobot(),s.getPriority(),s.getIntervalSec(),s.getInputTemplateJson());Instant now=Instant.now(clock);if(s.getEndsAt()!=null&&!s.getEndsAt().isAfter(now))throw new BusinessRuleException("Schedule window has already ended");if(s.getRobot()!=null&&!PatrolWorkflowService.isPatrol(s.getWorkflow())&&repository.existsActiveRobotCollision(s.getRobot().getRobotId(),s.getStartsAt(),s.getEndsAt(),s.getScheduleId()))throw new ConflictException("Robot already has an overlapping ACTIVE schedule");s.setStatus(ScheduleStatus.ACTIVE);s.setNextRunAt(firstRun(s,now));if(s.getNextRunAt()==null)s.setStatus(ScheduleStatus.RETIRED);audit(a,"SCHEDULE_ACTIVATED",s,md);return mapper.toResponse(s);}
+    @Override @Transactional public ScheduleResponse activate(UUID id, AccountPrincipal actor, RequestMetadata md) {
+        Schedule schedule = schedule(id);
+        scope(schedule, actor);
+        Robot robot = schedule.getRobot();
+        UUID robotId = robot == null ? null : robot.getRobotId();
+        if (PatrolWorkflowService.isPatrol(schedule.getWorkflow()) && !patrolOwnerAllowed(schedule)) {
+            throw new AccessDeniedException("Schedule owner lacks patrol permission for this robot");
+        }
+        if (schedule.getStatus() == ScheduleStatus.ACTIVE) return mapper.toResponse(schedule);
+        if (schedule.getStatus() == ScheduleStatus.RETIRED) throw new BusinessRuleException("RETIRED schedule cannot be activated");
+        requireUsableWorkflow(schedule.getWorkflow(), actor, robotId);
+        readiness.requireReady(schedule.getWorkflow());
+        patrol.validateScheduledRoute(schedule.getWorkflow(), robot, schedule.getPriority(),
+                schedule.getIntervalSec(), schedule.getInputTemplateJson());
+        Instant now = Instant.now(clock);
+        if (schedule.getEndsAt() != null && !schedule.getEndsAt().isAfter(now)) {
+            throw new BusinessRuleException("Schedule window has already ended");
+        }
+        if (robotId != null && !PatrolWorkflowService.isPatrol(schedule.getWorkflow())
+                && repository.existsActiveRobotCollision(robotId, schedule.getStartsAt(), schedule.getEndsAt(), id)) {
+            throw new ConflictException("Robot already has an overlapping ACTIVE schedule");
+        }
+        schedule.setStatus(ScheduleStatus.ACTIVE);
+        schedule.setNextRunAt(firstRun(schedule, now));
+        if (schedule.getNextRunAt() == null) schedule.setStatus(ScheduleStatus.RETIRED);
+        audit(actor, "SCHEDULE_ACTIVATED", schedule, md);
+        return mapper.toResponse(schedule);
+    }
     @Override @Transactional public ScheduleResponse pause(UUID id,AccountPrincipal a,RequestMetadata md){Schedule s=schedule(id);scope(s,a);if(s.getStatus()==ScheduleStatus.PAUSED)return mapper.toResponse(s);if(s.getStatus()!=ScheduleStatus.ACTIVE)throw new BusinessRuleException("Only ACTIVE schedule can be paused");s.setStatus(ScheduleStatus.PAUSED);s.setNextRunAt(null);audit(a,"SCHEDULE_PAUSED",s,md);return mapper.toResponse(s);}
     @Override @Transactional public ScheduleResponse retire(UUID id,String reason,AccountPrincipal a,RequestMetadata md){Schedule s=schedule(id);scope(s,a);if(s.getStatus()==ScheduleStatus.RETIRED)return mapper.toResponse(s);ScheduleStatus before=s.getStatus();s.setStatus(ScheduleStatus.RETIRED);s.setNextRunAt(null);auditService.record(account(a.accountId()),"SCHEDULE_RETIRED","Schedule",id,Map.of("status",before.name()),Map.of("status","RETIRED","reason",reason),md);return mapper.toResponse(s);}
     @Override @Transactional public ScheduleResponse restore(UUID id,String reason,AccountPrincipal a,RequestMetadata md){Schedule s=schedule(id);scope(s,a);if(s.getStatus()!=ScheduleStatus.RETIRED)throw new BusinessRuleException("Only RETIRED schedule can be restored");s.setStatus(ScheduleStatus.PAUSED);s.setNextRunAt(null);auditService.record(account(a.accountId()),"SCHEDULE_RESTORED","Schedule",id,Map.of("status","RETIRED"),Map.of("status","PAUSED","reason",reason),md);return mapper.toResponse(s);}
@@ -57,6 +102,11 @@ public class ScheduleServiceImpl implements ScheduleService {
         for (Schedule schedule : due) {
             Instant fire = schedule.getNextRunAt();
             boolean isPatrol = PatrolWorkflowService.isPatrol(schedule.getWorkflow());
+            if (isPatrol && !patrolOwnerAllowed(schedule)) {
+                schedule.setStatus(ScheduleStatus.PAUSED);
+                schedule.setNextRunAt(null);
+                continue;
+            }
             Instant activeAt = isPatrol ? now : fire;
             if (schedule.getEndsAt() != null && activeAt.isAfter(schedule.getEndsAt())) {
                 schedule.setStatus(ScheduleStatus.RETIRED);
@@ -82,7 +132,32 @@ public class ScheduleServiceImpl implements ScheduleService {
     private Instant firstRun(Schedule s,Instant now){if(s.getStartsAt().isAfter(now))return s.getScheduleType()==ScheduleType.CRON?nextRun(s,s.getStartsAt().minusNanos(1)):s.getStartsAt();return s.getMisfirePolicy()==MisfirePolicy.FIRE_ONCE?now:nextRun(s,now);}
     private Instant nextRun(Schedule s,Instant after){return switch(s.getScheduleType()){case ONCE->null;case INTERVAL->after.plusSeconds(s.getIntervalSec());case CRON->{ZonedDateTime next=CronExpression.parse(s.getCronExpression()).next(after.atZone(ZoneId.of(s.getTimezone())));yield next==null?null:next.toInstant();}};}
     private void scope(Schedule s,AccountPrincipal a){staffScope.requireScheduleAccess(s,a);}
-    private void requireUsableWorkflow(Workflow w,AccountPrincipal a){if(w.getStatus()!=WorkflowStatus.PUBLISHED||!w.isAcceptsNewJobs())throw new BusinessRuleException("Schedule requires a published workflow accepting jobs");if(a.role()==Role.STAFF&&!STAFF_SERVICE_TYPES.contains(w.getServiceType().toUpperCase(Locale.ROOT)))throw new AccessDeniedException("Workflow service type is not available to Staff schedules");}
+    private void requireUsableWorkflow(Workflow workflow, AccountPrincipal actor, UUID robotId) {
+        if (workflow.getStatus() != WorkflowStatus.PUBLISHED || !workflow.isAcceptsNewJobs()) {
+            throw new BusinessRuleException("Schedule requires a published workflow accepting jobs");
+        }
+        if (actor.role() != Role.STAFF) return;
+        if (PatrolWorkflowService.isPatrol(workflow)) {
+            if (!hasPatrolGrant(staffScope.requireCurrentStaffOrAdmin(actor), robotId)) {
+                throw new AccessDeniedException("Patrol permission is required for this robot");
+            }
+            return;
+        }
+        if (!STAFF_SERVICE_TYPES.contains(workflow.getServiceType().toUpperCase(Locale.ROOT))) {
+            throw new AccessDeniedException("Workflow service type is not available to Staff schedules");
+        }
+        if (robotId != null) throw new BusinessRuleException("Staff schedules use server-side robot selection");
+    }
+    private boolean patrolOwnerAllowed(Schedule schedule) {
+        Account owner = schedule.getCreatedByAccount();
+        // Historical system/admin schedules retain their existing authorization.
+        if (owner == null || owner.getRole() == Role.ADMIN) return true;
+        return schedule.getRobot() != null && hasPatrolGrant(owner, schedule.getRobot().getRobotId());
+    }
+    private boolean hasPatrolGrant(Account owner, UUID robotId) {
+        return robotId != null && owner.getRole() == Role.STAFF && owner.getStatus() == AccountStatus.ACTIVE
+                && !owner.isMustChangePassword() && owner.getPatrolScheduleRobotIds().contains(robotId);
+    }
     private Schedule schedule(UUID id){return repository.findById(id).orElseThrow(()->new ResourceNotFoundException("Schedule not found: "+id));}
     private Account account(UUID id){return accountRepository.findById(id).orElseThrow(()->new ResourceNotFoundException("Account not found: "+id));}
     private void audit(AccountPrincipal a,String action,Schedule s,RequestMetadata md){auditService.record(account(a.accountId()),action,"Schedule",s.getScheduleId(),null,Map.of("status",s.getStatus().name()),md);}

@@ -51,12 +51,37 @@ class StaffMeUpdateTest {
  var storage=mock(com.mediassistrover.backend.storage.S3ObjectStorageService.class);
  var adminService=new com.mediassistrover.backend.service.impl.StaffServiceImpl(accounts,profiles,
    mock(org.springframework.security.crypto.password.PasswordEncoder.class),mock(StaffMapper.class),mock(RefreshTokenService.class),mock(AuditService.class),Clock.systemUTC(),storage,
-   mock(com.mediassistrover.backend.service.impl.StaffHardDeleteService.class));
+   mock(com.mediassistrover.backend.service.impl.StaffHardDeleteService.class),mock(RobotRepository.class));
  when(profiles.findById(p.getStaffProfileId())).thenReturn(Optional.of(p));
  p.setFaceStatus("READY");p.setFaceTemplate("approved");p.setFaceAvatarVersion(UUID.randomUUID());var version=p.getFaceAvatarVersion();
  adminService.update(p.getStaffProfileId(),omitted,a.getAccountId(),null);
  assertEquals("https://bucket/images/old.png",p.getUrl());assertEquals("approved",p.getFaceTemplate());assertEquals(version,p.getFaceAvatarVersion());
  adminService.update(p.getStaffProfileId(),cleared,a.getAccountId(),null);
  assertNull(p.getUrl());assertNull(p.getFaceTemplate());assertEquals("MISSING",p.getFaceStatus());assertNotEquals(version,p.getFaceAvatarVersion());verifyNoInteractions(storage);
+ }
+
+ @Test void adminRobotGrantUpdatePreservesOmittedFieldsAndRevokesExplicitEmpty() throws Exception {
+  var robotId = UUID.randomUUID();
+  var robots = mock(RobotRepository.class);
+  when(robots.findAllById(Set.of(robotId))).thenReturn(List.of(Robot.builder().robotId(robotId).status(RobotStatus.IDLE).build()));
+  when(profiles.findById(p.getStaffProfileId())).thenReturn(Optional.of(p));
+  var staff = new com.mediassistrover.backend.service.impl.StaffServiceImpl(accounts, profiles,
+    mock(org.springframework.security.crypto.password.PasswordEncoder.class), mock(StaffMapper.class),
+    mock(RefreshTokenService.class), mock(AuditService.class), Clock.systemUTC(),
+    mock(com.mediassistrover.backend.storage.S3ObjectStorageService.class),
+    mock(com.mediassistrover.backend.service.impl.StaffHardDeleteService.class), robots);
+  var json = new com.fasterxml.jackson.databind.ObjectMapper();
+  var base = "{\"fullName\":\"Staff\",\"email\":\"a@example.com\",\"staffCode\":\"STF1\"";
+  var updateType = com.mediassistrover.backend.dto.account.request.StaffRequests.Update.class;
+  var grant = json.readValue(base + ",\"patrolScheduleRobotIds\":[\"" + robotId + "\"]}", updateType);
+  a.setBatteryTestRobotIds(Set.of(robotId));
+  staff.update(p.getStaffProfileId(), grant, a.getAccountId(), null);
+  assertEquals(Set.of(robotId), a.getPatrolScheduleRobotIds());
+  assertEquals(Set.of(robotId), a.getBatteryTestRobotIds());
+
+  var revoke = json.readValue(base + ",\"batteryTestRobotIds\":[]}", updateType);
+  staff.update(p.getStaffProfileId(), revoke, a.getAccountId(), null);
+  assertEquals(Set.of(robotId), a.getPatrolScheduleRobotIds());
+  assertTrue(a.getBatteryTestRobotIds().isEmpty());
  }
 }

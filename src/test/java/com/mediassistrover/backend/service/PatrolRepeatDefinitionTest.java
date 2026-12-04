@@ -122,6 +122,29 @@ class PatrolRepeatDefinitionTest {
         verifyNoInteractions(f.execution);
     }
 
+    @Test void revokedStaffPatrolGrantPausesScheduleBeforeCreatingAnotherJob(){
+        var f = new ScheduleFixture(ScheduleType.INTERVAL);
+        var robot = Robot.builder().robotId(UUID.randomUUID()).build();
+        f.schedule.setRobot(robot);
+        f.schedule.setCreatedByAccount(Account.builder().accountId(UUID.randomUUID()).role(Role.STAFF)
+                .status(AccountStatus.ACTIVE).patrolScheduleRobotIds(Set.of(UUID.randomUUID())).build());
+        assertEquals(0, f.runner.runDue(f.now, 50));
+        assertEquals(ScheduleStatus.PAUSED, f.schedule.getStatus());
+        assertNull(f.schedule.getNextRunAt());
+        verifyNoInteractions(f.execution);
+    }
+
+    @Test void staffPatrolGrantForScheduledRobotAllowsDueJob(){
+        var f = new ScheduleFixture(ScheduleType.ONCE);
+        UUID robotId = UUID.randomUUID();
+        f.schedule.setRobot(Robot.builder().robotId(robotId).build());
+        f.schedule.setCreatedByAccount(Account.builder().accountId(UUID.randomUUID()).role(Role.STAFF)
+                .status(AccountStatus.ACTIVE).patrolScheduleRobotIds(Set.of(robotId)).build());
+        when(f.execution.createForSchedule(eq(f.schedule), any(), any()))
+                .thenReturn(Job.builder().jobId(UUID.randomUUID()).build());
+        assertEquals(1, f.runner.runDue(f.now, 50));
+    }
+
     @Test void firstCronFireUsesTimezoneAndNeverFiresAtAnUnmatchedStartsAt(){
         var f=new ScheduleFixture(ScheduleType.CRON);f.schedule.setCronExpression("0 0 8 * * *");
         f.schedule.setStatus(ScheduleStatus.PAUSED);

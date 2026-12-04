@@ -6,10 +6,13 @@ import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.*;
 import com.mediassistrover.backend.repository.*;
+import com.mediassistrover.backend.security.AccountPrincipal;
+import com.mediassistrover.backend.validation.StaffOperationalScopePolicy;
 import jakarta.validation.constraints.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -43,6 +46,8 @@ public class RobotBatteryPolicyService {
     private final AuditService audit;
     private final ObjectMapper json;
     private final Clock clock;
+    private final StaffOperationalScopePolicy staffScope;
+    private final SosResponderRouting sosRouting;
     @org.springframework.beans.factory.annotation.Autowired private RobotCommandOutboxRepository warningCommands;
     @Value("${app.battery.low-percent:10}") private int lowThreshold=10;
     @Value("${app.battery.critical-percent:5}") private int criticalThreshold=5;
@@ -57,12 +62,16 @@ public class RobotBatteryPolicyService {
                          int lowThreshold,int criticalThreshold,int rearmThreshold,boolean foregroundBlocked,
                          UUID returnJobId,UUID chargerEndpointId,String blockedReason,Instant lastEvaluatedAt,
                          boolean testMode,Instant testExpiresAt,boolean dryRun,BigDecimal requestedPercent,
-                         boolean wouldAlert,boolean wouldReturn,List<Charger> eligibleChargers,UUID warningJobId) { }
+                         boolean wouldAlert,boolean wouldReturn,List<Charger> eligibleChargers,UUID warningJobId,
+                         boolean canRunBatteryTest,boolean canEndBatteryTest) { }
     private static final RequestMetadata SYSTEM=new RequestMetadata(null,"battery-policy",null);
     private static final Set<JobStatus> TERMINAL=Set.of(JobStatus.SUCCEEDED,JobStatus.FAILED,JobStatus.CANCELLED);
 
-    @Transactional(readOnly=true) public Status current(UUID robotId) {
-        Robot robot=required(robotId);return view(robot,policies.findById(robotId).orElse(null),false,null,null);
+    @Transactional(readOnly=true) public Status current(UUID robotId, AccountPrincipal principal) {
+        Account actor = staffScope.requireCurrentStaffOrAdmin(principal);
+        Robot robot = required(robotId);
+        RobotBatteryPolicy row = policies.findById(robotId).orElse(null);
+        return view(robot, row, false, null, null, canRunTest(actor, robot), canEndTest(actor, robotId, row));
     }
     @Transactional(readOnly=true) public List<Charger> chargers(UUID robotId) {return chargerRows(required(robotId)).stream().map(this::charger).toList();}
 
@@ -167,15 +176,26 @@ public class RobotBatteryPolicyService {
                 Map.of("episodeId",row.getEpisodeId(),"selection",request!=null && request.endpointId()!=null?request.endpointId().toString():"AUTO"),metadata);
     }
 
-    @Transactional public Status test(UUID robotId,TestRequest request,UUID actorId,RequestMetadata metadata) {
+    @Transactional public Status test(UUID robotId,TestRequest request,AccountPrincipal principal,RequestMetadata metadata) {
         Robot robot=required(robotId);BigDecimal percent=request.percent();
-        if(request.dryRun()==null || request.dryRun())return view(robot,policies.findById(robotId).orElse(null),true,percent,previewReason(robot,request.endpointId()));
+        if(request.dryRun()==null || request.dryRun()){
+            Account actor = requireTestOperator(principal, robot);
+            RobotBatteryPolicy row = policies.findById(robotId).orElse(null);
+            return view(robot, row, true, percent, previewReason(robot,request.endpointId()), true,
+                    canEndTest(actor, robotId, row));
+        }
         // Execution is explicit. The real Robot and MQTT battery fields remain untouched.
+        requireTestOperator(principal, robot);
         jobs.lockRobotJobs(robotId,JobOccupancyPolicy.NON_TERMINAL);
-        robot=robots.findByIdForUpdate(robotId).orElseThrow();RobotBatteryPolicy row=row(robotId);
+        robot=robots.findByIdForUpdate(robotId).orElseThrow();
+        Account actor = requireTestOperator(principal, robot);
+        RobotBatteryPolicy row=row(robotId);
+        if (actor.getRole() == Role.STAFF && isTestEpisode(row)) {
+            throw new ConflictException("End the current battery test before starting another");
+        }
         if(returnActive(row) || row.isCriticalLatched())throw new ConflictException("An active battery return/critical episode already exists");
         if(request.endpointId()!=null)requireCharger(robot,request.endpointId());
-        newEpisode(row);row.setTestPercent(percent);row.setTestActorId(actorId);
+        newEpisode(row);row.setTestPercent(percent);row.setTestActorId(actor.getAccountId());
         row.setReturnSource("TEST");
         row.setTestExpiresAt(clock.instant().plusSeconds(request.ttlSec()==null?120:Math.max(15,Math.min(300,request.ttlSec()))));
         row.setChargerEndpointId(request.endpointId());row.setLastEvaluatedAt(clock.instant());
@@ -186,22 +206,61 @@ public class RobotBatteryPolicyService {
             row.setCriticalLatched(true);row.setReturnRequested(true);row.setState("RETURN_REQUESTED");
             alerts.raise(robot,row.getEpisodeId(),"CRITICAL",percent,"Explicit battery critical test; stop receipts and all normal navigation safety gates still apply");row.setCriticalNotified(true);
         }
-        audit.record(account(actorId),"BATTERY_POLICY_TEST_EXECUTED","Robot",robotId,null,
+        audit.record(actor,"BATTERY_POLICY_TEST_EXECUTED","Robot",robotId,null,
                 Map.of("testPercent",percent,"expiresAt",row.getTestExpiresAt(),"episodeId",row.getEpisodeId()),metadata);
-        return view(robot,row,false,percent,null);
+        return view(robot,row,false,percent,null,true,true);
     }
 
     /** End synthetic authority only; a real critical episode always keeps its safety hold. */
-    @Transactional public void endTest(UUID robotId,UUID actorId,RequestMetadata metadata) {
+    @Transactional public boolean endTest(UUID robotId,AccountPrincipal principal,RequestMetadata metadata) {
+        requireTestGrant(staffScope.requireCurrentStaffOrAdmin(principal), robotId);
         jobs.lockRobotJobs(robotId,JobOccupancyPolicy.NON_TERMINAL);
         Robot robot=robots.findByIdForUpdate(robotId).orElseThrow(()->new ResourceNotFoundException("Robot not found"));
+        Account actor = staffScope.requireCurrentStaffOrAdmin(principal);
+        requireTestGrant(actor, robotId);
         var row=policies.findById(robotId).orElse(null);
-        if(row==null || !Set.of("TEST","TEST_EXPIRED").contains(row.getReturnSource()))return;
+        if(!isTestEpisode(row))return false;
+        if(!canEndTest(actor, robotId, row)) throw new AccessDeniedException("This battery test belongs to another operator");
         UUID episode=row.getEpisodeId();row.setTestPercent(null);row.setTestExpiresAt(null);row.setTestActorId(null);row.setCriticalLatched(false);
         if(returnActive(row)){row.setReturnSource("TEST_EXPIRED");row.setReturnRequested(true);row.setState("WAITING_FOR_STOP");}
         else reset(row);
-        audit.record(account(actorId),"BATTERY_POLICY_TEST_ENDED","Robot",robot.getRobotId(),null,
+        audit.record(actor,"BATTERY_POLICY_TEST_ENDED","Robot",robot.getRobotId(),null,
                 Map.of("episodeId",episode,"awaitingStop",row.isReturnRequested()),metadata);
+        return true;
+    }
+
+    private Account requireTestOperator(AccountPrincipal principal, Robot robot) {
+        Account actor = staffScope.requireCurrentStaffOrAdmin(principal);
+        if (!canRunTest(actor, robot)) {
+            throw new AccessDeniedException("Battery testing requires robot permission and the on-duty SOS assignment");
+        }
+        return actor;
+    }
+
+    private void requireTestGrant(Account actor, UUID robotId) {
+        if (!hasTestGrant(actor, robotId)) throw new AccessDeniedException("Battery test permission is required for this robot");
+    }
+
+    private boolean hasTestGrant(Account actor, UUID robotId) {
+        return actor.getRole() == Role.ADMIN || actor.getBatteryTestRobotIds().contains(robotId);
+    }
+
+    private boolean canRunTest(Account actor, Robot robot) {
+        if (actor.getRole() == Role.ADMIN) return true;
+        if (!hasTestGrant(actor, robot.getRobotId()) || robot.getStatus() == RobotStatus.RETIRED) return false;
+        FacilityMap map = activeMap(robot);
+        if (map == null || map.getStatus() != MapStatus.ACTIVE) return false;
+        Account responder = sosRouting.resolve(map, clock.instant(), null).responder();
+        return responder != null && actor.getAccountId().equals(responder.getAccountId());
+    }
+
+    private boolean canEndTest(Account actor, UUID robotId, RobotBatteryPolicy row) {
+        return isTestEpisode(row) && hasTestGrant(actor, robotId)
+                && (actor.getRole() == Role.ADMIN || actor.getAccountId().equals(row.getTestActorId()));
+    }
+
+    private boolean isTestEpisode(RobotBatteryPolicy row) {
+        return row != null && ("TEST".equals(row.getReturnSource()) || "TEST_EXPIRED".equals(row.getReturnSource()));
     }
 
     /** Retry entry point. Intent/alerts commit separately from optional graph preparation and motor work. */
@@ -358,7 +417,8 @@ public class RobotBatteryPolicyService {
             alerts.raise(robot,row.getEpisodeId(),"BLOCKED",effectivePercent(row,batteries.current(robot.getRobotId())),reason);
         row.setBlockedReason(reason);row.setState("BLOCKED");
     }
-    private Status view(Robot robot,RobotBatteryPolicy row,boolean dryRun,BigDecimal requested,String previewReason) {
+    private Status view(Robot robot,RobotBatteryPolicy row,boolean dryRun,BigDecimal requested,String previewReason,
+                        boolean canRunTest, boolean canEndTest) {
         BatteryResponse measured=batteries.current(robot.getRobotId());boolean fresh=usable(measured);
         BigDecimal test=requested!=null?requested:row!=null && testActive(row)?row.getTestPercent():null;
         return new Status(robot.getRobotId(),row==null?"NORMAL":row.getState(),row==null?null:row.getEpisodeId(),
@@ -367,7 +427,8 @@ public class RobotBatteryPolicyService {
                 row==null?null:row.getReturnJobId(),row==null?null:row.getChargerEndpointId(),dryRun?previewReason:row==null?null:row.getBlockedReason(),
                 row==null?null:row.getLastEvaluatedAt(),row!=null && testActive(row),row==null?null:row.getTestExpiresAt(),dryRun,test,
                 test!=null && test.compareTo(BigDecimal.valueOf(low()))<=0,test!=null && test.compareTo(BigDecimal.valueOf(critical()))<=0,
-                chargerRows(robot).stream().map(this::charger).toList(),row==null?null:row.getWarningJobId());
+                chargerRows(robot).stream().map(this::charger).toList(),row==null?null:row.getWarningJobId(),
+                canRunTest,canEndTest);
     }
     private Robot required(UUID id){return robots.findById(id).orElseThrow(()->new ResourceNotFoundException("Robot not found: "+id));}
     private RobotBatteryPolicy row(UUID id){return policies.findById(id).orElseGet(()->{var value=new RobotBatteryPolicy();value.setRobotId(id);return policies.save(value);});}

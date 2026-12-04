@@ -5,6 +5,7 @@ import com.mediassistrover.backend.enums.AuthProvider;
 import com.mediassistrover.backend.enums.Role;
 
 import java.time.Instant;
+import java.util.Set;
 import java.util.UUID;
 
 public record AccountResponse(
@@ -20,6 +21,8 @@ public record AccountResponse(
         Instant lastLoginAt,
         boolean mustChangePassword,
         Instant createdAt,
-        Instant updatedAt
+        Instant updatedAt,
+        Set<UUID> patrolScheduleRobotIds,
+        Set<UUID> batteryTestRobotIds
 ) {
 }
