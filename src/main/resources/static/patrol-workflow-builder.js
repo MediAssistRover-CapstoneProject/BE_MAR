@@ -70,13 +70,11 @@
     const host=options.element,catalog=RobotDataCatalog.create({getToken:options.getToken}),storageKey='mar.patrol-template-schedule.v1';
     host.innerHTML=`<style>
       #patrolWorkflowBuilder .patrol-point{margin:10px 0;padding:10px;border:1px solid #ddd;border-radius:6px}
-      #patrolWorkflowBuilder .patrol-point .fields{grid-template-columns:minmax(140px,1fr) minmax(200px,3fr)}
-      #patrolWorkflowBuilder .patrol-point label{margin:0}#patrolWorkflowBuilder .patrol-point small{margin:4px 0}
-      @media(max-width:650px){#patrolWorkflowBuilder .patrol-point .fields{grid-template-columns:1fr}}
+      #patrolWorkflowBuilder .patrol-point label{margin:0}
     </style><h2>Chạy tuần tra</h2>
       <p>Chọn 3–11 điểm theo thứ tự robot sẽ ghé. Phát hiện té ngã chạy liên tục trong phiên robot.</p>
       <small id="patrolMonitorStatus" role="status">Mở phiên robot để kiểm tra trạng thái theo dõi liên tục.</small>
-      <button id="patrolLoad" type="button">Tải bản đồ và điểm đến</button><button id="patrolUseMap" type="button">Dùng bản đồ đang mở</button>
+      <button id="patrolLoad" type="button">Tải lại bản đồ và điểm đến</button>
       <div id="patrolConfig"><div class="fields">
       <label>Số điểm ghé<select id="patrolCount">${Array.from({length:9},(_,i)=>'<option value="'+(i+3)+'">'+(i+3)+' điểm</option>').join('')}</select></label>
       <label>Bản đồ<select id="patrolMap"><option value="">Chọn map</option></select></label>
@@ -85,9 +83,9 @@
       </div>
       <ol id="patrolPoints"></ol><small id="patrolMapStatus" role="status">Chọn map để tải endpoint và nhóm cùng phòng.</small></div>
       <button id="patrolRun" type="button">Chạy tuần tra</button>
-      <small>Theo dõi, tạm dừng hoặc hủy lượt tại mục Chạy workflow đã xuất bản.</small>
+      <small><a href="#publishedWorkflowRunner">Theo dõi, tạm dừng hoặc hủy lượt</a></small>
       <details id="patrolSchedule"><summary>Đặt lịch tuần tra</summary><div id="patrolScheduleConfig"><div class="fields">
-      <label>Mã lịch<input id="patrolScheduleCode" maxlength="64" placeholder="PATROL_MORNING"></label><label>Tên lịch<input id="patrolScheduleName" maxlength="160" placeholder="Tuần tra buổi sáng"></label>
+      <label>Tên lịch<input id="patrolScheduleName" maxlength="160" placeholder="Tuần tra buổi sáng"></label>
       <label>Kiểu lịch<select id="patrolScheduleType"><option value="ONCE">Một lần</option><option value="INTERVAL">Lặp theo khoảng thời gian</option><option value="CRON">Cron</option></select></label>
       <label>Múi giờ IANA<input id="patrolTimezone" value="Asia/Ho_Chi_Minh" maxlength="64"></label>
       <label>Bắt đầu (giờ máy tính)<input id="patrolStartsAt" type="datetime-local"></label><label>Kết thúc (tùy chọn, giờ máy tính)<input id="patrolEndsAt" type="datetime-local"></label>
@@ -124,7 +122,7 @@
     function render(){
       monitorStatus();const lock=state.busy||state.loading||!!state.pendingSchedule,groups=validGroups(state.mapId,state.endpoints,state.groups,state.members);
       for(const el of host.querySelectorAll('#patrolConfig input,#patrolConfig select,#patrolConfig button,#patrolScheduleConfig input,#patrolScheduleConfig select'))el.disabled=lock;
-      $('patrolLoad').disabled=$('patrolUseMap').disabled=lock;
+      $('patrolLoad').disabled=lock;
       $('patrolRun').disabled=lock;
       $('patrolCreateSchedule').disabled=state.busy||state.loading;
       $('patrolCreateSchedule').textContent=state.pendingSchedule?'Kiểm tra / gửi lại cùng lịch':'Tạo lịch tạm dừng';
@@ -132,16 +130,28 @@
       $('patrolIntervalLabel').hidden=$('patrolScheduleType').value!=='INTERVAL';$('patrolCronLabel').hidden=$('patrolScheduleType').value!=='CRON';
       $('patrolPoints').replaceChildren();
       state.points.forEach((point,index)=>{
-        const line=document.createElement('li');line.className='patrol-point';const fields=document.createElement('div');fields.className='fields';
-        const modeLabel=document.createElement('label'),mode=document.createElement('select');modeLabel.append(document.createTextNode('Điểm '+(index+1)+' · cách chọn'),mode);mode.add(new Option('Một endpoint','endpoint'));mode.add(new Option('Nhóm hai điểm cùng phòng','group'));mode.value=point.mode||'endpoint';
-        const targetLabel=document.createElement('label'),target=document.createElement('select');targetLabel.append(document.createTextNode(mode.value==='group'?'Nhóm điểm đến':'Endpoint'),target);
-        fill(target,mode.value==='group'?groups:state.endpoints,'Chọn '+(mode.value==='group'?'nhóm':'endpoint'),point.endpointGroupId||point.endpointId);mode.disabled=target.disabled=lock;
-        mode.onchange=()=>{state.points[index]={mode:mode.value};render();};target.onchange=()=>{state.points[index]=mode.value==='group'?{mode:'group',endpointGroupId:target.value}:{mode:'endpoint',endpointId:target.value};};
-        fields.append(modeLabel,targetLabel);line.append(fields);
+        const line=document.createElement('li');line.className='patrol-point';
+        const label=document.createElement('label'),target=document.createElement('select');
+        label.append(document.createTextNode('Điểm ghé '+(index+1)),target);
+        target.add(new Option('Chọn điểm đến',''));
+        for(const [name,rows,prefix] of [['Điểm đến',state.endpoints,'endpoint:'],['Nhóm điểm có dự phòng',groups,'group:']]){
+          if(!rows.length)continue;
+          const list=document.createElement('optgroup');list.label=name;
+          for(const row of rows)list.append(new Option(row.label,prefix+row.id));
+          target.append(list);
+        }
+        const selected=point.endpointGroupId?'group:'+point.endpointGroupId:point.endpointId?'endpoint:'+point.endpointId:'';
+        if([...target.options].some(option=>option.value===selected))target.value=selected;
+        target.disabled=lock;
+        target.onchange=()=>{
+          const [kind,id]=target.value.split(':');
+          state.points[index]=kind==='group'?{endpointGroupId:id}:id?{endpointId:id}:{};
+        };
+        line.append(label);
         for(const [label,delta]of [['↑',-1],['↓',1]]){const button=document.createElement('button');button.type='button';button.textContent=label;button.setAttribute('aria-label',(delta<0?'Đưa lên':'Đưa xuống')+' điểm '+(index+1));button.disabled=lock||index+delta<0||index+delta>=state.points.length;button.onclick=()=>{[state.points[index],state.points[index+delta]]=[state.points[index+delta],state.points[index]];render();};line.append(button);}
         $('patrolPoints').append(line);
       });
-      if(state.schedule)$('patrolScheduleStatus').textContent='Lịch '+state.schedule.scheduleCode+' · '+state.schedule.status+' · '+state.schedule.scheduleId;
+      if(state.schedule)$('patrolScheduleStatus').textContent='Lịch '+(state.schedule.scheduleName||state.schedule.scheduleCode)+' · '+state.schedule.status;
     }
     async function loadMap(mapId){
       const epoch=++state.generation,credential=token(),previous=state.mapId===mapId?state.points:state.points.map(()=>({}));
@@ -154,24 +164,24 @@
         state.endpoints=result[0].value.filter(row=>validEndpoint(row,mapId));
         state.groups=result[1].status==='fulfilled'?result[1].value:[];state.members=result[2].status==='fulfilled'?result[2].value:[];
         const groups=validGroups(mapId,state.endpoints,state.groups,state.members);let removed=0;
-        state.points=previous.map(point=>{if(point.endpointId&&!state.endpoints.some(row=>sameId(row.id,point.endpointId))||point.endpointGroupId&&!groups.some(row=>sameId(row.id,point.endpointGroupId))){removed++;return {mode:point.mode};}return point;});
+        state.points=previous.map(point=>{if(point.endpointId&&!state.endpoints.some(row=>sameId(row.id,point.endpointId))||point.endpointGroupId&&!groups.some(row=>sameId(row.id,point.endpointGroupId))){removed++;return {};}return point;});
         const errors=result.slice(1).filter(row=>row.status==='rejected').map(row=>row.reason.message);
         $('patrolMapStatus').textContent=state.endpoints.length+' endpoint · '+groups.length+' nhóm hai điểm hợp lệ.'+(removed?' Đã bỏ '+removed+' điểm không còn hợp lệ; chọn lại trước khi chạy.':'')+(errors.length?' Chưa tải được nhóm: '+errors.join('; '):'');
         return true;
       }catch(error){if(epoch===state.generation)say(error.message);return false;}
       finally{if(epoch===state.generation){state.loading=false;render();}}
     }
-    async function loadMaps(preferred){
+    async function loadMaps(){
       if(state.busy||state.pendingSchedule)return;
-      const epoch=++state.generation,credential=token();state.loading=true;state.token=credential;render();
+      const epoch=++state.generation,credential=token();state.loading=true;state.templates=[];state.token=credential;render();
       try{
-        const result=await Promise.allSettled([catalog.maps(),api('/api/v1/admin/patrol-workflows/templates')]);
+        const result=await catalog.maps();
         if(state.closed||epoch!==state.generation||credential!==token())return;
-        const errors=[];
-        if(result[1].status==='fulfilled'&&Array.isArray(result[1].value))state.templates=result[1].value;else{state.templates=[];errors.push('Mẫu workflow: '+(result[1].reason?.message||'phản hồi không hợp lệ'));}
-        if(result[0].status==='rejected')throw result[0].reason;
-        fill($('patrolMap'),result[0].value.filter(row=>row.raw.status==='ACTIVE'),'Chọn map',preferred||state.mapId||options.getNavigation?.()?.meta?.map_id);
-        state.loading=false;const loaded=await loadMap($('patrolMap').value);if(loaded)say(errors.length?errors.join('\n'):'Đã tải danh sách. Chọn đủ '+count()+' điểm.');
+        const maps=result.filter(row=>row.raw.status==='ACTIVE');
+        const choices=[state.mapId,options.getNavigation?.()?.meta?.map_id,maps.length===1?maps[0].id:null];
+        const selected=choices.find(id=>maps.some(row=>sameId(row.id,id)));
+        fill($('patrolMap'),maps,'Chọn bản đồ',selected);
+        state.loading=false;const loaded=await loadMap($('patrolMap').value);if(loaded)say('');
       }catch(error){if(epoch===state.generation)say(error.message);}
       finally{if(epoch===state.generation){state.loading=false;render();}}
     }
@@ -181,6 +191,11 @@
     }
     async function mutate(action){if(state.busy||state.loading)return;state.busy=true;render();try{await action();}catch(error){say(error.message);}finally{state.busy=false;render();}}
     async function prepare(){
+      if(!state.templates.length){
+        const list=await api('/api/v1/admin/patrol-workflows/templates');
+        if(!Array.isArray(list))throw Error('BE trả danh sách mẫu tuần tra không hợp lệ.');
+        state.templates=list;
+      }
       const ready=selectedTemplate();if(ready)return ready;
       const checkpointCount=count(),result=await api('/api/v1/admin/patrol-workflows/templates',{checkpointCount});
       if(result?.checkpointCount!==checkpointCount||!result.available||!UUID.test(result.workflowId||''))throw Error('BE chưa trả về mẫu workflow hợp lệ. Tải lại danh sách để kiểm tra.');
@@ -203,7 +218,6 @@
       throw Error('Chưa tải đủ lịch để đối chiếu yêu cầu cũ.');
     }
     $('patrolLoad').onclick=()=>{catalog.invalidate();loadMaps();};
-    $('patrolUseMap').onclick=()=>{const map=options.getNavigation?.()?.meta?.map_id;if(!map){say('Mở bản đồ ở phần dẫn đường trước hoặc chọn từ danh sách.');return;}catalog.invalidate();loadMaps(map);};
     $('patrolMap').onchange=()=>loadMap($('patrolMap').value);
     $('patrolCount').onchange=()=>{const previous=state.points.length;state.points=Array.from({length:count()},(_,index)=>state.points[index]||{});say(previous>count()?'Đã bỏ các điểm sau vị trí '+count()+'. Kiểm tra lại thứ tự tuyến.':'Chọn đủ '+count()+' điểm theo thứ tự.');render();};
     $('patrolScheduleType').onchange=render;
@@ -219,13 +233,14 @@
           &&performance.now()-nav.receivedAt<=15000&&Array.isArray(capabilities)&&!capabilities.includes('continuous-fall-v1'))
         throw Error('Phiên robot chưa bật phát hiện té ngã liên tục. Bật theo dõi té ngã khi mở phiên rồi thử lại.');
       $('patrolJson').textContent=JSON.stringify({workflowId:template.workflowId,inputs:value},null,2);
-      await options.onRun(template.workflowId,value);say('Đã chuyển yêu cầu sang mục Chạy workflow đã xuất bản. Xem Job ID, trạng thái hoặc nút gửi lại cùng yêu cầu tại đó.');
+      const jobId=await options.onRun(template.workflowId,value);
+      say(jobId?'Đã tạo job '+jobId+'.':'Xem trạng thái yêu cầu ở mục Chạy workflow đã xuất bản.');
     });
     $('patrolCreateSchedule').onclick=()=>mutate(async()=>{
       let body=state.pendingSchedule;
       if(body){const found=await findSchedule(body);if(found){state.schedule=found;state.pendingSchedule=null;persist();say('Đã tìm thấy lịch từ yêu cầu trước. Kiểm tra trạng thái lịch bên trên.');return;}}
       else{
-        const value=inputs(),template=await prepare();body=scheduleRequest({scheduleCode:$('patrolScheduleCode').value,scheduleName:$('patrolScheduleName').value,scheduleType:$('patrolScheduleType').value,timezone:$('patrolTimezone').value,startsAt:$('patrolStartsAt').value,endsAt:$('patrolEndsAt').value,intervalSec:$('patrolInterval').value,cronExpression:$('patrolCron').value},template.workflowId,String(options.getRobotId?.()||'').trim(),value);
+        const value=inputs(),template=await prepare();body=scheduleRequest({scheduleCode:'PATROL_'+crypto.randomUUID(),scheduleName:$('patrolScheduleName').value,scheduleType:$('patrolScheduleType').value,timezone:$('patrolTimezone').value,startsAt:$('patrolStartsAt').value,endsAt:$('patrolEndsAt').value,intervalSec:$('patrolInterval').value,cronExpression:$('patrolCron').value},template.workflowId,String(options.getRobotId?.()||'').trim(),value);
         state.pendingSchedule=body;persist();
       }
       try{const result=await api('/api/v1/schedules',body);if(!UUID.test(result?.scheduleId||''))throw Error('BE chưa trả về Schedule ID hợp lệ.');state.schedule=result;state.pendingSchedule=null;persist();$('patrolJson').textContent=JSON.stringify(result,null,2);say('Đã tạo lịch '+body.scheduleName+' ở trạng thái '+result.status+'. Bấm Kích hoạt lịch để cho phép chạy.');}
@@ -234,7 +249,14 @@
     $('patrolActivateSchedule').onclick=()=>mutate(async()=>{if(!state.schedule)throw Error('Tạo lịch trước.');state.schedule=await api('/api/v1/schedules/'+encodeURIComponent(state.schedule.scheduleId)+'/activate',{});persist();$('patrolJson').textContent=JSON.stringify(state.schedule,null,2);say('Lịch '+state.schedule.scheduleCode+' · '+state.schedule.status+'. BE sẽ kiểm tra robot và phiên navigation khi tới lượt chạy.');});
     window.addEventListener('pagehide',()=>{state.closed=true;state.generation++;});window.addEventListener('pageshow',()=>{state.closed=false;});
     if(state.pendingSchedule)say('Có yêu cầu tạo lịch chưa xác nhận từ phiên trước. Bấm Kiểm tra / gửi lại cùng lịch để đối chiếu.');render();
-    return {loadMaps,refreshContext:monitorStatus,isActive:()=>!!state.pendingSchedule};
+    function refreshContext(){
+      monitorStatus();
+      if(state.mapId||state.busy||state.loading||state.pendingSchedule||state.closed||state.token!==token())return;
+      const active=options.getNavigation?.()?.meta?.map_id,control=$('patrolMap');
+      const match=[...control.options].find(option=>option.value&&sameId(option.value,active));
+      if(match){control.value=match.value;loadMap(match.value);}
+    }
+    return {loadMaps,refreshContext,isActive:()=>!!state.pendingSchedule};
   }
   return {request,scheduleRequest,eligibleGroups,validGroups,MIN_CHECKPOINTS,MAX_CHECKPOINTS,mount};
 });

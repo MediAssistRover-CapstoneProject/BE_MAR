@@ -359,7 +359,7 @@
       $('publishedPage').textContent=result.totalElements?('Trang '+(state.page+1)+' / '+state.pageCount+' · '+result.totalElements+' workflow'):'Chưa có workflow đã xuất bản nhận job mới.';
       clearDefinition();say('Chọn workflow để tải schema và inputs mặc định.');
     }
-    async function loadDefinition(){
+    async function loadDefinition(value){
       const id=$('publishedWorkflow').value;clearDefinition();if(!id)return;
       const detail=await api('/api/v1/workflows/published/'+encodeURIComponent(id));
       if(detail.workflow?.workflowId!==id)throw Error('Workflow trả về không trùng với lựa chọn.');
@@ -369,7 +369,7 @@
       $('publishedDescription').textContent=workflow.description||'';
       $('publishedMetadata').textContent=workflow.workflowCode+' v'+workflow.versionNo+' · '+workflow.serviceType+' · '+(detail.steps||[]).filter(step=>step.enabled!==false).length+' bước · Khả năng cần có: '+JSON.stringify(workflow.requiredCapabilitiesJson||[]);
       $('publishedSchema').textContent=JSON.stringify(workflow.inputSchemaJson||{},null,2);
-      setInputs(initialInputs(workflow));
+      setInputs(value===undefined?initialInputs(workflow):copy(value));
       for(const step of (detail.steps||[]).filter(item=>item.enabled!==false).slice().sort((a,b)=>(a.sequenceNo??0)-(b.sequenceNo??0))){
         const item=document.createElement('li');item.textContent=step.stepCode+' · '+step.stepTypeCode+(step.stepName?' · '+step.stepName:'');$('publishedDefinitionSteps').append(item);
       }
@@ -547,10 +547,12 @@
       if(state.busy||unknown())throw Error('Hoàn tất yêu cầu tạo job hiện tại trước khi chọn tuyến mới.');
       state.busy=true;render();
       try{
-        await loadPage(0);
-        if(![...$('publishedWorkflow').options].some(option=>option.value===id))$('publishedWorkflow').add(new Option('Tuyến vừa publish',id));
-        $('publishedWorkflow').value=id;await loadDefinition();
-        if(value!==undefined)setInputs(copy(value));
+        const select=$('publishedWorkflow');
+        let option=[...select.options].find(item=>item.value===id);
+        if(!option){option=new Option(id,id);select.add(option);}
+        select.value=id;
+        await loadDefinition(value);
+        option.text=state.definition.workflow.workflowName;
       }finally{state.busy=false;render();}
     }
     async function runWorkflow(id,value){

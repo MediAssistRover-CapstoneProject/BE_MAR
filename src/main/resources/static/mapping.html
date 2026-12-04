@@ -83,7 +83,7 @@
 
 <details class="panel"><summary>Trạng thái nhiệm vụ</summary><pre id="state"></pre></details>
 <script src="/robot-data-selectors.js?v=20261124-endpoint-groups"></script>
-<script src="/mapping-autonomy.js?v=20261117-cadence"></script>
+<script src="/mapping-autonomy.js?v=20261204-lease-retry"></script>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);let job='',session='',mapping=false,timer=null,busy=false,polling=false,cameraStreaming=false,recovery=false,manualSource=null;const images={};
@@ -437,8 +437,8 @@ autoMapping=MappingAutonomy.mount({
 });buttons();
 </script>
 <script src="/robot-test-workflow.js?v=20261117-speed"></script>
-<script src="/published-workflow-runner.js?v=20261202-patrol-v5"></script>
-<script src="/patrol-workflow-builder.js?v=20261202-patrol-v5"></script>
+<script src="/published-workflow-runner.js?v=20261203-patrol-form"></script>
+<script src="/patrol-workflow-builder.js?v=20261203-patrol-form"></script>
 <script src="/endpoint-group-editor.js?v=20261127-single-fallback"></script>
 <script>
 let workflowRunner,publishedRunner,patrolBuilder,savedMapNavigation;
@@ -543,7 +543,10 @@ savedMapNavigation=mountOptional('mapNavigation',globalThis.SavedMapNavigation,{
 publishedRunner=mountOptional('publishedWorkflowRunner',globalThis.PublishedWorkflowRunner,{element:$('publishedWorkflowRunner'),getToken:()=>$('token').value,getRobotId:()=>$('robot').value,getNavigation:()=>savedMapNavigation?.state,isMappingActive:()=>mapping||jog.active,onCreated:(result,workflow)=>{if(workflow.serviceType==='MAPPING'){$('job').value=result.jobId;selectConnectionValue('mappingJobChoice',result.jobId);refreshConnectionData();watch().catch(error=>notice(error.message))}}});
 workflowRunner=mountOptional('robotTestWorkflow',globalThis.RobotTestWorkflow,{element:$('robotTestWorkflow'),getToken:()=>$('token').value,getRobotId:()=>$('robot').value,getNavigation:()=>savedMapNavigation?.state,isMappingActive:()=>mapping||jog.active});
 patrolBuilder=mountOptional('patrolWorkflowBuilder',globalThis.PatrolWorkflowBuilder,{element:$('patrolWorkflowBuilder'),getToken:()=>$('token').value,getRobotId:()=>$('robot').value,getNavigation:()=>savedMapNavigation?.state,isMappingActive:()=>mapping||jog.active,isWorkflowActive:()=>workflowRunner?.isActive()||publishedRunner?.isPendingSubmission()||false,onRun:async(id,inputs)=>{if(!publishedRunner)throw Error('Mục chạy workflow chưa sẵn sàng. Tải lại trang.');return publishedRunner.runWorkflow(id,inputs);}});
+function loadPatrolData(){if($('token').value.trim())patrolBuilder?.loadMaps();}
+$('token').addEventListener('change',loadPatrolData);
 mountOptional('endpointGroupEditor',globalThis.EndpointGroupEditor,{element:$('endpointGroupEditor'),getToken:()=>$('token').value,getNavigation:()=>savedMapNavigation?.state});
 if($('token').value.trim())loadConnectionData();
+loadPatrolData();
 </script>
 </html>

@@ -4,6 +4,8 @@
   const RENEW_DELAY_MS=300;
   const LEASE_MS=900;
   const RETRY_HEADROOM_MS=150;
+  const RATE_LIMIT_RETRY_MS=120;
+  const MIN_SERVER_GAP_MS=250;
   const MOVEMENT_RATE_LIMIT='Wait at least 250 ms between movement commands';
 
   class AutonomyRun {
@@ -25,8 +27,9 @@
     async renew(generation,retryError=null){
       if(!this.active||generation!==this.generation)return;
       const started=performance.now();
+      const retryDeadline=(this.lastDispatchAt??this.startedAt)+LEASE_MS-RETRY_HEADROOM_MS;
       try{
-        if(retryError&&started+RETRY_HEADROOM_MS>=this.lastDispatchAt+LEASE_MS)throw retryError;
+        if(retryError&&started>=retryDeadline)throw retryError;
         if(!this.confirmed&&performance.now()-this.startedAt>3500)throw Error('Pi chưa xác nhận START; kiểm tra receipt và đồng hồ BE/Pi.');
         const receipt=await this.send({...this.run,action:this.confirmed?'RENEW':'START'},this.context);
         if(!this.active||generation!==this.generation)return;
@@ -34,15 +37,15 @@
         if(['PI_REJECTED','NO_PI_ACK','PUBLISH_FAILED'].includes(receipt?.status))throw Error(receipt.errorCode||receipt.status);
         if(receipt?.status==='PI_ACCEPTED')this.confirmed=true;
         this.lastDispatchAt=started;
-        // Keep one request in flight, but do not add another 300 ms after a
-        // slow HTTP response: that can leave gaps in Pi's 900 ms lease.
-        this.timer=setTimeout(()=>this.renew(generation),Math.max(0,RENEW_DELAY_MS-(performance.now()-started)));
+        // Space commands from BE's response when the remaining lease allows it.
+        const elapsed=performance.now()-started;
+        const responseGap=Math.min(MIN_SERVER_GAP_MS,LEASE_MS-RETRY_HEADROOM_MS-elapsed);
+        this.timer=setTimeout(()=>this.renew(generation),Math.max(0,RENEW_DELAY_MS-elapsed,responseGap));
       }catch(e){
         if(!this.active||generation!==this.generation)return;
-        if(!retryError&&this.confirmed&&this.lastDispatchAt!==null
-            &&e.status===422&&e.apiMessage===MOVEMENT_RATE_LIMIT
-            &&performance.now()+RENEW_DELAY_MS+RETRY_HEADROOM_MS<this.lastDispatchAt+LEASE_MS){
-          this.timer=setTimeout(()=>this.renew(generation,e),RENEW_DELAY_MS);
+        if(e.status===422&&e.apiMessage===MOVEMENT_RATE_LIMIT
+            &&performance.now()+RATE_LIMIT_RETRY_MS<retryDeadline){
+          this.timer=setTimeout(()=>this.renew(generation,e),RATE_LIMIT_RETRY_MS);
           return;
         }
         await this.stop('Tự chạy đã ngừng gia hạn: '+e.message).catch(()=>{});
