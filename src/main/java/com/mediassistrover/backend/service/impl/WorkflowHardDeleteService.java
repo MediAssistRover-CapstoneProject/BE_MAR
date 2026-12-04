@@ -38,6 +38,7 @@ public class WorkflowHardDeleteService {
         dependencies.put("faceAuthSessions",countLong("SELECT COUNT(*) FROM face_auth_session f JOIN Job j ON j.job_id=f.job_id WHERE j.workflow_id=?",id));
         dependencies.put("activeJobs",active);
         dependencies.put("schedules",countLong("SELECT COUNT(*) FROM Schedule WHERE workflow_id=?",id));
+        dependencies.put("savedPatrolRoutes",countLong("SELECT COUNT(*) FROM PatrolRoute WHERE workflow_id=?",id));
         dependencies.put("navigationRequestsToUnlink",countLong("SELECT COUNT(*) FROM NavigationRequest WHERE workflow_id=?",id));
         var blockers=new ArrayList<String>();
         if(active>0)blockers.add("Workflow has QUEUED, ACCEPTED or RUNNING Jobs");

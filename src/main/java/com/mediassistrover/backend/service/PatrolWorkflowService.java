@@ -22,6 +22,7 @@ import jakarta.validation.constraints.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
@@ -118,17 +119,21 @@ public class PatrolWorkflowService {
                 PatrolTemplateDefinition.CODE, WorkflowStatus.PUBLISHED).orElse(null);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public TemplateResult prepareTemplate(PrepareTemplate request, AccountPrincipal actor, RequestMetadata metadata) {
         requireAdmin(actor);
         PatrolTemplateDefinition.requireCount(request.checkpointCount());
         // The runtime policy row serializes concurrent preparation before checking the unique code/version.
-        rollout.lockForRuntimeCreation();
+        rollout.lockForWorkflowMaintenance();
+        return new TemplateResult(prepareLockedTemplate(actor, metadata), request.checkpointCount(), true);
+    }
+
+    private UUID prepareLockedTemplate(AccountPrincipal actor, RequestMetadata metadata) {
         String code = PatrolTemplateDefinition.CODE;
         var existing = publishedDynamicTemplate();
         if (existing != null) {
             requireTemplateDefinition(existing);
-            return new TemplateResult(existing.getWorkflowId(), request.checkpointCount(), true);
+            return existing.getWorkflowId();
         }
         if (definitions.existsByWorkflowCodeIgnoreCaseAndVersionNo(code, 1))
             throw new BusinessRuleException("This patrol template definition is unavailable; restore its published version");
@@ -136,7 +141,25 @@ public class PatrolWorkflowService {
         UUID id = workflows.createGraph(graph, actor.accountId(), metadata).workflow().workflowId();
         workflows.validate(id, actor.accountId(), metadata);
         workflows.publish(id, actor.accountId(), metadata);
-        return new TemplateResult(id, request.checkpointCount(), true);
+        return id;
+    }
+
+    /** Caller holds the workflow-maintenance lock for this transaction. */
+    Workflow prepareRouteTemplate(ObjectNode inputs, AccountPrincipal actor, RequestMetadata metadata) {
+        requireAdmin(actor);
+        PatrolTemplateDefinition.requireCount(inputs.path("checkpoints").size());
+        Workflow template = definitions.getReferenceById(prepareLockedTemplate(actor, metadata));
+        validateSavedRouteInputs(template, inputs);
+        return template;
+    }
+
+    void validateSavedRouteInputs(Workflow template, ObjectNode inputs) {
+        if (inputs.has("navigation_session_id"))
+            throw new BusinessRuleException("A saved patrol route cannot pin a navigation session");
+        template.getDefaultInputsJson().fields().forEachRemaining(field -> {
+            if (!inputs.has(field.getKey())) inputs.set(field.getKey(), field.getValue().deepCopy());
+        });
+        validateTemplateInputs(template, inputs);
     }
 
     public static boolean isTemplate(Workflow workflow) {
@@ -348,16 +371,20 @@ public class PatrolWorkflowService {
         }
         if (isTemplate(workflow)) {
             requireTemplateDefinition(workflow);
-            inputValidator.validate(workflow.getInputSchemaJson(), inputs);
-            UUID mapId = requiredUuid(inputs, "map_id");
-            requireMap(mapId);
-            for (var checkpoint : templateCheckpoints(inputs)) requireTemplateCheckpoint(mapId, checkpoint);
+            validateTemplateInputs(workflow, inputs);
             return;
         }
         if (inputs == null || !inputs.isObject() || !inputs.isEmpty()) {
             throw new BusinessRuleException("Patrol schedule inputTemplateJson must be {}; checkpoints belong to its workflow");
         }
         requireMap(mapId(workflow));
+    }
+
+    private void validateTemplateInputs(Workflow workflow, JsonNode inputs) {
+        inputValidator.validate(workflow.getInputSchemaJson(), inputs);
+        UUID mapId = requiredUuid(inputs, "map_id");
+        requireMap(mapId);
+        for (var checkpoint : templateCheckpoints(inputs)) requireTemplateCheckpoint(mapId, checkpoint);
     }
 
     /** Future patrol occurrences bind their verified live session at admission, never at schedule creation. */
