@@ -31,6 +31,7 @@ public class ScheduleServiceImpl implements ScheduleService {
     private final StaffOperationalScopePolicy staffScope; private final WorkflowExecutionReadiness readiness;
     private final ScheduleHardDeleteService scheduleDelete;
     private final PatrolWorkflowService patrol;
+    private final PatrolRouteService patrolRoutes;
     @Override @Transactional public ScheduleResponse create(ScheduleCreateRequest r, AccountPrincipal actor, RequestMetadata md) {
         Account owner = staffScope.requireCurrentStaffOrAdmin(actor);
         if (repository.existsByScheduleCodeIgnoreCase(r.scheduleCode())) throw new ConflictException("Schedule code already exists");
@@ -39,6 +40,10 @@ public class ScheduleServiceImpl implements ScheduleService {
         Workflow workflow = workflowRepository.findById(r.workflowId())
                 .orElseThrow(() -> new ResourceNotFoundException("Workflow not found: " + r.workflowId()));
         requireUsableWorkflow(workflow, actor, r.robotId());
+        if (actor.role() == Role.STAFF && PatrolWorkflowService.isTemplate(workflow)
+                && !patrolRoutes.matchesSavedRoute(workflow.getWorkflowId(), r.inputTemplateJson())) {
+            throw new BusinessRuleException("Staff patrols require a route saved by an administrator");
+        }
         Robot robot = r.robotId() == null ? null : robotRepository.findById(r.robotId())
                 .orElseThrow(() -> new ResourceNotFoundException("Robot not found: " + r.robotId()));
         patrol.validateScheduledRoute(workflow, robot, r.priority(), r.intervalSec(), r.inputTemplateJson());

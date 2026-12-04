@@ -36,6 +36,7 @@ class PatrolRouteHttpTest {
         when(service.create(eq(request), eq(key), isNull(), any())).thenReturn(response);
         when(service.get(id)).thenReturn(response);
         when(service.list(any())).thenAnswer(call -> new PageImpl<>(List.of(response), call.getArgument(0), 1));
+        when(service.listPublished(any())).thenAnswer(call -> new PageImpl<>(List.of(response), call.getArgument(0), 1));
         String path = "/api/v1/admin/patrol-routes";
         mvc.perform(post(path).header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(request)))
                 .andExpect(status().isCreated()).andExpect(jsonPath("$.routeId").value(id.toString()))
@@ -43,6 +44,12 @@ class PatrolRouteHttpTest {
         mvc.perform(get(path).param("size", "100")).andExpect(status().isOk()).andExpect(jsonPath("$.content[0].name").value(request.name()))
                 .andExpect(jsonPath("$.last").value(true));
         mvc.perform(get(path + "/" + id)).andExpect(status().isOk()).andExpect(jsonPath("$.workflowId").value(workflow.toString()));
+        mvc.perform(get("/api/v1/patrol-routes/published").param("size", "100"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].routeId").value(id.toString()))
+                .andExpect(jsonPath("$.content[0].inputs.patrol_repeat_count").value(0))
+                .andExpect(jsonPath("$.content[0].inputs.checkpoints[1].endpoint_group_id")
+                        .value(inputs.at("/checkpoints/1/endpoint_group_id").asText()));
         mvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content("{\"name\":\" \",\"inputs\":{}}")).andExpect(status().isBadRequest());
         mvc.perform(post(path).header("Idempotency-Key", "invalid").contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(request)))
                 .andExpect(status().isBadRequest());

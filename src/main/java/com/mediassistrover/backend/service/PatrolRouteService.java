@@ -3,6 +3,7 @@ package com.mediassistrover.backend.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mediassistrover.backend.entity.PatrolRoute;
+import com.mediassistrover.backend.enums.WorkflowStatus;
 import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.exception.ConflictException;
 import com.mediassistrover.backend.exception.ResourceNotFoundException;
@@ -43,6 +44,23 @@ public class PatrolRouteService {
     @Transactional(readOnly = true)
     public Page<Result> list(Pageable page) {
         return routes.findAll(page).map(this::result);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<Result> listPublished(Pageable page) {
+        return routes.findByWorkflowStatusAndWorkflowAcceptsNewJobsTrue(WorkflowStatus.PUBLISHED, page)
+                .map(this::result);
+    }
+
+    @Transactional(readOnly = true)
+    public boolean matchesSavedRoute(UUID workflowId, JsonNode inputs) {
+        return routes.findByWorkflowWorkflowId(workflowId).stream()
+                .anyMatch(route -> route.getInputs().equals((left, right) -> {
+                    if (left.isNumber() && right.isNumber()) {
+                        return left.decimalValue().compareTo(right.decimalValue());
+                    }
+                    return left.equals(right) ? 0 : 1;
+                }, inputs));
     }
 
     @Transactional(readOnly = true)

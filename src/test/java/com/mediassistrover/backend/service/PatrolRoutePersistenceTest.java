@@ -132,6 +132,13 @@ class PatrolRoutePersistenceTest {
             assertEquals(request.inputs(), stored.inputs());
             assertEquals(workflow.getWorkflowId(), stored.workflowId());
             assertEquals(List.of(id), tx.execute(status -> service.list(PageRequest.of(0, 20)).map(PatrolRouteService.Result::routeId).getContent()));
+            assertEquals(List.of(id), tx.execute(status -> service.listPublished(PageRequest.of(0, 20))
+                    .map(PatrolRouteService.Result::routeId).getContent()));
+            boolean matchesSaved = tx.execute(status -> service.matchesSavedRoute(workflow.getWorkflowId(), stored.inputs()));
+            assertTrue(matchesSaved);
+            var edited = ((ObjectNode) stored.inputs()).deepCopy().put("patrol_repeat_count", 1);
+            boolean matchesEdited = tx.execute(status -> service.matchesSavedRoute(workflow.getWorkflowId(), edited));
+            assertFalse(matchesEdited);
             var changed = new PatrolRouteService.Create(request.name(), inputs().put("patrol_repeat_count", 2));
             assertThrows(ConflictException.class, () -> tx.execute(status -> service.create(changed, key, actor, null)));
         }

@@ -21,26 +21,39 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.UUID;
 
-@RestController @RequestMapping("/api/v1/admin/patrol-routes")
-@PreAuthorize("hasRole('ADMIN')") @RequiredArgsConstructor @Validated
+@RestController @RequestMapping("/api/v1")
+@RequiredArgsConstructor @Validated
 @Tag(name = "Saved patrol routes")
 public class PatrolRouteController {
     private final PatrolRouteService routes;
 
-    @GetMapping
+    @GetMapping("/admin/patrol-routes")
+    @PreAuthorize("hasRole('ADMIN')")
     @Operation(summary = "List saved patrol routes in reverse creation order")
     public PageResponse<PatrolRouteService.Result> list(@RequestParam(defaultValue = "0") @Min(0) int page,
                                                         @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
         return PageResponse.from(routes.list(PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt", "routeId"))));
     }
 
-    @GetMapping("/{id}")
+    @GetMapping("/patrol-routes/published")
+    @PreAuthorize("hasAnyRole('ADMIN','STAFF')")
+    @Operation(summary = "List named routes that use a published workflow accepting new jobs")
+    public PageResponse<PatrolRouteService.Result> published(
+            @RequestParam(defaultValue = "0") @Min(0) int page,
+            @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        return PageResponse.from(routes.listPublished(PageRequest.of(
+                page, size, Sort.by(Sort.Direction.DESC, "createdAt", "routeId"))));
+    }
+
+    @GetMapping("/admin/patrol-routes/{id}")
+    @PreAuthorize("hasRole('ADMIN')")
     @Operation(summary = "Get a saved patrol route and its ordered checkpoint bindings")
     public PatrolRouteService.Result get(@PathVariable UUID id) {
         return routes.get(id);
     }
 
-    @PostMapping @ResponseStatus(HttpStatus.CREATED)
+    @PostMapping("/admin/patrol-routes") @ResponseStatus(HttpStatus.CREATED)
+    @PreAuthorize("hasRole('ADMIN')")
     @Operation(summary = "Save a named patrol route without scheduling or starting it",
             description = "An optional UUID Idempotency-Key replays the original save for this account.")
     public PatrolRouteService.Result create(@Valid @RequestBody PatrolRouteService.Create body,
