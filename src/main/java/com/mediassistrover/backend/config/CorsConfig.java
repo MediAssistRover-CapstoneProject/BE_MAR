@@ -20,8 +20,10 @@ public class CorsConfig {
         CorsConfiguration configuration = new CorsConfiguration();
         configuration.setAllowedOrigins(properties.allowedOrigins());
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
-        configuration.setAllowedHeaders(List.of("Authorization", "Content-Type", "X-Correlation-ID", "Idempotency-Key", "X-Confirm-Hard-Delete"));
-        configuration.setExposedHeaders(List.of("X-Correlation-ID", "Location", "X-Frame-Revision", "X-Captured-At", "X-Map-Metadata"));
+        configuration.setAllowedHeaders(List.of("Authorization", "Content-Type", "X-Correlation-ID", "Idempotency-Key",
+                "X-Confirm-Hard-Delete", "X-Request-ID", "Cache-Control"));
+        configuration.setExposedHeaders(List.of("X-Correlation-ID", "Location", "X-Frame-Revision", "X-Captured-At",
+                "X-Map-Metadata", "X-Auth-Job-Step-Id", "Date"));
         configuration.setAllowCredentials(true);
         configuration.setMaxAge(3600L);
 
