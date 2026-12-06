@@ -270,8 +270,9 @@ public class JobExecutionServiceImpl implements JobExecutionService {
                 log.warn("Patrol schedule {} unavailable: {}", schedule.getScheduleId(), error.getMessage());
                 return null;
             }
-            // Serialize on the robot: recurring schedules coalesce into its existing patrol intent.
-            if (jobRepository.existsNonterminalPatrol(robot.getRobotId())) return null;
+            // One-off schedules keep their own queued job. Recurring runs coalesce while a patrol is outstanding.
+            if (schedule.getScheduleType() != ScheduleType.ONCE
+                    && jobRepository.existsNonterminalPatrol(robot.getRobotId())) return null;
             Job job = create(workflow, null, schedule, robot, map, schedule.getPriority(),
                     frozenInput, fireAt, "DEFAULT");
             ((ObjectNode) job.getContextJson()).put("patrol_map_asset_hash", map.getAssetHash())

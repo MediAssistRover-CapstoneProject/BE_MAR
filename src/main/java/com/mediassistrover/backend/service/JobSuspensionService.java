@@ -132,7 +132,8 @@ public class JobSuspensionService {
         if(alerts.existsActiveRestrictedByRobotId(robot.getRobotId()))return "RESTRICTED_REVIEW_ACTIVE";
         if(fallObservations!=null && fallObservations.existsByJobIdAndStateInAndExpiresAtAfter(job.getJobId(),FallObservation.ACTIVE,clock.instant()))return "FALL_OBSERVATION_ACTIVE";
         if(jobs.findByRobotRobotIdAndStatusIn(robot.getRobotId(),List.of(JobStatus.QUEUED,JobStatus.ACCEPTED,JobStatus.RUNNING,JobStatus.SUSPENDING,JobStatus.RECOVERY_REQUIRED))
-                .stream().anyMatch(other->!other.getJobId().equals(job.getJobId())))return "FOREGROUND_JOB_PENDING";
+                .stream().anyMatch(other->!other.getJobId().equals(job.getJobId())
+                        && !JobOccupancyPolicy.unstartedPatrolIntent(other)))return "FOREGROUND_JOB_PENDING";
         if(jobs.existsHigherPriorityQueuedForMap(job.getMap()==null?null:job.getMap().getMapId(),job.getPriority()))return "HIGHER_PRIORITY_JOB_PENDING";
         if(!commands.findByRobotIdAndStateIn(robot.getRobotId(),List.of("PENDING","PUBLISHING","PUBLISHED","ACKNOWLEDGED","STARTED","RECOVERY_REQUIRED")).isEmpty())return "UNRESOLVED_PI_OPERATION";
         RobotMqttSession link=sessions.findById(robot.getRobotId()).orElse(null);

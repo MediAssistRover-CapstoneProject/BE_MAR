@@ -28,6 +28,13 @@ public class JobController {
     @GetMapping(value="/{id}/stream",produces=org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE)
     public org.springframework.web.servlet.mvc.method.annotation.SseEmitter stream(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor){return uiEvents.subscribe(id,actor);}
     private final JobService service; private final com.mediassistrover.backend.service.WorkflowEventService workflowEventService;
+    private final com.mediassistrover.backend.service.NavigationPathArchive paths;
+    @GetMapping("/{id}/planned-paths")
+    public java.util.List<com.mediassistrover.backend.service.NavigationPathArchive.MovePlans> plannedPaths(
+            @PathVariable UUID id, @RequestParam(defaultValue="0") @Min(0) int page,
+            @RequestParam(defaultValue="20") @Min(1) @Max(50) int size, @AuthenticationPrincipal AccountPrincipal actor) {
+        return paths.movePlans(id, page, size, actor);
+    }
     private final com.mediassistrover.backend.service.PatrolJobControlService patrolControl;
     private final com.mediassistrover.backend.service.DeletionPolicy deletionPolicy;
     @GetMapping public PageResponse<JobResponse> list(@RequestParam(required=false)JobStatus status,@RequestParam(required=false)UUID workflowId,@RequestParam(required=false)UUID requestId,@RequestParam(required=false)UUID robotId,@RequestParam(required=false)Instant from,@RequestParam(required=false)Instant to,@RequestParam(defaultValue="false")boolean includeDeleted,@RequestParam(defaultValue="0")@Min(0)int page,@RequestParam(defaultValue="20")@Min(1)@Max(100)int size,@AuthenticationPrincipal AccountPrincipal a){return PageResponse.from(service.list(status,workflowId,requestId,robotId,from,to,includeDeleted,a,PageRequest.of(page,size,Sort.by(Sort.Direction.DESC,"queuedAt"))));}

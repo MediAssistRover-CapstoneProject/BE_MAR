@@ -25,13 +25,12 @@ public class BatteryAlertService {
     private final AccountRepository accounts;
     private final RoomRepository rooms;
     private final ShiftRepository shifts;
-    private final RobotBatteryPolicyRepository batteryPolicies;
     private final RuntimeSettingService settings;
     private final ObjectMapper json;
     private final Clock clock;
 
     @Transactional(propagation = Propagation.MANDATORY)
-    public void raise(Robot robot, UUID episodeId, String level, BigDecimal percent, String detail) {
+    public void raise(Robot robot, UUID episodeId, String level, BigDecimal percent, String detail, boolean test) {
         if (!List.of("LOW", "CRITICAL", "BLOCKED").contains(level))
             throw new IllegalArgumentException("Unknown battery warning level");
         String key = "BATTERY:" + robot.getRobotId() + ":" + episodeId + ":" + level;
@@ -66,8 +65,6 @@ public class BatteryAlertService {
             case "CRITICAL" -> "Robot " + robot.getRobotCode() + " cần dừng nhiệm vụ và về điểm sạc";
             default -> "Robot " + robot.getRobotCode() + " chưa thể về điểm sạc, cần quản trị viên hỗ trợ";
         };
-        var policy = batteryPolicies.findById(robot.getRobotId()).orElse(null);
-        boolean test = policy != null && ("TEST".equals(policy.getReturnSource()) || "TEST_EXPIRED".equals(policy.getReturnSource()));
         if (test) message = "[Kiểm thử] " + message;
         var data = json.createObjectNode().put("robot_id", robot.getRobotId().toString())
                 .put("robot_code", robot.getRobotCode()).put("level", level)

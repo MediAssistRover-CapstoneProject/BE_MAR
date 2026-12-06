@@ -114,6 +114,18 @@ public class GlobalExceptionHandler {
                 "Dữ liệu đã được cập nhật bởi yêu cầu khác; vui lòng tải lại", request, null);
     }
 
+    @ExceptionHandler(MappingControlRateLimitException.class)
+    ResponseEntity<ApiErrorResponse> handleMappingControlRateLimit(
+            MappingControlRateLimitException exception, HttpServletRequest request) {
+        var status = HttpStatus.UNPROCESSABLE_ENTITY;
+        var correlation = correlationId(request);
+        log.debug("Mapping control throttled path={} retryAfterMs={} correlationId={}",
+                request.getRequestURI(), exception.retryAfterMs(), correlation);
+        return ResponseEntity.status(status).body(new ApiErrorResponse(
+                Instant.now(clock), status.value(), "MAPPING_CONTROL_RATE_LIMITED", exception.getMessage(),
+                request.getRequestURI(), correlation, null, exception.retryAfterMs()));
+    }
+
     @ExceptionHandler(BusinessRuleException.class)
     ResponseEntity<ApiErrorResponse> handleBusinessRule(BusinessRuleException exception, HttpServletRequest request) {
         return response(HttpStatus.UNPROCESSABLE_ENTITY, "BUSINESS_RULE_VIOLATION", exception.getMessage(), request, null);

@@ -64,6 +64,25 @@ public class AlertServiceImpl implements AlertService {
         }).toList();
     }
     @Override @Transactional public AlertResponse get(UUID id,boolean includeDeleted,AccountPrincipal actor){requireCurrentActor(actor);Alert alert=lockForMutation(id);scopePolicy.requireAlertAccess(alert,actor);if(!includeDeleted&&alert.getArchivedAt()!=null)throw new ResourceNotFoundException("Alert not found: "+id);markDelivered(alert,actor);return response(alert,actor);}
+    @Override @Transactional
+    public Page<AlertResponse> listBattery(AlertStatus status,AlertSeverity severity,String type,UUID robotId,Instant from,Instant to,
+                                           boolean includeDeleted,AccountPrincipal actor,Pageable pageable) {
+        requireCurrentActor(actor);
+        validateWindow(from,to);
+        String kind=type==null?"BATTERY":type.trim().toUpperCase(Locale.ROOT);
+        List<String> types=List.of("LOW_BATTERY","CRITICAL_BATTERY","BATTERY_RETURN_BLOCKED");
+        if(!"BATTERY".equals(kind) && !types.contains(kind))throw new BusinessRuleException("robotId filter requires a battery alert type");
+        boolean admin=actor.role()==Role.ADMIN;
+        if(includeDeleted && !admin)throw new org.springframework.security.access.AccessDeniedException("includeDeleted requires ADMIN");
+        var result=alertRepository.searchBattery("BATTERY".equals(kind)?types:List.of(kind),robotId==null?null:robotId.toString(),
+                status,severity,from,to,includeDeleted,admin?null:actor.accountId(),pageable);
+        return result.map(a->{
+            if(admin)return response(a,actor);
+            Alert current=lockForMutation(a.getAlertId());
+            markDelivered(current,actor);
+            return response(current,actor);
+        });
+    }
     @Override @Transactional public Page<AlertResponse> list(AlertStatus status,AlertSeverity severity,String type,Instant from,Instant to,boolean includeDeleted,AccountPrincipal actor,Pageable pageable){
         requireCurrentActor(actor);validateWindow(from,to);String normalized=normalize(type);
         if(includeDeleted&&actor.role()!=Role.ADMIN)throw new org.springframework.security.access.AccessDeniedException("includeDeleted requires ADMIN");

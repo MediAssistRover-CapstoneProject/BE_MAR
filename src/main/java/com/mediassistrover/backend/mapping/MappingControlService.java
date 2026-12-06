@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Short manual pulses are never stored in the command outbox or replayed. */
 @Service @RequiredArgsConstructor
 public class MappingControlService {
+    private static final long MIN_CONTROL_INTERVAL_MS = 250;
     private final JobRepository jobs;
     private final MappingSessionRepository mappingSessions;
     private final RobotMqttSessionRepository robotSessions;
@@ -121,8 +122,13 @@ public class MappingControlService {
             });
         }
         Receipt prior=latest.get(robot);
-        if(!stop && prior!=null && prior.issuedAt().isAfter(now.minusMillis(240)))
-            throw new BusinessRuleException("Wait at least 250 ms between movement commands");
+        if (!stop && prior != null) {
+            long retryAfterMs = now.until(prior.issuedAt().plusMillis(MIN_CONTROL_INTERVAL_MS),
+                    java.time.temporal.ChronoUnit.MILLIS);
+            if (retryAfterMs > 0) {
+                throw new MappingControlRateLimitException(MIN_CONTROL_INTERVAL_MS, retryAfterMs);
+            }
+        }
         var receipt=new Receipt(UUID.randomUUID(),jobId,session.getSessionId(),link.getTransportSessionId(),sequence.incrementAndGet(),
                 now,now.plusMillis(1500),"QUEUED",null,null);
         var command=wire.object().put("messageType","MAPPING_CONTROL").put("robotId",robot.toString())

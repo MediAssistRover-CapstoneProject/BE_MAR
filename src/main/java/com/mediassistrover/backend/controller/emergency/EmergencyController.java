@@ -34,6 +34,7 @@ public class EmergencyController {
     }
 
     private final com.mediassistrover.backend.service.SosResponseRouteService responseRoutes;
+    private final com.mediassistrover.backend.service.NavigationPathArchive paths;
     private final com.mediassistrover.backend.service.DeletionPolicy deletionPolicy;
     @GetMapping public PageResponse<IncidentResponse> list(@RequestParam(required=false)EmergencyIncidentStatus status,
             @RequestParam(required=false)EmergencyIncidentSeverity severity,@RequestParam(required=false)String type,
@@ -59,7 +60,14 @@ public class EmergencyController {
             description="SOS uses the recorded incident position. A suspected fall requires a recorded RGB-D patient location and may use a nearby walkable cell. The robot viewpoint is a map marker.")
     public com.mediassistrover.backend.service.SosResponseRouteService.Response responseRoute(
             @PathVariable UUID id, @AuthenticationPrincipal AccountPrincipal actor) {
-        return responseRoutes.route(id, actor);
+        var route = responseRoutes.route(id, actor);
+        paths.saveResponse(id, route);
+        return route;
+    }
+    @GetMapping("/{id}/response-route/saved")
+    public com.fasterxml.jackson.databind.JsonNode savedResponseRoute(@PathVariable UUID id,
+            @AuthenticationPrincipal AccountPrincipal actor) {
+        return paths.responseRoute(id, actor);
     }
     @PostMapping("/{id}/acknowledge") public IncidentResponse acknowledge(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor,HttpServletRequest request){return service.acknowledge(id,actor,RequestMetadataFactory.from(request));}
     @PostMapping("/{id}/start") public IncidentResponse start(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor,HttpServletRequest request){return service.start(id,actor,RequestMetadataFactory.from(request));}

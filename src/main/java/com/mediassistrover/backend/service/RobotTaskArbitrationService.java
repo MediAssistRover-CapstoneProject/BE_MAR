@@ -42,10 +42,14 @@ public class RobotTaskArbitrationService {
                 navigation.requireReadyContext(robotId,UUID.fromString(candidate.getInputJson().path("navigation_session_id").asText()),candidate.getMap().getMapId());
             } catch(com.mediassistrover.backend.exception.BusinessRuleException | IllegalArgumentException unavailable) {return false;}
         }
-        var owners = jobs.findByRobotRobotIdAndStatusIn(robotId, JobOccupancyPolicy.MOTION_OWNERS);
+        var owners = jobs.findByRobotRobotIdAndStatusIn(robotId, JobOccupancyPolicy.NON_TERMINAL);
         if (owners.stream().anyMatch(j -> !j.getJobId().equals(candidate.getJobId())
-                && j.getStatus() != JobStatus.QUEUED)) return false;
+                && (JobOccupancyPolicy.EXECUTING.contains(j.getStatus()) || j.stopOutstanding()))) return false;
+        boolean suspendedPatrol = owners.stream().anyMatch(j -> JobOccupancyPolicy.patrol(j)
+                && j.getStatus() == JobStatus.SUSPENDED);
+        if (suspendedPatrol && JobOccupancyPolicy.patrol(candidate)) return false;
         if (owners.stream().filter(j -> j.getStatus() == JobStatus.QUEUED && j.getCancelRequestedAt() == null)
+                .filter(j -> !suspendedPatrol || !JobOccupancyPolicy.unstartedPatrolIntent(j))
                 .min(priorityOrder()).filter(j -> !j.getJobId().equals(candidate.getJobId())).isPresent()) return false;
         if (media.findByActiveRobotId(robotId).filter(s -> s.getMode() == MediaSession.Mode.ASSIST).isPresent()) return false;
         boolean emergency = emergency(candidate);
@@ -131,7 +135,8 @@ public class RobotTaskArbitrationService {
         if(!JobOccupancyPolicy.patrol(job) || job.getRobot()==null)return false;
         UUID robotId=job.getRobot().getRobotId();
         return robotEventHeld(robotId) || jobs.findByRobotRobotIdAndStatusIn(robotId,Set.of(JobStatus.QUEUED)).stream()
-                .anyMatch(other->!other.getJobId().equals(job.getJobId()) && other.getCancelRequestedAt()==null && other.getPriority()>job.getPriority());
+                .anyMatch(other->!other.getJobId().equals(job.getJobId()) && other.getCancelRequestedAt()==null
+                        && !JobOccupancyPolicy.unstartedPatrolIntent(other) && other.getPriority()>job.getPriority());
     }
 
     static Comparator<Job> priorityOrder() {

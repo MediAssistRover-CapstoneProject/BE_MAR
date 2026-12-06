@@ -15,6 +15,40 @@ import static org.mockito.Mockito.*;
 
 /** Cross-service lifecycle with durable repository behavior, without a broker or hardware. */
 class PatrolHandoffIntegrationTest {
+    @Test void laterScheduledPatrolWaitsForPreviousCheckpointAndDoesNotBlockForeground(){
+        var f=new JobSuspensionServiceTest();
+        f.job.setStatus(JobStatus.SUSPENDED);
+        f.job.setResumeRequested(true);
+        f.job.setSuspendedMapAssetHash(f.map.getAssetHash());
+        f.job.setPriority(1);
+        f.robot.setStatus(RobotStatus.IDLE);
+        var scheduled=Job.builder().jobId(UUID.randomUUID()).workflow(f.job.getWorkflow()).robot(f.robot)
+                .map(f.map).status(JobStatus.QUEUED).schemaVersion(3).beOrchestrated(true)
+                .priority(10).queuedAt(f.now).build();
+        var foreground=Job.builder().jobId(UUID.randomUUID()).workflow(Workflow.builder().serviceType("NAVIGATION").build())
+                .robot(f.robot).map(f.map).status(JobStatus.QUEUED).priority(5).queuedAt(f.now).build();
+        var jobs=new ArrayList<>(List.of(f.job,scheduled,foreground));
+        when(f.jobs.findByRobotRobotIdAndStatusIn(eq(f.robot.getRobotId()),any())).thenAnswer(i->{
+            Collection<JobStatus> statuses=i.getArgument(1);
+            return jobs.stream().filter(j->statuses.contains(j.getStatus())).toList();
+        });
+        var patrolWork=mock(PatrolWorkflowService.class);
+        lenient().when(patrolWork.readyMap(f.job.getWorkflow(),f.robot,10,scheduled.getJobId())).thenReturn(f.map);
+        var arbiter=new RobotTaskArbitrationService(f.jobs,f.holds,f.service,f.voices,f.incidents,f.media,f.wakeups,
+                f.robots,f.localization,f.alerts,patrolWork);
+        assertFalse(arbiter.canStart(scheduled));
+        assertTrue(arbiter.canStart(foreground));
+        assertFalse(f.service.tryResume(f.job));
+        foreground.setStatus(JobStatus.SUCCEEDED);
+        assertTrue(f.service.tryResume(f.job));
+        assertEquals(JobStatus.RUNNING,f.job.getStatus());
+        assertFalse(arbiter.patrolPublicationBlocked(f.job));
+        assertFalse(arbiter.canStart(scheduled));
+        f.job.setStatus(JobStatus.SUCCEEDED);
+        f.robot.setStatus(RobotStatus.IDLE);
+        assertTrue(arbiter.canStart(scheduled));
+    }
+
     @Test void threeDeliveriesRunInQueueOrderAndPatrolWaitsUntilAllHaveSettled(){
         var f=new JobSuspensionServiceTest();
         f.job.setStatus(JobStatus.SUSPENDED);f.job.setPriority(5);f.job.setResumeRequested(true);

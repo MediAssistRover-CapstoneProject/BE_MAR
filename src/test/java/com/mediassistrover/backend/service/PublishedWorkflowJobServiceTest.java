@@ -189,11 +189,11 @@ class PublishedWorkflowJobServiceTest {
         }
     }
 
-    @Test void scheduledPatrolQueuesBehindBusyOrOfflineRobotAndCoalescesExistingIntent() {
+    @Test void scheduledPatrolQueuesBehindBusyOrOfflineRobotAndOnlyRecurringRunsCoalesce() {
         var fixture=new ExecutionFixture("PATROL","WF_PATROL_SCHEDULE");
         var map=FacilityMap.builder().mapId(UUID.randomUUID()).assetHash("a".repeat(64)).frameId("map").build();
         var schedule=Schedule.builder().scheduleId(UUID.randomUUID()).workflow(fixture.definition)
-                .robot(fixture.robot).priority(5).inputTemplateJson(wire.object()).build();
+                .robot(fixture.robot).priority(5).scheduleType(ScheduleType.ONCE).inputTemplateJson(wire.object()).build();
         when(rollout.lockForRuntimeCreation()).thenReturn(new MqttRolloutService.State(
                 MqttRolloutService.Mode.MQTT_ONLY,false,1,clock.instant(),"test"));
         when(fixture.patrol.queuedMap(fixture.definition,fixture.robot,5,null,schedule.getInputTemplateJson())).thenReturn(map);
@@ -208,6 +208,12 @@ class PublishedWorkflowJobServiceTest {
         }
         clearInvocations(fixture.jobRows,fixture.wakeups);
         when(fixture.jobRows.existsNonterminalPatrol(robotId)).thenReturn(true);
+        fixture.robot.setStatus(RobotStatus.BUSY);
+        var next = fixture.executor.createForSchedule(schedule,clock.instant().plusSeconds(30),schedule.getInputTemplateJson());
+        assertEquals(JobStatus.QUEUED,next.getStatus());
+        assertEquals(clock.instant().plusSeconds(30),next.getScheduleFireAt());
+        clearInvocations(fixture.jobRows,fixture.wakeups);
+        schedule.setScheduleType(ScheduleType.CRON);
         assertNull(fixture.executor.createForSchedule(schedule,clock.instant().plusSeconds(60),schedule.getInputTemplateJson()));
         verify(fixture.jobRows,never()).saveAndFlush(any());verifyNoInteractions(fixture.wakeups);
         verify(fixture.patrol,never()).readyMap(any(),any(),anyInt());

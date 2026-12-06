@@ -5,6 +5,7 @@ import com.mediassistrover.backend.dto.robot.response.RobotResponses.BatteryResp
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.*;
+import com.mediassistrover.backend.mqtt.BatteryTelemetry;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.security.AccountPrincipal;
 import com.mediassistrover.backend.validation.StaffOperationalScopePolicy;
@@ -53,6 +54,8 @@ public class RobotBatteryPolicyService {
     @Value("${app.battery.critical-percent:5}") private int criticalThreshold=5;
     @Value("${app.battery.rearm-percent:15}") private int rearmThreshold=15;
     @Value("${app.battery.confirmation-sec:5}") private int confirmationSec=5;
+
+    @Value("${app.battery.notification-rearm-sec:300}") private int notificationRearmSec=300;
 
     public record Charger(UUID endpointId,String endpointCode,String endpointName,UUID mapId) { }
     public record ReturnRequest(UUID endpointId) { }
@@ -131,13 +134,22 @@ public class RobotBatteryPolicyService {
         }
         if(!usable(sample) || sample.capturedAt()==null) {
             // A sensor gap breaks confirmation; absence never becomes zero percent or recovery.
-            row.setCriticalSince(null);row.setRearmSince(null);return;
+            row.setCriticalSince(null);row.setRearmSince(null);row.setNotificationRearmSince(null);return;
         }
         if(row.getLastSampleAt()!=null && !sample.capturedAt().isAfter(row.getLastSampleAt()))return;
+        if(row.getLastSampleAt()!=null && sample.capturedAt().isAfter(row.getLastSampleAt().plusSeconds(
+                (long)BatteryTelemetry.FRESH_SECONDS))) {
+            row.setNotificationRearmSince(null);
+            row.setRearmSince(null);
+            row.setCriticalSince(null);
+        }
         row.setLastSampleAt(sample.capturedAt());BigDecimal percent=sample.batteryPercent();
         if(percent.compareTo(BigDecimal.valueOf(low()))<=0) {
-            episode(row);if(!row.isLowNotified()) {
-                alerts.raise(robot,row.getEpisodeId(),"LOW",percent,"Estimated battery at or below warning threshold");row.setLowNotified(true);
+            episode(row);
+            if(row.getNotificationEpisodeId()==null)
+                row.setNotificationEpisodeId(isTestEpisode(row) ? UUID.randomUUID() : row.getEpisodeId());
+            if(!row.isLowNotified()) {
+                alerts.raise(robot,row.getNotificationEpisodeId(),"LOW",percent,"Estimated battery at or below warning threshold",false);row.setLowNotified(true);
             }
             if(!row.isReturnRequested() && !row.isCriticalLatched())row.setState("LOW");
         }
@@ -150,7 +162,7 @@ public class RobotBatteryPolicyService {
                 row.setTestPercent(null);row.setTestExpiresAt(null);row.setTestActorId(null);
                 if(row.getReturnJobId()==null && !"FAILED".equals(row.getState()))row.setState("RETURN_REQUESTED");
                 if(!row.isCriticalNotified()) {
-                    alerts.raise(robot,row.getEpisodeId(),"CRITICAL",percent,"Critical battery confirmed; stop existing work before return to charger");row.setCriticalNotified(true);
+                    alerts.raise(robot,row.getNotificationEpisodeId(),"CRITICAL",percent,"Critical battery confirmed; stop existing work before return to charger",false);row.setCriticalNotified(true);
                 }
             }
         } else row.setCriticalSince(null);
@@ -159,6 +171,18 @@ public class RobotBatteryPolicyService {
             else if(!sample.capturedAt().isBefore(row.getRearmSince().plusSeconds(confirmSeconds())) && !returnActive(row)
                     && (row.isCriticalLatched() || !row.isReturnRequested()))reset(row);
         } else row.setRearmSince(null);
+
+        // Return-to-charger may settle quickly. Voltage rebound must not re-arm notifications with it.
+        if(row.getNotificationEpisodeId()!=null && percent.compareTo(BigDecimal.valueOf(rearm()))>=0) {
+            Instant since=row.getNotificationRearmSince();
+            if(since==null)row.setNotificationRearmSince(sample.capturedAt());
+            else if(row.getEpisodeId()==null && !sample.capturedAt().isBefore(since.plusSeconds(Math.max(1,notificationRearmSec)))) {
+                row.setLowNotified(false);
+                row.setCriticalNotified(false);
+                row.setNotificationEpisodeId(null);
+                row.setNotificationRearmSince(null);
+            }
+        } else row.setNotificationRearmSince(null);
     }
 
     @Transactional public void requestReturn(UUID robotId,ReturnRequest request,UUID actorId,RequestMetadata metadata) {
@@ -200,11 +224,11 @@ public class RobotBatteryPolicyService {
         row.setTestExpiresAt(clock.instant().plusSeconds(request.ttlSec()==null?120:Math.max(15,Math.min(300,request.ttlSec()))));
         row.setChargerEndpointId(request.endpointId());row.setLastEvaluatedAt(clock.instant());
         if(percent.compareTo(BigDecimal.valueOf(low()))<=0) {
-            row.setState("LOW");alerts.raise(robot,row.getEpisodeId(),"LOW",percent,"Explicit temporary battery policy test; measured telemetry is unchanged");row.setLowNotified(true);
+            row.setState("LOW");alerts.raise(robot,row.getEpisodeId(),"LOW",percent,"Explicit temporary battery policy test; measured telemetry is unchanged",true);
         }
         if(percent.compareTo(BigDecimal.valueOf(critical()))<=0) {
             row.setCriticalLatched(true);row.setReturnRequested(true);row.setState("RETURN_REQUESTED");
-            alerts.raise(robot,row.getEpisodeId(),"CRITICAL",percent,"Explicit battery critical test; stop receipts and all normal navigation safety gates still apply");row.setCriticalNotified(true);
+            alerts.raise(robot,row.getEpisodeId(),"CRITICAL",percent,"Explicit battery critical test; stop receipts and all normal navigation safety gates still apply",true);
         }
         audit.record(actor,"BATTERY_POLICY_TEST_EXECUTED","Robot",robotId,null,
                 Map.of("testPercent",percent,"expiresAt",row.getTestExpiresAt(),"episodeId",row.getEpisodeId()),metadata);
@@ -413,8 +437,9 @@ public class RobotBatteryPolicyService {
         return owned.isEmpty()?null:"WAITING_FOR_PHYSICAL_STOP";
     }
     private void block(Robot robot,RobotBatteryPolicy row,String reason) {
-        if(!"WAITING_FOR_PHYSICAL_STOP".equals(reason) && !reason.equals(row.getBlockedReason()))
-            alerts.raise(robot,row.getEpisodeId(),"BLOCKED",effectivePercent(row,batteries.current(robot.getRobotId())),reason);
+        if("MANUAL".equals(row.getReturnSource()) && row.getNotificationEpisodeId()==null
+                && !"WAITING_FOR_PHYSICAL_STOP".equals(reason) && !reason.equals(row.getBlockedReason()))
+            alerts.raise(robot,row.getEpisodeId(),"BLOCKED",effectivePercent(row,batteries.current(robot.getRobotId())),reason,false);
         row.setBlockedReason(reason);row.setState("BLOCKED");
     }
     private Status view(Robot robot,RobotBatteryPolicy row,boolean dryRun,BigDecimal requested,String previewReason,
@@ -449,7 +474,7 @@ public class RobotBatteryPolicyService {
     private boolean active(UUID jobId){return jobId!=null && jobs.findById(jobId).map(j->!TERMINAL.contains(j.getStatus()) || j.stopOutstanding()).orElse(false);}
     private void episode(RobotBatteryPolicy row){if(row.getEpisodeId()==null)newEpisode(row);}
     private void newEpisode(RobotBatteryPolicy row){reset(row);row.setEpisodeId(UUID.randomUUID());}
-    private void reset(RobotBatteryPolicy row){row.setState("NORMAL");row.setEpisodeId(null);row.setLowNotified(false);row.setCriticalNotified(false);row.setCriticalLatched(false);
+    private void reset(RobotBatteryPolicy row){row.setState("NORMAL");row.setEpisodeId(null);row.setCriticalLatched(false);
         row.setReturnRequested(false);row.setCriticalSince(null);row.setRearmSince(null);row.setReturnJobId(null);row.setWarningJobId(null);row.setReturnSource("AUTOMATIC");
         row.setTestPercent(null);row.setTestExpiresAt(null);row.setTestActorId(null);row.setChargerEndpointId(null);row.setBlockedReason(null);}
     private int critical(){return Math.max(1,Math.min(criticalThreshold,98));}

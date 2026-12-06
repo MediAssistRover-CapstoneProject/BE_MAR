@@ -3,10 +3,15 @@
   'use strict';
   const RENEW_DELAY_MS=300;
   const LEASE_MS=900;
-  const RETRY_HEADROOM_MS=150;
+  const RETRY_HEADROOM_MS=80;
   const RATE_LIMIT_RETRY_MS=120;
   const MIN_SERVER_GAP_MS=250;
   const MOVEMENT_RATE_LIMIT='Wait at least 250 ms between movement commands';
+  function renewalRetryDelay(error){
+    if(error.status!==422||(error.apiCode!=='MAPPING_CONTROL_RATE_LIMITED'&&error.apiMessage!==MOVEMENT_RATE_LIMIT))return null;
+    const delay=error.retryAfterMs;
+    return Number.isFinite(delay)&&delay>=0&&delay<=MIN_SERVER_GAP_MS?Math.max(40,delay+25):RATE_LIMIT_RETRY_MS;
+  }
 
   class AutonomyRun {
     constructor(send,onChange,onFinish){
@@ -39,13 +44,13 @@
         this.lastDispatchAt=started;
         // Space commands from BE's response when the remaining lease allows it.
         const elapsed=performance.now()-started;
-        const responseGap=Math.min(MIN_SERVER_GAP_MS,LEASE_MS-RETRY_HEADROOM_MS-elapsed);
-        this.timer=setTimeout(()=>this.renew(generation),Math.max(0,RENEW_DELAY_MS-elapsed,responseGap));
+        const responseGap=Math.max(0,Math.min(MIN_SERVER_GAP_MS,LEASE_MS-2*RETRY_HEADROOM_MS-elapsed));
+        this.timer=setTimeout(()=>this.renew(generation),Math.max(RENEW_DELAY_MS-elapsed,responseGap));
       }catch(e){
         if(!this.active||generation!==this.generation)return;
-        if(e.status===422&&e.apiMessage===MOVEMENT_RATE_LIMIT
-            &&performance.now()+RATE_LIMIT_RETRY_MS<retryDeadline){
-          this.timer=setTimeout(()=>this.renew(generation,e),RATE_LIMIT_RETRY_MS);
+        const delay=renewalRetryDelay(e);
+        if(delay!==null&&performance.now()+delay<retryDeadline){
+          this.timer=setTimeout(()=>this.renew(generation,e),delay);
           return;
         }
         await this.stop('Tự chạy đã ngừng gia hạn: '+e.message).catch(()=>{});

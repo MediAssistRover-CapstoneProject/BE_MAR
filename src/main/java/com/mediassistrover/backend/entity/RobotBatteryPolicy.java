@@ -12,6 +12,8 @@ public class RobotBatteryPolicy {
     @Id @Column(name="robot_id",columnDefinition="BINARY(16)") private UUID robotId;
     @Column(name="episode_id",columnDefinition="BINARY(16)") private UUID episodeId;
     @Column(name="policy_state",nullable=false,length=32) private String state="NORMAL";
+    @Column(name="notification_episode_id",columnDefinition="BINARY(16)") private UUID notificationEpisodeId;
+    @Column(name="notification_rearm_since") private Instant notificationRearmSince;
     @Column(name="low_notified",nullable=false) private boolean lowNotified;
     @Column(name="critical_notified",nullable=false) private boolean criticalNotified;
     @Column(name="critical_latched",nullable=false) private boolean criticalLatched;

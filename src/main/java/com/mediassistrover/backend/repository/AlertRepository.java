@@ -15,6 +15,8 @@ public interface AlertRepository extends JpaRepository<Alert,UUID> {
             where a.archivedAt is null and (
                 (a.notificationType in ('DELIVERY_CREATED', 'DELIVERY_APPROACHING', 'DELIVERY_ARRIVED')
                     and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))
+                or (a.notificationType in ('LOW_BATTERY', 'CRITICAL_BATTERY') and a.status in ('OPEN','ACKNOWLEDGED')
+                    and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))
                 or (a.notificationType = 'PATROL_RESTRICTED_INTRUSION' and a.status in ('OPEN', 'ACKNOWLEDGED')
                     and exists (select d from DetectionEvent d where d = a.detectionEvent and d.map.mapId in :mapIds))
             )
@@ -22,6 +24,18 @@ public interface AlertRepository extends JpaRepository<Alert,UUID> {
             """)
     List<Alert> findStaffInbox(@Param("accountId") UUID accountId, @Param("mapIds") Set<UUID> mapIds,
                               Pageable pageable);
+    @Query("""
+            select a from Alert a where a.notificationType in :types
+                and (:robotId is null or cast(function('json_unquote',function('json_extract',a.dataJson,'$.robot_id')) as String)=:robotId)
+                and (:status is null or a.status=:status) and (:severity is null or a.severity=:severity)
+                and (:from is null or a.createdAt>=:from) and (:to is null or a.createdAt<:to)
+                and (:includeDeleted=true or a.archivedAt is null)
+                and (:recipientId is null or exists (select r from AlertRecipient r where r.alert=a and r.account.accountId=:recipientId))
+            """)
+    Page<Alert> searchBattery(@Param("types") List<String> types,@Param("robotId") String robotId,
+                              @Param("status") AlertStatus status,@Param("severity") com.mediassistrover.backend.enums.AlertSeverity severity,
+                              @Param("from") Instant from,@Param("to") Instant to,@Param("includeDeleted") boolean includeDeleted,
+                              @Param("recipientId") UUID recipientId,Pageable pageable);
     Optional<Alert> findByOperationKey(String operationKey);
     @Query("select a from Alert a where a.notificationType='PATROL_RESTRICTED_INTRUSION' " +
             "and a.archivedAt is null and a.status in ('OPEN','ACKNOWLEDGED') " +

@@ -18,6 +18,8 @@ public interface AlertService {
     AlertResponse get(UUID id,boolean includeDeleted,AccountPrincipal actor);
     Page<AlertResponse> list(AlertStatus status,AlertSeverity severity,String type,Instant from,Instant to,
                              boolean includeDeleted,AccountPrincipal actor,Pageable pageable);
+    Page<AlertResponse> listBattery(AlertStatus status,AlertSeverity severity,String type,UUID robotId,Instant from,Instant to,
+                                    boolean includeDeleted,AccountPrincipal actor,Pageable pageable);
     AlertResponse acknowledge(UUID id,AccountPrincipal actor,RequestMetadata metadata);
     AlertResponse resolve(UUID id,AccountPrincipal actor,RequestMetadata metadata);
     AlertResponse falseAlarm(UUID id,String reason,AccountPrincipal actor,RequestMetadata metadata);

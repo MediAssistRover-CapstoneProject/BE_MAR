@@ -37,10 +37,19 @@ public class VoiceAdmissionService {
     public Availability current(DevicePrincipal device, UUID interactionId) {
         Robot robot=scope.requireCurrentDevice(device);
         var owned=jobs.findByRobotRobotIdAndStatusIn(robot.getRobotId(),JobOccupancyPolicy.NON_TERMINAL);
-        var patrols=owned.stream().filter(JobOccupancyPolicy::patrol).toList();
-        UUID patrol=patrols.isEmpty()?null:patrols.getFirst().getJobId();
+        var patrols=owned.stream().filter(JobOccupancyPolicy::patrol)
+                .filter(job -> !JobOccupancyPolicy.unstartedPatrolIntent(job)).toList();
         String blocked=null;
         var link=links.findById(robot.getRobotId()).orElse(null);
+        String activeStep = link == null || link.getHeartbeatJson() == null ? ""
+                : link.getHeartbeatJson().path("activeJobStepId").asText("");
+        var executing = patrols.stream().filter(job -> job.getStatus() != JobStatus.SUSPENDED).toList();
+        var candidates = executing.isEmpty() ? patrols : executing;
+        Job owner = candidates.size() == 1 ? candidates.getFirst()
+                : candidates.stream().filter(job -> job.getSelectedJobStep() != null
+                          && activeStep.equals(String.valueOf(job.getSelectedJobStep().getJobStepId())))
+                        .findFirst().orElse(null);
+        UUID patrol=owner == null ? null : owner.getJobId();
         var battery=batteryPolicy==null?null:batteryPolicy.getIfAvailable();
         if(battery!=null && battery.foregroundBlocked(robot.getRobotId()))blocked="BATTERY_RETURN_REQUIRED";
         else if(link==null || !registry.fresh(link) || link.getHeartbeatJson()==null
@@ -62,7 +71,7 @@ public class VoiceAdmissionService {
                 && patrols.stream().allMatch(j->j.getStatus()==JobStatus.SUSPENDED)
                 && commands.findByRobotIdAndStateIn(robot.getRobotId(),List.of("PENDING","PUBLISHING","PUBLISHED","ACKNOWLEDGED","STARTED","RECOVERY_REQUIRED")).isEmpty();
         boolean ready=stopped && (interactionId==null || active.stream().anyMatch(v->interactionId.equals(v.getVoiceInteractionId())));
-        boolean wake=ready || patrols.stream().anyMatch(j->JobOccupancyPolicy.yieldable(j,50));
+        boolean wake=ready || owner != null && JobOccupancyPolicy.yieldable(owner,50);
         return new Availability(wake,ready,patrol,ready?"READY":wake?"WAITING_FOR_STOP":"BLOCKED",
                 ready?null:wake?"PATROL_STOP_PENDING":"ROBOT_NOT_IDLE",leases.leaseSeconds());
     }

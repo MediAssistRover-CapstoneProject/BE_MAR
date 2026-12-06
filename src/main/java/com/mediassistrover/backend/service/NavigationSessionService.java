@@ -21,6 +21,7 @@ import java.util.*;
 @Service @RequiredArgsConstructor
 public class NavigationSessionService {
     private final RobotNavigationSessionRepository rows;
+    private final NavigationPathArchive paths;
     private final RobotRepository robots;
     private final FacilityMapRepository maps;
     private final RobotMqttSessionRepository links;
@@ -143,11 +144,13 @@ public class NavigationSessionService {
         var initial=row.getPlannedPathJson();
         if(initial!=null&&request.jobId().toString().equals(initial.path("jobId").asText())
                 &&request.jobStepId().toString().equals(initial.path("jobStepId").asText())
+                &&request.endpointId().toString().equals(initial.path("endpointId").asText())
                 &&request.sessionId().toString().equals(initial.path("sessionId").asText())
                 &&row.getInitializationRevision()==initial.path("initializationRevision").asLong(-1)
                 &&points.equals(initial.path("points")))
             return wire.object().put("accepted",true).put("jobStepId",request.jobStepId().toString());
         row.setPlannedPathJson(path);
+        paths.saveMove(request.jobStepId(), request.endpointId(), path);
         updates.publishEvent(new RobotRealtimeEventStream.Changed(device.robotId()));
         return wire.object().put("accepted",true).put("jobStepId",request.jobStepId().toString());
     }
