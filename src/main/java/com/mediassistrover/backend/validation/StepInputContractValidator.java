@@ -98,7 +98,8 @@ public class StepInputContractValidator {
                     "purpose",
                     Set.of(
                             "DELIVERY_SENDER",
-                            "DELIVERY_RECEIVER"
+                            "DELIVERY_RECEIVER",
+                            "DELIVERY_SOS"
                     ),
                     true,
                     false
@@ -659,7 +660,8 @@ public class StepInputContractValidator {
                         "purpose",
                         Set.of(
                                 "DELIVERY_SENDER",
-                                "DELIVERY_RECEIVER"
+                                "DELIVERY_RECEIVER",
+                                "DELIVERY_SOS"
                         ),
                         required,
                         template
@@ -1489,7 +1491,8 @@ public class StepInputContractValidator {
                 "purpose",
                 Set.of(
                         "DELIVERY_SENDER",
-                        "DELIVERY_RECEIVER"
+                        "DELIVERY_RECEIVER",
+                        "DELIVERY_SOS"
                 ),
                 true,
                 template

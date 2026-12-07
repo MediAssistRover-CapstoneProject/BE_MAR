@@ -138,6 +138,7 @@ final class Schema3StepResultContractValidator {
             case "RESOLVE_TARGETS" -> "RESOLVE_TARGETSData"; case "SELECT_TARGET" -> "SELECT_TARGETData";
             case "CHECK_TARGET" -> "CHECK_TARGETData"; case "CREATE_FALL_INCIDENT" -> "CREATE_FALL_INCIDENTData";
             case "COMMIT_MAP_ARTIFACT" -> "COMMIT_MAP_ARTIFACTData";
+            case com.mediassistrover.backend.service.DeliverySosHandoverService.KEY -> "DELIVERY_SOS_HANDOVERData";
             default -> throw new BusinessRuleException("Unknown DATA_SERVICE key: " + key);
         };
         schemas.validate("be-step-contracts.json", definition, navigationDataBaseline(key,data));

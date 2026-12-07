@@ -35,6 +35,11 @@ public class DeliveryRequest {
     @Column(name="delivery_compartment_confirmed_at") private Instant deliveryCompartmentConfirmedAt;
     @Column(name="pickup_payload_confirmed_at") private Instant pickupPayloadConfirmedAt;
     @Column(name="delivery_payload_confirmed_at") private Instant deliveryPayloadConfirmedAt;
+    @Column(name="sos_handover_job_id",columnDefinition="BINARY(16)") private UUID sosHandoverJobId;
+    @ManyToOne(fetch=FetchType.LAZY) @JoinColumn(name="sos_handover_endpoint_id") private Endpoint sosHandoverEndpoint;
+    @Column(name="sos_arrived_at") private Instant sosArrivedAt;
+    @Column(name="sos_recovered_at") private Instant sosRecoveredAt;
+    @ManyToOne(fetch=FetchType.LAZY) @JoinColumn(name="sos_recovered_by_account_id") private Account sosRecoveredBy;
     @Column(name="delivery_note",columnDefinition="TEXT") private String deliveryNote;
     @Builder.Default @Enumerated(EnumType.STRING) @Column(name="authentication_method",nullable=false,length=32) private com.mediassistrover.backend.enums.DeliveryAuthenticationMethod authenticationMethod = com.mediassistrover.backend.enums.DeliveryAuthenticationMethod.QR_CODE;
     @Version @Column(name="row_version",nullable=false) private long rowVersion;

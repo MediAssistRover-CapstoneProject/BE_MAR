@@ -23,6 +23,8 @@ public class OperationAuthorizationService {
     private final ObjectMapper json;
     private final Clock clock;
     private final org.springframework.beans.factory.ObjectProvider<FaceAuthService> face;
+    @org.springframework.beans.factory.annotation.Autowired
+    private DeliverySosHandoverService sosHandover;
 
     /** Called while selecting a step, before freezing its resolved input. Never accepts a client grant. */
     @Transactional
@@ -77,7 +79,7 @@ public class OperationAuthorizationService {
     private void requireVerification(Job job,JobStep current,AuthVerification verification) {
         Instant now=Instant.now(clock);
         JobStep auth=verification.getAuthJobStep();
-        String permission=verification.getPurpose()==AuthVerificationPurpose.DELIVERY_SENDER?"DELIVERY_SEND":"DELIVERY_RECEIVE";
+        String permission=verification.getPurpose().permission();
         JsonNode configured=current.getStep().getInputMappingJson().has("authorization")
                 ?current.getStep().getInputMappingJson().path("authorization"):current.getStep().getParamsJson().path("authorization");
         if(!configured.path("purpose").isTextual() || !verification.getPurpose().name().equals(configured.path("purpose").asText()))
@@ -89,8 +91,16 @@ public class OperationAuthorizationService {
                 || !required.name().equals(verification.getMethod().name())
                 || !verification.getMethod().name().equals(auth.getStep().getParamsJson().path("method").asText()))
             fail("UNLOCK verification method does not match the delivery authentication policy");
-        Account expected=verification.getPurpose()==AuthVerificationPurpose.DELIVERY_SENDER
-                ?delivery.getExpectedSenderAccount():delivery.getExpectedReceiverAccount();
+        Account expected=switch (verification.getPurpose()) {
+            case DELIVERY_SENDER -> delivery.getExpectedSenderAccount();
+            case DELIVERY_RECEIVER -> delivery.getExpectedReceiverAccount();
+            case DELIVERY_SOS -> {
+                if(!DeliverySosHandoverService.AUTH.equals(auth.getStepCodeSnapshot())
+                        || !"UNLOCK_SOS".equals(current.getStepCodeSnapshot()))
+                    fail("SOS verification is limited to the SOS handover unlock");
+                yield sosHandover.requireResponder(job,delivery);
+            }
+        };
         if(expected==null || !expected.getAccountId().equals(verification.getActorAccount().getAccountId()))
             fail("UNLOCK verification belongs to another delivery Staff account");
         if(verification.getMethod()==AuthVerificationMethod.FACE_VERIFICATION)face.getObject().requireGrant(verification);

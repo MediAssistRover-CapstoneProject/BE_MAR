@@ -29,7 +29,8 @@ public class DeliveryAuthenticationPolicy {
     /** Sender always presents QR; only the receiver of sensitive goods needs face. */
     public DeliveryAuthenticationMethod methodFor(DeliveryRequest delivery, AuthVerificationPurpose purpose) {
         DeliveryAuthenticationMethod receiverMethod = require(delivery);
-        if (purpose == AuthVerificationPurpose.DELIVERY_SENDER) return DeliveryAuthenticationMethod.QR_CODE;
+        if (purpose == AuthVerificationPurpose.DELIVERY_SENDER || purpose == AuthVerificationPurpose.DELIVERY_SOS)
+            return DeliveryAuthenticationMethod.QR_CODE;
         if (purpose == AuthVerificationPurpose.DELIVERY_RECEIVER) return receiverMethod;
         throw new BusinessRuleException("Unsupported delivery authentication purpose");
     }

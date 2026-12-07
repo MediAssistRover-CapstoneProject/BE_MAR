@@ -54,6 +54,26 @@
           "if": {
             "properties": {
               "input": {
+                "properties": { "service_key": { "const": "DELIVERY_SOS_HANDOVER" } },
+                "required": ["service_key"]
+              }
+            },
+            "required": ["input", "output"]
+          },
+          "then": {
+            "properties": {
+              "output": {
+                "properties": {
+                  "data": { "$ref": "be-step-contracts.json#/$defs/DELIVERY_SOS_HANDOVERData" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "input": {
                 "properties": {
                   "service_key": {
                     "const": "QUERY_HOSPITAL_INFORMATION"
@@ -556,6 +576,14 @@
         {
           "type": "object",
           "properties": {
+            "service_key": { "const": "DELIVERY_SOS_HANDOVER" }
+          },
+          "required": ["service_key"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "service_key": {
               "const": "QUERY_HOSPITAL_INFORMATION"
             },
@@ -713,7 +741,8 @@
         "purpose": {
           "enum": [
             "DELIVERY_SENDER",
-            "DELIVERY_RECEIVER"
+            "DELIVERY_RECEIVER",
+            "DELIVERY_SOS"
           ]
         },
         "service_request_id": {
@@ -761,7 +790,8 @@
         "purpose": {
           "enum": [
             "DELIVERY_SENDER",
-            "DELIVERY_RECEIVER"
+            "DELIVERY_RECEIVER",
+            "DELIVERY_SOS"
           ]
         },
         "service_request_id": {
@@ -1428,6 +1458,18 @@
           }
         }
       ]
+    },
+    "DELIVERY_SOS_HANDOVERData": {
+      "type": "object",
+      "properties": {
+        "endpoint_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        }
+      },
+      "required": ["endpoint_id"],
+      "additionalProperties": false
     },
     "RESOLVE_TARGETSData": {
       "type": "object",

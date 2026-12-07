@@ -20,8 +20,8 @@ public class DeliveryHandoverService {
     private final JobStepRepository steps;
     private final RobotCommandOutboxRepository commands;
     private final Clock clock;
-    private static final Set<String> CLOSE=Set.of("CLOSE_SENDER","CLOSE_RECEIVER","CONFIRM_COMPARTMENT_CLOSED","STAFF_CLOSE_DOOR_AND_CLEAR_MECHANISM");
-    private static final Set<String> VERIFY=Set.of("VERIFY_SENDER","VERIFY_RECEIVER","VERIFY_COMPARTMENT_LOCKED","STAFF_PHYSICALLY_VERIFY_LOCK");
+    private static final Set<String> CLOSE=Set.of("CLOSE_SENDER","CLOSE_RECEIVER","CLOSE_SOS","CONFIRM_COMPARTMENT_CLOSED","STAFF_CLOSE_DOOR_AND_CLEAR_MECHANISM");
+    private static final Set<String> VERIFY=Set.of("VERIFY_SENDER","VERIFY_RECEIVER","VERIFY_SOS","VERIFY_COMPARTMENT_LOCKED","STAFF_PHYSICALLY_VERIFY_LOCK");
 
     /** Called under the callback's Job lock, in the same transaction as completion and its receipt. */
     @Transactional
@@ -41,6 +41,11 @@ public class DeliveryHandoverService {
                 .orElseThrow(()->new BusinessRuleException("Delivery confirmation requires an authorized UNLOCK operation"));
         AuthVerification authentication=binding.getVerification();
         boolean sender=authentication.getPurpose()==AuthVerificationPurpose.DELIVERY_SENDER;
+        boolean sos=authentication.getPurpose()==AuthVerificationPurpose.DELIVERY_SOS;
+        if(sos != Set.of("PAYLOAD_SOS","CLOSE_SOS","VERIFY_SOS").contains(current.getStepCodeSnapshot())
+                || sos && (!job.getJobId().equals(delivery.getSosHandoverJobId())
+                    || delivery.getSosArrivedAt()==null || delivery.getSosRecoveredAt()!=null))
+            fail("Delivery confirmation does not match the SOS handover stage");
         if(!binding.getRobot().getRobotId().equals(job.getRobot().getRobotId()) || !binding.getOperationKey().equals(binding.getJobStep().getOperationKey()))
             fail("Delivery operation binding no longer matches robot/operation");
         if(actor.getRole()!=Role.STAFF || !authentication.getActorAccount().getAccountId().equals(actor.getAccountId()))
@@ -60,7 +65,7 @@ public class DeliveryHandoverService {
         Instant now=Instant.now(clock);
         if(cargo) {
             if(!compartment.equals(result.path("compartment_id").asText())) fail("Cargo compartment does not match authorized UNLOCK");
-            if(result.path("confirmed").asBoolean()) {
+            if(result.path("confirmed").asBoolean() && !sos) {
                 if(sender) {delivery.setSenderAccount(actor);delivery.setPickupPayloadConfirmedAt(now);}
                 else {delivery.setReceiverAccount(actor);delivery.setDeliveryPayloadConfirmedAt(now);}
             }
@@ -83,7 +88,10 @@ public class DeliveryHandoverService {
             fail("Lock check requires a positive door confirmation followed by LOCK");
         requirePhysical(lock,job,"LOCK_COMPARTMENT",compartment);
         if(!positive) return; // Preserve the negative result for the configured graph branch.
-        if(sender) {
+        if(sos) {
+            delivery.setSosRecoveredAt(now);
+            delivery.setSosRecoveredBy(actor);
+        } else if(sender) {
             if(delivery.getPickedUpAt()!=null) fail("Pickup milestone was already committed");
             delivery.setPickedUpAt(now);delivery.setPickupCompartmentConfirmedAt(now);
         } else {

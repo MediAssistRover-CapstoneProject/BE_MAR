@@ -30,6 +30,8 @@ public class DeliveryReleasePolicy {
         if(!delivery(job) || cleared(job))return false;
         DeliveryRequest request=deliveries.findById(job.getServiceRequest().getServiceRequestId()).orElse(null);
         if(request==null)return true;
+        if(job.getJobId().equals(request.getSosHandoverJobId()) && request.getSosRecoveredAt()!=null
+                && request.getSosRecoveredBy()!=null)return false;
         if(request.getDeliveredAt()!=null && request.getDeliveryPayloadConfirmedAt()!=null
                 && request.getDeliveryCompartmentConfirmedAt()!=null)return false;
         if(request.getPickedUpAt()!=null || request.getPickupPayloadConfirmedAt()!=null

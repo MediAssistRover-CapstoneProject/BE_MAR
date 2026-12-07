@@ -1,0 +1,173 @@
+package com.mediassistrover.backend.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.mediassistrover.backend.entity.*;
+import com.mediassistrover.backend.entity.EmergencyIncident.SosRoutingStatus;
+import com.mediassistrover.backend.enums.*;
+import com.mediassistrover.backend.exception.BusinessRuleException;
+import com.mediassistrover.backend.exception.ResourceNotFoundException;
+import com.mediassistrover.backend.repository.*;
+import com.mediassistrover.backend.security.AccountPrincipal;
+import com.mediassistrover.backend.validation.StaffOperationalScopePolicy;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.util.*;
+
+@Service @RequiredArgsConstructor
+public class DeliverySosHandoverService {
+    public static final String KEY = "DELIVERY_SOS_HANDOVER";
+    public static final String PREPARE = "PREPARE_SOS";
+    public static final String ARRIVAL = "ARRIVAL_SOS";
+    public static final String MOVE = "MOVE_SOS";
+    public static final String AUTH = "AUTH_SOS";
+    private final DeliveryRequestRepository deliveries;
+    private final JobRepository jobs;
+    private final JobStepRepository steps;
+    private final RobotCommandOutboxRepository commands;
+    private final EndpointRepository endpoints;
+    private final EndpointGroupMemberRepository members;
+    private final AccountRepository accounts;
+    private final SosResponderRouting routing;
+    private final AlertService alerts;
+    private final StaffOperationalScopePolicy scope;
+    private final ObjectMapper json;
+    private final Clock clock;
+
+    public record View(UUID jobId, UUID deliveryRequestId, UUID robotId, UUID endpointId, String endpointName,
+                       String status, String jobStatus, UUID currentJobStepId, String currentStepCode,
+                       boolean canRequestQr, Instant currentStepExpiresAt, Instant arrivedAt, Instant recoveredAt,
+                       UUID recoveredByAccountId, String errorCode) { }
+
+    @Transactional(readOnly = true)
+    public View view(UUID id, AccountPrincipal principal) {
+        Job job = jobs.findById(id).orElseThrow(() -> new ResourceNotFoundException("Job not found"));
+        Account actor = scope.requireCurrentStaffOrAdmin(principal);
+        DeliveryRequest delivery = delivery(job);
+        boolean bound = job.getJobId().equals(delivery.getSosHandoverJobId());
+        if (!scope.canAccessJob(job, principal) && (!bound || delivery.getSosArrivedAt() == null
+                || responder(delivery).filter(a -> a.getAccountId().equals(actor.getAccountId())).isEmpty()))
+            throw new AccessDeniedException("Delivery handover is outside your scope");
+        var endpoint = delivery.getSosHandoverEndpoint();
+        JobStep current = job.getSelectedJobStep();
+        String code = current == null ? null : current.getStepCodeSnapshot();
+        boolean preparing = PREPARE.equals(code);
+        String status = !bound && !preparing ? "NOT_STARTED" : delivery.getSosRecoveredAt() != null && bound ? "RECOVERED_AT_SOS"
+                : job.getStatus() == JobStatus.RECOVERY_REQUIRED || job.stopOutstanding() ? "RECOVERY_REQUIRED"
+                : job.getStatus() == JobStatus.CANCELLED ? "CANCELLED"
+                : delivery.getSosArrivedAt() != null ? "AWAITING_SOS_HANDOVER"
+                : "WAIT_LOCALIZATION".equals(job.getErrorCode()) ? "WAITING_FOR_LOCALIZATION" : "RETURNING_TO_SOS";
+        Instant expiry = current != null && current.getStatus() == JobStepStatus.RUNNING && current.getStartedAt() != null
+                ? current.getStartedAt().plusSeconds(current.getTimeoutSecSnapshot()) : null;
+        boolean canQr = bound && job.getStatus() == JobStatus.RUNNING && AUTH.equals(code)
+                && expiry != null && expiry.isAfter(clock.instant())
+                && responder(delivery).filter(a -> a.getAccountId().equals(actor.getAccountId())).isPresent();
+        return new View(id, delivery.getServiceRequestId(), job.getRobot() == null ? null : job.getRobot().getRobotId(),
+                bound && endpoint != null ? endpoint.getEndpointId() : null, bound && endpoint != null ? endpoint.getEndpointName() : null,
+                status, job.getStatus().name(), current == null ? null : current.getJobStepId(), code, canQr, expiry,
+                bound ? delivery.getSosArrivedAt() : null, bound ? delivery.getSosRecoveredAt() : null,
+                bound && delivery.getSosRecoveredBy() != null ? delivery.getSosRecoveredBy().getAccountId() : null,
+                current != null && current.getErrorCode() != null ? current.getErrorCode() : job.getErrorCode());
+    }
+
+    public DeliveryRequest delivery(Job job) {
+        if (job.getServiceRequest() == null || job.getServiceRequest().getRequestType() != ServiceRequestType.DELIVERY)
+            throw new BusinessRuleException("SOS handover requires a delivery Job");
+        return deliveries.findById(job.getServiceRequest().getServiceRequestId())
+                .orElseThrow(() -> new ResourceNotFoundException("Delivery not found"));
+    }
+
+    public Optional<Account> responder(DeliveryRequest delivery) {
+        var endpoint = delivery.getSosHandoverEndpoint();
+        if (endpoint == null || endpoint.getRoom() == null || delivery.getSosArrivedAt() == null || delivery.getSosRecoveredAt() != null
+                || !endpoint.isActive() || !endpoint.isAccessible()) return Optional.empty();
+        var current = routing.resolve(delivery.getMap(), clock.instant(), null);
+        return endpoint.getRoom().getRoomId().equals(current.roomId()) ? Optional.ofNullable(current.responder()) : Optional.empty();
+    }
+
+    public Account requireResponder(Job job, DeliveryRequest delivery) {
+        if (!job.getJobId().equals(delivery.getSosHandoverJobId()) || job.getStatus() != JobStatus.RUNNING || job.getCancelRequestedAt() != null)
+            throw new BusinessRuleException("DELIVERY_SOS_HANDOVER_NOT_ACTIVE");
+        return responder(delivery).orElseThrow(() -> new BusinessRuleException("DELIVERY_SOS_RESPONDER_UNAVAILABLE"));
+    }
+
+    @Transactional
+    public ObjectNode execute(JobStep step) {
+        Job job = step.getJobTask().getJob();
+        DeliveryRequest delivery = deliveries.lockById(delivery(job).getServiceRequestId()).orElseThrow();
+        if (PREPARE.equals(step.getStepCodeSnapshot())) prepare(job, step, delivery);
+        else if (ARRIVAL.equals(step.getStepCodeSnapshot())) arrive(job, step, delivery);
+        else throw new BusinessRuleException("Unexpected SOS handover step");
+        return json.createObjectNode().put("endpoint_id", delivery.getSosHandoverEndpoint().getEndpointId().toString());
+    }
+
+    private void prepare(Job job, JobStep step, DeliveryRequest d) {
+        var history = steps.findByJobId(job.getJobId()).stream()
+                .filter(p -> p.getSelectedAt() != null && p.getExecutionSequenceNo() < step.getExecutionSequenceNo()).toList();
+        boolean receiverExpired = history.stream().anyMatch(p -> "AUTH_RECEIVER".equals(p.getStepCodeSnapshot())
+                && p.getStatus() == JobStepStatus.TIMED_OUT && p.getStep().getStepType() == StepType.AUTHENTICATE);
+        boolean sealedPickup = history.stream().anyMatch(p -> "VERIFY_SENDER".equals(p.getStepCodeSnapshot())
+                && p.getStatus() == JobStepStatus.SUCCEEDED && p.getResultJson() != null && p.getResultJson().path("locked").asBoolean());
+        boolean receiverUnlock = commands.findByJobIdOrderByCreatedAt(job.getJobId()).stream()
+                .anyMatch(c -> c.getSendAttempts() > 0 && c.getPayloadJson() != null
+                        && "UNLOCK_RECEIVER".equals(c.getPayloadJson().path("step").path("stepCode").asText()));
+        if (!receiverExpired || !sealedPickup || receiverUnlock || job.stopOutstanding() || job.getCancelRequestedAt() != null
+                || job.getMap() == null || !d.getMap().getMapId().equals(job.getMap().getMapId())
+                || d.getPickedUpAt() == null || d.getPickupCompartmentConfirmedAt() == null
+                || d.getDeliveredAt() != null || d.getSosHandoverJobId() != null)
+            throw new BusinessRuleException("DELIVERY_SOS_REQUIRES_SEALED_CARGO_AND_EXPIRED_RECEIVER_AUTH");
+        var assignment = routing.resolve(job.getMap(), clock.instant(), null);
+        if (assignment.roomId() == null || assignment.status() == SosRoutingStatus.ROOM_UNAVAILABLE)
+            throw new BusinessRuleException("DELIVERY_SOS_ENDPOINT_UNAVAILABLE");
+        var candidates = endpoints.findByRoomRoomIdOrderByEndpointCodeAsc(assignment.roomId()).stream()
+                .filter(e -> e.getRoom().isOperationalOn(job.getMap()) && job.getMap().getMapId().equals(e.getMap().getMapId())
+                        && e.isActive() && e.isAccessible()).toList();
+        if (candidates.isEmpty()) throw new BusinessRuleException("DELIVERY_SOS_ENDPOINT_UNAVAILABLE");
+        Endpoint endpoint = candidates.size() == 1 ? candidates.getFirst() : null;
+        EndpointGroup group = candidates.getFirst().getRoom().getDefaultEndpointGroup();
+        if (endpoint == null && group != null && group.isActive() && job.getMap().getMapId().equals(group.getMap().getMapId()))
+            endpoint = members.findByEndpointGroupEndpointGroupIdOrderBySequenceNo(group.getEndpointGroupId()).stream()
+                    .filter(m -> m.isActive() && candidates.stream().anyMatch(e -> e.getEndpointId().equals(m.getEndpoint().getEndpointId())))
+                    .findFirst().map(EndpointGroupMember::getEndpoint).orElse(null);
+        if (endpoint == null) throw new BusinessRuleException("DELIVERY_SOS_ENDPOINT_AMBIGUOUS");
+        d.setSosHandoverJobId(job.getJobId());
+        d.setSosHandoverEndpoint(endpoint);
+    }
+
+    private void arrive(Job job, JobStep step, DeliveryRequest d) {
+        if (!job.getJobId().equals(d.getSosHandoverJobId()) || d.getSosHandoverEndpoint() == null)
+            throw new BusinessRuleException("DELIVERY_SOS_ROUTE_NOT_PREPARED");
+        JobStep move = steps.findByJobId(job.getJobId()).stream()
+                .filter(p -> MOVE.equals(p.getStepCodeSnapshot()) && p.getStatus() == JobStepStatus.SUCCEEDED
+                        && p.getSelectedAt() != null && p.getExecutionSequenceNo() < step.getExecutionSequenceNo())
+                .max(Comparator.comparingLong(JobStep::getExecutionSequenceNo)).orElseThrow(() -> new BusinessRuleException("DELIVERY_SOS_ARRIVAL_UNCONFIRMED"));
+        var command = commands.findByJobStepId(move.getJobStepId()).orElseThrow(() -> new BusinessRuleException("DELIVERY_SOS_ARRIVAL_UNCONFIRMED"));
+        if (move.getInterruptionReason()!=null || command.getInterruptionReason()!=null
+                || !"COMPLETED".equals(command.getState()) || !Boolean.TRUE.equals(command.getPhysicalStopConfirmed())
+                || command.getSendAttempts()<1 || !job.getJobId().equals(command.getJobId())
+                || !job.getRobot().getRobotId().equals(command.getRobotId())
+                || !move.getOperationKey().equals(command.getOperationKey())
+                || move.getResultJson() == null || !move.getResultJson().path("reached").asBoolean()
+                || !d.getSosHandoverEndpoint().getEndpointId().toString().equals(move.getResolvedInputsJson().path("endpoint_id").asText()))
+            throw new BusinessRuleException("DELIVERY_SOS_ARRIVAL_UNCONFIRMED");
+        if (d.getSosArrivedAt() != null) return;
+        d.setSosArrivedAt(clock.instant());
+        var recipients = json.createArrayNode();
+        var assigned = responder(d);
+        assigned.ifPresentOrElse(a -> recipients.add(a.getAccountId().toString()),
+                () -> accounts.findByStatusAndRoleInOrderByAccountCodeAsc(AccountStatus.ACTIVE, Set.of(Role.ADMIN))
+                        .forEach(a -> recipients.add(a.getAccountId().toString())));
+        var data = json.createObjectNode().put("job_id", job.getJobId().toString())
+                .put("delivery_request_id", d.getServiceRequestId().toString()).put("robot_id", job.getRobot().getRobotId().toString())
+                .put("endpoint_id", d.getSosHandoverEndpoint().getEndpointId().toString());
+        alerts.createSystemAlert("DELIVERY:" + job.getJobId() + ":SOS_ARRIVED", "DELIVERY_SOS_HANDOVER_ARRIVED", AlertSeverity.WARNING,
+                assigned.isPresent() ? "Robot đã mang hàng về phòng SOS. Mời nhân viên tiếp nhận."
+                        : "Robot đã mang hàng về phòng SOS. Cần phân công nhân viên tiếp nhận.",
+                data, null, job.getServiceRequest(), step, null, false, AlertAckPolicy.ANY, null, recipients);
+    }
+}

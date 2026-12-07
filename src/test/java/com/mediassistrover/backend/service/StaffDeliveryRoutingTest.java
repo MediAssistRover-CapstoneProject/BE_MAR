@@ -70,7 +70,85 @@ class StaffDeliveryRoutingTest {
  @Test void directApiCannotDowngradeImportantGoodsToQr(){assertThrows(BusinessRuleException.class,()->service.create(importantInput(DeliveryAuthenticationMethod.QR_CODE),"downgrade",actor,null));verify(requests,never()).saveAndFlush(any());verifyNoInteractions(faceAuth);}
  @Test void unavailableFaceDoesNotCreateAnImportantQrFallback(){doThrow(new BusinessRuleException("FACE_DISABLED")).when(faceAuth).requireDelivery(DeliveryAuthenticationMethod.FACE_VERIFICATION,sender.getAccountId(),receiver.getAccountId());assertThrows(BusinessRuleException.class,()->service.create(importantInput(null),"unavailable",actor,null));verify(requests,never()).saveAndFlush(any());}
  @Test void persistedSensitiveItemCannotUseAnOldQrPolicy(){var d=DeliveryRequest.builder().serviceRequestId(UUID.randomUUID()).authenticationMethod(DeliveryAuthenticationMethod.QR_CODE).build();when(items.findByDeliveryRequestServiceRequestIdOrderByItemCodeAsc(d.getServiceRequestId())).thenReturn(List.of(DeliveryItem.builder().sensitive(true).build()));var policy=new DeliveryAuthenticationPolicy(items);assertThrows(BusinessRuleException.class,()->policy.require(d));d.setAuthenticationMethod(DeliveryAuthenticationMethod.FACE_VERIFICATION);assertEquals(DeliveryAuthenticationMethod.FACE_VERIFICATION,policy.require(d));assertEquals(DeliveryAuthenticationMethod.QR_CODE,policy.methodFor(d,AuthVerificationPurpose.DELIVERY_SENDER));assertEquals(DeliveryAuthenticationMethod.FACE_VERIFICATION,policy.methodFor(d,AuthVerificationPurpose.DELIVERY_RECEIVER));}
- @Test void importantWorkflowUsesQrAtPickupAndFaceAtDropoff(){var graph=new StaffQrDeliveryWorkflowFactory(json).build(DeliveryAuthenticationMethod.FACE_VERIFICATION).graph();var auth=graph.steps().stream().filter(s->s.stepType()==StepType.AUTHENTICATE).toList();assertEquals(2,auth.size());assertEquals("QR_CODE",auth.get(0).paramsJson().path("method").asText());assertEquals("DELIVERY_SENDER",auth.get(0).paramsJson().path("purpose").asText());assertEquals("FACE_VERIFICATION",auth.get(1).paramsJson().path("method").asText());assertEquals("DELIVERY_RECEIVER",auth.get(1).paramsJson().path("purpose").asText());}
+ @Test void importantWorkflowUsesQrAtPickupAndFaceAtDropoff(){var graph=new StaffQrDeliveryWorkflowFactory(json).build(DeliveryAuthenticationMethod.FACE_VERIFICATION).graph();var auth=graph.steps().stream().filter(s->s.stepType()==StepType.AUTHENTICATE).toList();assertEquals(3,auth.size());assertEquals("QR_CODE",auth.get(0).paramsJson().path("method").asText());assertEquals("DELIVERY_SENDER",auth.get(0).paramsJson().path("purpose").asText());assertEquals("FACE_VERIFICATION",auth.get(1).paramsJson().path("method").asText());assertEquals("DELIVERY_RECEIVER",auth.get(1).paramsJson().path("purpose").asText());assertEquals("QR_CODE",auth.get(2).paramsJson().path("method").asText());assertEquals("DELIVERY_SOS",auth.get(2).paramsJson().path("purpose").asText());}
+
+ @Test void bothDeliveryModesReturnToSosOnlyOnReceiverTimeoutAndRequireLockedHandover(){
+  for(var method:DeliveryAuthenticationMethod.values()){
+   var definition=new StaffQrDeliveryWorkflowFactory(json).build(method);
+   var graph=definition.graph();
+   var workflow=Workflow.builder().schemaVersion(3).inputSchemaJson(definition.workflow().inputSchemaJson())
+       .defaultInputsJson(definition.workflow().defaultInputsJson()).outputMappingJson(json.createObjectNode()).build();
+   var jsonValidator=new com.mediassistrover.backend.validation.WorkflowJsonValidator();
+   var inputValidator=new com.mediassistrover.backend.validation.StepInputContractValidator(jsonValidator);
+   var stepValidator=new com.mediassistrover.backend.validation.WorkflowStepContractValidator(inputValidator,
+       mock(com.mediassistrover.backend.validation.StepInputScopeValidator.class));
+   assertDoesNotThrow(()->stepValidator.validate(workflow,graph.steps().stream().map(s->Step.builder()
+       .workflow(workflow).stepType(s.stepType()).stepCode(s.stepCode()).timeoutSec(s.timeoutSec())
+       .maxAttempts(s.maxAttempts()).retryDelaySec(s.retryDelaySec()).retryCodesJson(s.retryCodesJson())
+       .paramsJson(s.paramsJson()).inputMappingJson(s.inputMappingJson()).build()).toList()));
+   var handover=graph.transitions().stream().filter(t->"PREPARE_SOS".equals(t.toStepCode())).toList();
+   assertEquals(1,handover.size());
+   assertEquals("AUTH_RECEIVER",handover.getFirst().fromStepCode());
+   assertEquals(TransitionOutcome.TIMEOUT,handover.getFirst().outcome());
+   assertEquals(120,graph.steps().stream().filter(s->"AUTH_RECEIVER".equals(s.stepCode())).findFirst().orElseThrow().timeoutSec());
+   for (String code:List.of("MOVE_SOS","ARRIVAL_SOS","AUTH_SOS","UNLOCK_SOS","LOCK_SOS")) {
+    var failure=graph.transitions().stream().filter(t->code.equals(t.fromStepCode()) && t.outcome()==TransitionOutcome.FAILURE).findFirst().orElseThrow();
+    assertEquals(TerminalStatus.RECOVERY_REQUIRED,failure.terminalStatus());
+   }
+   var verified=graph.transitions().stream().filter(t->"VERIFY_SOS".equals(t.fromStepCode()) && !t.defaultTransition()).findFirst().orElseThrow();
+   assertEquals(TerminalStatus.FAILED,verified.terminalStatus());
+  }
+ }
+
+ @Test void sosRecoveryReleasesOnlyItsOwnJobAfterVerifiedHandover(){
+  var f=new CargoFixture();
+  f.delivery.setSosArrivedAt(clock.instant());
+  f.delivery.setSosHandoverJobId(f.job.getJobId());
+  assertTrue(f.policy.requiresReconciliation(f.job));
+  f.delivery.setSosRecoveredAt(clock.instant());
+  f.delivery.setSosRecoveredBy(sender);
+  assertFalse(f.policy.requiresReconciliation(f.job));
+  assertNull(f.delivery.getDeliveredAt());
+  f.delivery.setSosHandoverJobId(UUID.randomUUID());
+  assertTrue(f.policy.requiresReconciliation(f.job));
+ }
+
+ @Test void sosArrivalRequiresPhysicalStopBeforePublishingAnAlert(){
+  var f=new CargoFixture();
+  f.delivery.setMap(map);
+  f.delivery.setSosHandoverEndpoint(target);
+  f.delivery.setSosHandoverJobId(f.job.getJobId());
+  when(deliveries.lockById(f.request.getServiceRequestId())).thenReturn(Optional.of(f.delivery));
+  var task=JobTask.builder().job(f.job).build();
+  var move=JobStep.builder().jobStepId(UUID.randomUUID()).jobTask(task).stepCodeSnapshot("MOVE_SOS")
+      .operationKey("test-move").executionSequenceNo(1L).selectedAt(clock.instant()).status(JobStepStatus.SUCCEEDED)
+      .resolvedInputsJson(json.createObjectNode().put("endpoint_id",target.getEndpointId().toString()))
+      .resultJson(json.createObjectNode().put("reached",true)).build();
+  var arrival=JobStep.builder().jobTask(task).stepCodeSnapshot("ARRIVAL_SOS").executionSequenceNo(2L).build();
+  var commands=f.commands;
+  var command=RobotCommandOutbox.builder().jobId(f.job.getJobId()).robotId(f.robot.getRobotId()).operationKey(move.getOperationKey())
+      .state("COMPLETED").sendAttempts(1).physicalStopConfirmed(false).build();
+  when(commands.findByJobStepId(move.getJobStepId())).thenReturn(Optional.of(command));
+  var steps=mock(JobStepRepository.class);
+  when(steps.findByJobId(f.job.getJobId())).thenReturn(List.of(move));
+  var routing=mock(SosResponderRouting.class);
+  when(routing.resolve(eq(map),any(),isNull())).thenReturn(new SosResponderRouting.Assignment(
+      EmergencyIncident.SosRoutingStatus.ASSIGNED,sender,room.getRoomId(),room.getRoomName(),"READY"));
+  var alerts=mock(AlertService.class);
+  var handover=new DeliverySosHandoverService(deliveries,mock(JobRepository.class),steps,commands,endpoints,
+      mock(EndpointGroupMemberRepository.class),accounts,routing,alerts,scope,json,clock);
+  assertThrows(BusinessRuleException.class,()->handover.execute(arrival));
+  assertNull(f.delivery.getSosArrivedAt());
+  verifyNoInteractions(alerts);
+  command.setPhysicalStopConfirmed(true);
+  assertEquals(target.getEndpointId().toString(),handover.execute(arrival).path("endpoint_id").asText());
+  assertEquals(clock.instant(),f.delivery.getSosArrivedAt());
+  handover.execute(arrival);
+  var recipients=json.createArrayNode().add(sender.getAccountId().toString());
+  verify(alerts,times(1)).createSystemAlert(anyString(),eq("DELIVERY_SOS_HANDOVER_ARRIVED"),eq(AlertSeverity.WARNING),
+      anyString(),any(),isNull(),eq(f.request),eq(arrival),isNull(),eq(false),eq(AlertAckPolicy.ANY),isNull(),
+      eq(recipients));
+ }
  @Test void arrivalAudioCannotReplayMoveOrBypassStaffVerification(){
   for(var method:DeliveryAuthenticationMethod.values()){
    var definition=new StaffQrDeliveryWorkflowFactory(json).build(method);var graph=definition.graph();

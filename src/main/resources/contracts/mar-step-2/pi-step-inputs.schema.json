@@ -159,7 +159,8 @@
             "purpose": {
               "enum": [
                 "DELIVERY_SENDER",
-                "DELIVERY_RECEIVER"
+                "DELIVERY_RECEIVER",
+                "DELIVERY_SOS"
               ]
             },
             "valid_until": {

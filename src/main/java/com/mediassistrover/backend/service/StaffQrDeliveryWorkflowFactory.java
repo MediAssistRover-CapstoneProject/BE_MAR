@@ -81,15 +81,71 @@ public class StaffQrDeliveryWorkflowFactory {
                 null, 2, true, null));
         for (var outcome : List.of(TransitionOutcome.FAILURE, TransitionOutcome.TIMEOUT))
             transitions.add(new GraphTransitionRequest("RECEIVER_TARGET_MODE", null, outcome, null, 1, true, TerminalStatus.FAILED));
+        addSosHandover(steps, transitions);
         String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase(java.util.Locale.ROOT);
         var workflow = new WorkflowUpsertRequest((method==DeliveryAuthenticationMethod.QR_CODE?"WF_STAFF_QR_DELIVERY_":"WF_STAFF_FACE_DELIVERY_") + suffix, 1, method==DeliveryAuthenticationMethod.QR_CODE?"Giao hàng A → B bằng QR staff":"Giao hàng quan trọng: gửi QR, nhận khuôn mặt",
                 "DELIVERY", "Robot xác thực người giao và người nhận, sau đó xác nhận hàng và khóa ngăn.",
-                schema, json.createObjectNode(), defaults, json.createObjectNode(),
+                schema, json.createObjectNode().put("deliverySosHandover", true), defaults, json.createObjectNode(),
                 json.createArrayNode().add("NAVIGATION").add("HARDWARE_CONTROL"), 2400,
                 steps.stream().mapToInt(GraphStepRequest::maxVisits).sum(), 3, 3);
         var tasks = List.of(new TaskRequest("SENDER", "Nhận hàng", 1, null, json.createObjectNode()),
-                new TaskRequest("RECEIVER", "Bàn giao", 2, null, json.createObjectNode()));
+                new TaskRequest("RECEIVER", "Bàn giao", 2, null, json.createObjectNode()),
+                new TaskRequest("SOS", "Thu hồi hàng tại phòng SOS", 3, null, json.createObjectNode()));
         return new GraphCreateRequest(workflow, new GraphRequest("MOVE_SENDER", tasks, steps, transitions));
+    }
+
+    private void addSosHandover(List<GraphStepRequest> steps, List<GraphTransitionRequest> routes) {
+        var branch = new ArrayList<GraphStepRequest>();
+        String purpose = AuthVerificationPurpose.DELIVERY_SOS.name();
+        add(branch, "SOS", "PREPARE", StepType.DATA_SERVICE, "Xác định điểm bàn giao SOS", 15,
+                json.createObjectNode().put("service_key", DeliverySosHandoverService.KEY), json.createObjectNode());
+        var speech = json.createObjectNode().put("action", "SPEAK").put("prompt_key", "DELIVERY_RETURN_SOS");
+        speech.putObject("data").put("text", "Đã hết thời gian xác thực. Robot sẽ mang hàng về phòng SOS.")
+                .put("language_code", "vi");
+        add(branch, "SOS", "ANNOUNCE_RETURN", StepType.INTERACT, "Báo hết thời gian xác thực", 12, speech, json.createObjectNode());
+        var target = inputs(Map.of("map_id", "map_id"));
+        target.putObject("endpoint_id").put("$ref", "/outputs/PREPARE_SOS/data/endpoint_id");
+        add(branch, "SOS", "MOVE", StepType.MOVE, "Mang hàng về phòng SOS", 180,
+                json.createObjectNode().put("mode", "NORMAL").put("max_speed_mps", .25), target);
+        add(branch, "SOS", "ARRIVAL", StepType.DATA_SERVICE, "Thông báo hàng đã tới phòng SOS", 15,
+                json.createObjectNode().put("service_key", DeliverySosHandoverService.KEY), json.createObjectNode());
+        add(branch, "SOS", "AUTH", StepType.AUTHENTICATE, "Xác thực QR nhân viên trực SOS", 300,
+                json.createObjectNode().put("method", "QR_CODE").put("purpose", purpose),
+                inputs(Map.of("service_request_id", "service_request_id")));
+        var unlock = inputs(Map.of("compartment_id", "compartment_id"));
+        var grant = unlock.putObject("authorization").put("mode", "STAFF_VERIFIED").put("purpose", purpose);
+        for (String field : List.of("verification_id", "actor_account_id", "valid_until"))
+            grant.putObject(field).put("$ref", "/outputs/AUTH_SOS/" + field);
+        add(branch, "SOS", "UNLOCK", StepType.CONTROL_HARDWARE, "Mở ngăn bàn giao hàng", 30,
+                json.createObjectNode().put("action", "UNLOCK_COMPARTMENT"), unlock);
+        add(branch, "SOS", "PAYLOAD", StepType.HANDLE_PAYLOAD, "Xác nhận lấy hết hàng", 180,
+                json.createObjectNode().put("action", "UNLOAD"),
+                inputs(Map.of("items", "items", "service_request_id", "service_request_id", "compartment_id", "compartment_id")));
+        for (String name : List.of("CLOSE", "LOCK", "VERIFY")) {
+            if ("LOCK".equals(name)) {
+                add(branch, "SOS", name, StepType.CONTROL_HARDWARE, "Khóa ngăn", 30,
+                        json.createObjectNode().put("action", "LOCK_COMPARTMENT"), inputs(Map.of("compartment_id", "compartment_id")));
+            } else {
+                boolean close = "CLOSE".equals(name);
+                var params = json.createObjectNode().put("action", "CAPTURE_INPUT")
+                        .put("prompt_key", close ? "CONFIRM_COMPARTMENT_CLOSED" : "VERIFY_COMPARTMENT_LOCKED").put("actor", "STAFF");
+                params.putObject("data");
+                add(branch, "SOS", name, StepType.INTERACT, close ? "Xác nhận đóng nắp" : "Kiểm tra đã khóa", 120, params, json.createObjectNode());
+            }
+        }
+        routes.replaceAll(r -> "AUTH_RECEIVER".equals(r.fromStepCode()) && r.outcome() == TransitionOutcome.TIMEOUT
+                ? new GraphTransitionRequest(r.fromStepCode(), "PREPARE_SOS", r.outcome(), null, 1, true, null) : r);
+        for (var route : transitions(branch)) {
+            var terminal = route.terminalStatus();
+            if (terminal != null) terminal = terminal == TerminalStatus.SUCCEEDED ? TerminalStatus.FAILED : TerminalStatus.RECOVERY_REQUIRED;
+            routes.add(new GraphTransitionRequest(route.fromStepCode(), route.toStepCode(), route.outcome(),
+                    route.conditionJson(), route.priority(), route.defaultTransition(), terminal));
+        }
+        for (var step : branch) {
+            steps.add(new GraphStepRequest(step.taskCode(), step.stepType(), step.stepCode(), step.stepName(),
+                    steps.size() + 1, null, step.paramsJson(), step.inputMappingJson(), step.timeoutSec(),
+                    1, 0, json.createArrayNode(), 1, StepAuditLevel.FULL));
+        }
     }
 
     private void addHandover(List<GraphStepRequest> steps, String stage, String endpoint, String payloadAction, DeliveryAuthenticationMethod method) {

@@ -6,6 +6,7 @@ import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.service.JobSuspensionService;
+import com.mediassistrover.backend.service.DeliverySosHandoverService;
 import com.mediassistrover.backend.validation.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -44,6 +45,15 @@ public class MqttStepDispatchService {
     private org.springframework.beans.factory.ObjectProvider<com.mediassistrover.backend.service.RobotBatteryPolicyService> batteryPolicy;
     @org.springframework.beans.factory.annotation.Autowired
     private JobStepRepository jobSteps;
+
+    public boolean waitingForSosReturnPose(JobStep step) {
+        if (!DeliverySosHandoverService.MOVE.equals(step.getStepCodeSnapshot())
+                || commands.findByJobStepId(step.getJobStepId()).isPresent()) return false;
+        Robot robot=step.getJobTask().getJob().getRobot();
+        var session=sessions.findById(robot.getRobotId()).orElse(null);
+        return !registry.fresh(session) || !navigationSessions.localized(robot.getRobotId(),session)
+                || navigationProfiles.ready(robot,session,step.getResolvedInputsJson())==null;
+    }
 
     /**
      * Reuse the graph visit only after the executed attempt has a durable stopped receipt.
@@ -157,6 +167,11 @@ public class MqttStepDispatchService {
         if(unlock && !commissioning && (!"STAFF_VERIFIED".equals(session.getHelloJson().path("unlockPolicy").asText())
                 || !hasCapability(session.getHelloJson(),"secure-unlock-v1")))
             throw new BusinessRuleException("Official UNLOCK requires Pi STAFF_VERIFIED and secure-unlock-v1");
+        boolean sosPickup = "MOVE_SENDER".equals(step.getStepCodeSnapshot()) && job.getWorkflow().getInputUiJson()!=null
+                && job.getWorkflow().getInputUiJson().path("deliverySosHandover").asBoolean();
+        if ((sosPickup || Set.of(DeliverySosHandoverService.MOVE, "UNLOCK_SOS").contains(step.getStepCodeSnapshot()))
+                && !hasCapability(session.getHelloJson(),"delivery-sos-handover-v1"))
+            throw new BusinessRuleException("Pi does not support the delivery SOS handover");
         if(com.mediassistrover.backend.mapping.MappingLifecycleService.mapping(step) && !session.getHelloJson().path("mappingEnabled").asBoolean())
             throw new BusinessRuleException("Pi does not enable mapping");
         if (session.getHelloJson().path("simulation").asBoolean() && !properties.isAllowSimulation()) throw new BusinessRuleException("Simulation dispatch is disabled");

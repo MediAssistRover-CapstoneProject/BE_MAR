@@ -13,7 +13,7 @@ public interface AlertRepository extends JpaRepository<Alert,UUID> {
     @Query("""
             select a from Alert a
             where a.archivedAt is null and (
-                (a.notificationType in ('DELIVERY_CREATED', 'DELIVERY_APPROACHING', 'DELIVERY_ARRIVED')
+                (a.notificationType in ('DELIVERY_CREATED', 'DELIVERY_APPROACHING', 'DELIVERY_ARRIVED', 'DELIVERY_SOS_HANDOVER_ARRIVED')
                     and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))
                 or (a.notificationType in ('LOW_BATTERY', 'CRITICAL_BATTERY') and a.status in ('OPEN','ACKNOWLEDGED')
                     and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))

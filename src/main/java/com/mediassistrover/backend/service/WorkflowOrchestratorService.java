@@ -178,7 +178,7 @@ public class WorkflowOrchestratorService {
         } else {
             if (selected.getStatus()==JobStepStatus.PENDING && executionPolicy.isServer(selected,selected.getResolvedInputsJson()))
                 server.execute(selected);
-            else if(selected.getStatus()==JobStepStatus.PENDING) mqttDispatch.dispatch(selected);
+            else if(selected.getStatus()==JobStepStatus.PENDING) dispatchPi(job,selected,now);
             updates.publishEvent(new RuntimeChanged(jobId)); return;
         }
         if (target==null || !target.isEnabled() || !target.getWorkflow().getWorkflowId().equals(job.getWorkflow().getWorkflowId()))
@@ -222,9 +222,30 @@ public class WorkflowOrchestratorService {
         // Publishing still happens only after commit. Missing HELLO/profile
         // keeps the durable wake-up below; no extra scheduler turn is required
         // solely to discover the PENDING step we have just selected.
-        if(!executionPolicy.isServer(next,next.getResolvedInputsJson()))mqttDispatch.dispatch(next);
+        if(!executionPolicy.isServer(next,next.getResolvedInputsJson()))dispatchPi(job,next,now);
         wakeups.request(job);
         updates.publishEvent(new RuntimeChanged(jobId));
+    }
+
+    private void dispatchPi(Job job,JobStep step,Instant now) {
+        if (DeliverySosHandoverService.MOVE.equals(step.getStepCodeSnapshot())) {
+            if (arbitration.robotEventHeld(job.getRobot().getRobotId())) return;
+            if (mqttDispatch.waitingForSosReturnPose(step)) {
+                if (step.getSelectedAt().plusSeconds(45).isAfter(now)) {
+                    job.setErrorCode(WAIT_LOCALIZATION);
+                } else {
+                    job.setErrorCode(null);
+                    step.setStatus(JobStepStatus.FAILED);
+                    step.setEndedAt(now);
+                    step.setErrorCode("DELIVERY_SOS_POSE_UNAVAILABLE");
+                    event(job,step,"DELIVERY_SOS_POSE_UNAVAILABLE",json.createObjectNode());
+                    wakeups.request(job);
+                }
+                return;
+            }
+            if (WAIT_LOCALIZATION.equals(job.getErrorCode())) job.setErrorCode(null);
+        }
+        mqttDispatch.dispatch(step);
     }
 
     private boolean localizationRetryUsed(JobStep selected,List<JobStep> visits) {

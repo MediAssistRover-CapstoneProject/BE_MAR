@@ -331,10 +331,13 @@ public class JobExecutionServiceImpl implements JobExecutionService {
                 return auth.stream().anyMatch(s->"DELIVERY_SENDER".equals(s.getParamsJson().path("purpose").asText()))
                     && auth.stream().anyMatch(s->"DELIVERY_RECEIVER".equals(s.getParamsJson().path("purpose").asText()))
                     && auth.stream().allMatch(s->{var params=s.getParamsJson();String purpose=params.path("purpose").asText();
-                        if(!Set.of("DELIVERY_SENDER","DELIVERY_RECEIVER").contains(purpose))return false;
-                        String expected="DELIVERY_SENDER".equals(purpose)?DeliveryAuthenticationMethod.QR_CODE.name():d.getAuthenticationMethod().name();
+                        if(!Set.of("DELIVERY_SENDER","DELIVERY_RECEIVER","DELIVERY_SOS").contains(purpose)
+                                || "DELIVERY_SOS".equals(purpose) && !"AUTH_SOS".equals(s.getStepCode()))return false;
+                        String expected="DELIVERY_RECEIVER".equals(purpose)?d.getAuthenticationMethod().name():DeliveryAuthenticationMethod.QR_CODE.name();
                         return expected.equals(params.path("method").asText()) && !s.getInputMappingJson().has("method") && !s.getInputMappingJson().has("purpose");});})
-            .max(java.util.Comparator.comparingInt(Workflow::getVersionNo)).orElseThrow(()->new BusinessRuleException("No published delivery workflow for "+d.getAuthenticationMethod()));
+            .max(java.util.Comparator.<Workflow,Boolean>comparing(w->w.getInputUiJson()!=null
+                    && w.getInputUiJson().path("deliverySosHandover").asBoolean()).thenComparingInt(Workflow::getVersionNo))
+            .orElseThrow(()->new BusinessRuleException("No published delivery workflow for "+d.getAuthenticationMethod()));
     }
     /** Never send a group request into an older published direct-endpoint workflow. */
     private boolean supportsDeliveryGroup(Workflow workflow) { return supportsTargetGroup(workflow,"delivery_group_id"); }

@@ -31,7 +31,8 @@ import java.util.Set;
 @RequiredArgsConstructor
 public class DataServiceStepHandler implements ServerStepHandler {
     public static final Set<String> SUPPORTED_SERVICE_KEYS=Set.of(
-            "QUERY_HOSPITAL_INFORMATION","RESOLVE_TARGETS","SELECT_TARGET","CHECK_TARGET","CREATE_FALL_INCIDENT","COMMIT_MAP_ARTIFACT");
+            "QUERY_HOSPITAL_INFORMATION","RESOLVE_TARGETS","SELECT_TARGET","CHECK_TARGET","CREATE_FALL_INCIDENT","COMMIT_MAP_ARTIFACT",
+            com.mediassistrover.backend.service.DeliverySosHandoverService.KEY);
     private final HospitalInformationQueryService informationQueryService;
     private final EndpointRepository endpointRepository;
     private final EndpointGroupMemberRepository groupMemberRepository;
@@ -41,6 +42,7 @@ public class DataServiceStepHandler implements ServerStepHandler {
     private final Clock clock;
     private final com.mediassistrover.backend.service.NavigationTargetService navigation;
     private final com.mediassistrover.backend.service.StaffIncidentReviewPolicy incidentReview;
+    private final com.mediassistrover.backend.service.DeliverySosHandoverService sosHandover;
 
     @Override public boolean supports(JobStep step){return step.getStep().getStepType()==StepType.DATA_SERVICE
             && !"COMMIT_MAP_ARTIFACT".equals(step.getResolvedInputsJson().path("service_key").asText());}
@@ -49,6 +51,7 @@ public class DataServiceStepHandler implements ServerStepHandler {
         String key=inputs.path("service_key").asText(step.getStepCodeSnapshot().equals("QUERY")?"QUERY_HOSPITAL_INFORMATION":step.getStepCodeSnapshot());
         ObjectNode result=objectMapper.createObjectNode().put("request_id",step.getOperationKey());ObjectNode data=result.putObject("data");
         switch(key){
+            case com.mediassistrover.backend.service.DeliverySosHandoverService.KEY -> data.setAll(sosHandover.execute(step));
             case "QUERY_HOSPITAL_INFORMATION" -> {
                 String question=inputs.path("question").asText();
                 String language=inputs.path("language_code").asText("vi-VN");
