@@ -45,6 +45,9 @@ public class MqttOperationControlService {
     }
 
     public boolean handle(Job job,JobStep step) {
+        return handle(job,step,false);
+    }
+    public boolean handle(Job job,JobStep step,boolean recheck) {
         if(step==null || executionPolicy.isServer(step,step.getResolvedInputsJson()))return false;
         if(job.getRobot()!=null)robots.findByIdForUpdate(job.getRobot().getRobotId()).orElseThrow();
         var session=job.getRobot()==null?null:sessions.lock(job.getRobot().getRobotId()).orElse(null);
@@ -88,23 +91,34 @@ public class MqttOperationControlService {
                     .createdAt(now).expiresAt(now.plusSeconds(properties.getCommandTtlSec())).state("PENDING").build());
             updates.publishEvent(new MqttDurablePublisher.CommandQueued(id));
         }
-        // Renew only on a new, handshaken transport, after HELLO supplied this exact operation identity.
-        // Same command identity is retained: Pi deduplicates cancellation independent of its delivery deadline.
         if(job.getStatus()==JobStatus.CANCELLED && job.stopOutstanding() && session!=null
                 && registry.observationFresh(session) && session.getHelloJson()!=null
-                && !session.getTransportSessionId().toString().equals(cancel.getPayloadJson().path("transportSessionId").asText())
-                && !Boolean.TRUE.equals(cancel.getPhysicalStopConfirmed()) && cancel.getAcknowledgedAt()==null) {
-            boolean known=false;
-            for(var state:session.getHelloJson().path("states"))
+                && !Boolean.TRUE.equals(cancel.getPhysicalStopConfirmed())) {
+            boolean newTransport=!session.getTransportSessionId().toString()
+                    .equals(cancel.getPayloadJson().path("transportSessionId").asText());
+            boolean retryRejectedMove="MOVE".equals(step.getStepTypeSnapshot())
+                    && Set.of("REJECTED","RECOVERY_REQUIRED").contains(cancel.getState())
+                    && java.util.stream.StreamSupport.stream(session.getHelloJson().path("capabilities").spliterator(),false)
+                            .anyMatch(capability->"cancel-stop-recheck-v1".equals(capability.asText()));
+            boolean renew=(newTransport && (cancel.getAcknowledgedAt()==null || retryRejectedMove))
+                    || recheck && retryRejectedMove;
+            // A step started after this HELLO can instead be identified by its committed acceptance
+            // on this exact transport. After a reconnect only the Pi journal can identify the step.
+            boolean known= !newTransport && execute!=null && execute.getAcknowledgedAt()!=null
+                    && session.getTransportSessionId().toString()
+                            .equals(execute.getPayloadJson().path("transportSessionId").asText());
+            if(renew && !known) for(var state:session.getHelloJson().path("states")) {
                 if(step.getJobStepId().toString().equals(state.path("jobStepId").asText())
                         && job.getJobId().toString().equals(state.path("jobId").asText())
-                        && step.getOperationKey().equals(state.path("operationKey").asText()))known=true;
-            if(known) {
+                        && step.getOperationKey().equals(state.path("operationKey").asText())) {known=true;break;}
+            }
+            if(renew && known) {
                 var payload=((ObjectNode)cancel.getPayloadJson()).deepCopy();
                 payload.put("transportSessionId",session.getTransportSessionId().toString());
                 payload.put("expiresAt",now.plusSeconds(properties.getCommandTtlSec()).toString());
                 cancel.setPayloadJson(payload);cancel.setExpiresAt(now.plusSeconds(properties.getCommandTtlSec()));
                 cancel.setState("PENDING");cancel.setLastPublishAt(null);
+                cancel.setAcknowledgedAt(null);
                 updates.publishEvent(new MqttDurablePublisher.CommandQueued(cancel.getCommandId()));
             }
         }
@@ -115,6 +129,26 @@ public class MqttOperationControlService {
             if(session==null || session.isClosed())safety.recovery(job,"Cancel waits for disconnected operation recovery");
         }
         return true;
+    }
+
+    public void retireSpeechCancellation(RobotCommandOutbox execute) {
+        var cancel=commands.findByJobStepIdAndCommandType(execute.getJobStepId(),"CANCEL_STEP").orElse(null);
+        if(cancel!=null && !"STOP_CONFIRMED".equals(cancel.getState()) && !"RESOLVED_BY_STAFF".equals(cancel.getState())) {
+            cancel.setState("ABANDONED");
+            cancel.setInterruptionReason(null);
+        }
+        execute.setInterruptionReason(null);
+    }
+
+    public void reconnectAfterRecovery(Job job) {
+        var robot=job.getRobot();
+        var session=sessions.lock(robot.getRobotId()).orElse(null);
+        if (registry.owned(session)) {
+            session.setDispatchReady(false);
+            session.setClosed(true);
+            session.setFailureReason("Recovery closed; new HELLO/heartbeat required before dispatch");
+            robot.setStatus(RobotStatus.STARTING);
+        }
     }
 
     public void completeStopped(Job job,JobStep step,RobotCommandOutbox execute,String reason) {

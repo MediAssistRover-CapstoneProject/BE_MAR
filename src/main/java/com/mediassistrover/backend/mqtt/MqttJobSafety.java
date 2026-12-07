@@ -1,5 +1,6 @@
 package com.mediassistrover.backend.mqtt;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.repository.JobEventRepository;
@@ -73,6 +74,7 @@ public class MqttJobSafety {
         if(!"EXECUTE_STEP".equals(command.getCommandType()) || command.getSendAttempts()==0
                 || !"COMPLETED".equals(command.getState())
                 || command.getPayloadJson()==null)return false;
+        if (settledSpeech(command)) return true;
         var step=command.getPayloadJson().path("step");
         String type=step.path("stepType").asText();
         boolean patrolFall="EXECUTE_SENSING".equals(type)
@@ -99,6 +101,30 @@ public class MqttJobSafety {
             return cancelRequestedAt==null || completedAt.isBefore(cancelRequestedAt);
         }
         catch(java.time.format.DateTimeParseException invalid){return false;}
+    }
+
+    public static boolean settledSpeech(RobotCommandOutbox command) {
+        return "COMPLETED".equals(command.getState()) && speechCompletion(command,command.getResultEnvelopeJson());
+    }
+
+    static boolean speechCompletion(RobotCommandOutbox command, JsonNode receipt) {
+        var payload=command.getPayloadJson();
+        if (!"EXECUTE_STEP".equals(command.getCommandType()) || command.getSendAttempts()<1
+                || payload==null || receipt==null) return false;
+        var step = payload.path("step");
+        var result = receipt.path("payload");
+        String status = result.path("status").asText();
+        boolean terminal = "STEP_RESULT".equals(receipt.path("messageType").asText()) && "SUCCEEDED".equals(status)
+                || "STEP_ERROR".equals(receipt.path("messageType").asText())
+                && Set.of("TIMED_OUT","FAILED","CANCELLED").contains(status);
+        return "INTERACT".equals(step.path("stepType").asText()) && "SPEAK".equals(step.path("params").path("action").asText())
+                && terminal && !result.hasNonNull("physicalStopConfirmed")
+                && !"PHYSICAL_STOP_UNCONFIRMED".equals(result.path("errorCode").asText())
+                && command.getCommandId().toString().equals(receipt.path("correlationId").asText())
+                && command.getJobId().toString().equals(receipt.path("jobId").asText())
+                && command.getJobStepId().toString().equals(receipt.path("jobStepId").asText())
+                && command.getRobotId().toString().equals(receipt.path("robotId").asText())
+                && command.getOperationKey().equals(receipt.path("operationKey").asText());
     }
 
     private static boolean settledForDisconnect(RobotCommandOutbox command,Instant cancelRequestedAt) {

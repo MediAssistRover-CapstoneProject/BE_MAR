@@ -186,6 +186,34 @@ class ImmediateJobCancelTest {
         assertFalse(com.mediassistrover.backend.mqtt.MqttJobSafety.completedWithoutPhysicalStop(finished,job.getCancelRequestedAt()));
     }
 
+    @Test void timedOutSpeechCanRetireCancellationButCannotReleaseDeliveryCargo() {
+        var job=job(JobStatus.CANCELLED);
+        job.setStopStatus(JobStopStatus.RECOVERY_REQUIRED);
+        var json=new ObjectMapper();
+        var commandId=UUID.randomUUID();
+        var stepId=UUID.randomUUID();
+        var payload=json.createObjectNode();
+        payload.putObject("step").put("stepType","INTERACT").putObject("params").put("action","SPEAK");
+        var receipt=json.createObjectNode().put("messageType","STEP_ERROR")
+                .put("correlationId",commandId.toString()).put("operationKey","job:ARRIVAL_RECEIVER:1")
+                .put("jobId",job.getJobId().toString()).put("jobStepId",stepId.toString())
+                .put("robotId",job.getRobot().getRobotId().toString());
+        receipt.putObject("payload").put("status","TIMED_OUT").put("errorCode","STEP_TIMEOUT")
+                .putNull("physicalStopConfirmed");
+        var command=RobotCommandOutbox.builder().commandId(commandId).jobId(job.getJobId()).jobStepId(stepId)
+                .robotId(job.getRobot().getRobotId()).operationKey("job:ARRIVAL_RECEIVER:1").commandType("EXECUTE_STEP")
+                .state("COMPLETED").sendAttempts(1).payloadJson(payload).resultEnvelopeJson(receipt).build();
+        when(commands.findByJobIdOrderByCreatedAt(job.getJobId())).thenReturn(List.of(command));
+        when(deliveryRelease.requiresReconciliation(job)).thenReturn(true);
+        cancellation.advance(job.getJobId());
+        verify(control).retireSpeechCancellation(command);
+        verify(deliveryRelease).retain(job);
+        assertEquals(JobStopStatus.RECOVERY_REQUIRED,job.getStopStatus());
+        assertNull(command.getPhysicalStopConfirmed());
+        payload.path("step").withObject("/params").put("action","AUDIO_LOOPBACK");
+        assertFalse(com.mediassistrover.backend.mqtt.MqttJobSafety.settledSpeech(command));
+    }
+
     @Test void cancellingSuspendedPatrolDoesNotReleaseItsForegroundRobot() {
         var job=job(JobStatus.SUSPENDED);job.setBeOrchestrated(true);job.setSchemaVersion(3);job.setResumeRequested(true);
         var foreground=job(JobStatus.RUNNING);

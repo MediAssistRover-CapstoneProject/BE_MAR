@@ -66,6 +66,11 @@ public class MqttRuntimeEvents {
                 && Set.of(JobStepStatus.SUCCEEDED,JobStepStatus.FAILED,JobStepStatus.TIMED_OUT,JobStepStatus.CANCELLED).contains(step.getStatus()))
             return;
         if(job.getStatus()==JobStatus.CANCELLED && job.getStopStatus()!=null && !step.isMappingCleanup()) {
+            if(MqttJobSafety.settledSpeech(command) && (cancelAck || Set.of("STEP_ERROR","STEP_RESULT").contains(e.messageType()))) {
+                control.retireSpeechCancellation(command);
+                wakeups.request(job);
+                return;
+            }
             if(cancelAck) cancelAck(job,step,command,correlated,e.payload(),e,true);
             else if(Set.of("STEP_ERROR","STEP_RESULT").contains(e.messageType())) {
                 var p=e.payload();
@@ -75,7 +80,15 @@ public class MqttRuntimeEvents {
                     throw new BusinessRuleException("Stop evidence requires a terminal operation");
                 // Later duplicates cannot replace committed stop evidence or put a released robot back in recovery.
                 if(Boolean.TRUE.equals(command.getPhysicalStopConfirmed()) || "RESOLVED_BY_STAFF".equals(command.getState()))return;
-                if(p.path("physicalStopConfirmed").asBoolean()) {
+                if(MqttJobSafety.speechCompletion(command,wireNode(e))) {
+                    remember(command,e);
+                    command.setState("COMPLETED");
+                    step.setStatus(JobStepStatus.valueOf(p.path("status").asText()));
+                    step.setEndedAt(clock.instant());
+                    step.setErrorCode(p.path("errorCode").asText(null));
+                    control.retireSpeechCancellation(command);
+                    wakeups.request(job);
+                } else if(p.path("physicalStopConfirmed").asBoolean()) {
                     command.setPhysicalStopConfirmed(true);command.setState("COMPLETED");remember(command,e);
                     step.setStatus(JobStepStatus.CANCELLED);step.setEndedAt(clock.instant());
                     control.completeStopped(job,step,command,"JOB_CANCEL");
@@ -137,8 +150,8 @@ public class MqttRuntimeEvents {
                     operationAuthorization.requireBound(step, grant);
                 step.setStatus(JobStepStatus.RUNNING);step.setStartedAt(now);step.setAttemptNo(1);command.setState("STARTED");
             }
-            case "STEP_RESULT" -> {if(!lateTerminal && selected)control.handle(job,step);result(job,step,command,p,e.time());remember(command,e);}
-            case "STEP_ERROR" -> {if(!lateTerminal && selected)control.handle(job,step);error(job,step,command,p,p.path("status").asText());remember(command,e);}
+            case "STEP_RESULT" -> {if(!lateTerminal && selected)control.handle(job,step);remember(command,e);result(job,step,command,p,e.time());}
+            case "STEP_ERROR" -> {if(!lateTerminal && selected)control.handle(job,step);remember(command,e);error(job,step,command,p,p.path("status").asText());}
             case "OPERATOR_RECONCILED" -> {command.setResultEnvelopeJson(wireNode(e));command.setState("RECOVERY_REQUIRED");safety.recovery(job,"Pi operator reconciliation requires BE staff review");}
             default -> throw new BusinessRuleException("Unsupported durable runtime event");
         }
@@ -258,6 +271,11 @@ public class MqttRuntimeEvents {
     private void finishInterrupted(Job job,JobStep step,RobotCommandOutbox command,JsonNode payload) {
         if(step.getInterruptionReason()!=null) {
             if(payload.path("physicalStopConfirmed").asBoolean())control.completeStopped(job,step,command,step.getInterruptionReason());
+            else if("STEP_TIMEOUT".equals(step.getInterruptionReason()) && MqttJobSafety.settledSpeech(command)) {
+                control.retireSpeechCancellation(command);
+                step.setInterruptionReason(null);
+                wakeups.request(job);
+            }
             else safety.recovery(job,"Interrupted operation completed without confirmed stop");
         } else if(job.getStatus()==JobStatus.RUNNING)wakeups.request(job);
     }

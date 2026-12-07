@@ -12,6 +12,7 @@ public interface JobService {
     JobDetailResponse get(UUID id,boolean includeDeleted,AccountPrincipal actor);
     Page<JobEventResponse> events(UUID id,AccountPrincipal actor,Pageable pageable);
     JobResponse cancel(UUID id,CancelJobRequest request,AccountPrincipal actor,RequestMetadata metadata);
+    JobResponse recoverCancellation(UUID id,CancelJobRequest request,AccountPrincipal actor,RequestMetadata metadata);
     JobResponse reconcile(UUID id,ReconcileJobRequest request,AccountPrincipal actor,RequestMetadata metadata);
     JobResponse assignRobot(UUID id,UUID robotId,AccountPrincipal actor,RequestMetadata metadata);
     JobResponse assignStaff(UUID id,UUID staffId,AccountPrincipal actor,RequestMetadata metadata);

@@ -30,7 +30,16 @@ public class JobCancellationService {
 
     @Transactional
     public void cancel(Job job,Account actor,String reason,RequestMetadata metadata) {
+        cancel(job,actor,reason,metadata,false);
+    }
+
+    @Transactional
+    public void cancel(Job job,Account actor,String reason,RequestMetadata metadata,boolean recheck) {
         if(job.getStatus()==JobStatus.CANCELLED && job.getStopStatus()!=null) {
+            if(job.stopOutstanding() && recheck) {
+                if(job.getRobot()!=null) robots.findByIdForUpdate(job.getRobot().getRobotId()).orElseThrow();
+                advanceLocked(job,recheck);
+            }
             settleObsoleteNonphysicalCancellations(job,actor,reason,metadata);
             return;
         }
@@ -68,7 +77,7 @@ public class JobCancellationService {
             if(Set.of(JobTaskStatus.PENDING,JobTaskStatus.RUNNING).contains(task.getStatus())) {
                 task.setStatus(JobTaskStatus.CANCELLED);task.setEndedAt(now);
             }
-        advanceLocked(job);
+        advanceLocked(job,recheck);
         audit.record(actor,"JOB_CANCELLED","Job",job.getJobId(),Map.of("status",before),
                 Map.of("status","CANCELLED","reason",reason,"stopStatus",job.getStopStatus().name()),metadata);
         events.publishEvent(new RuntimeChanged(job.getJobId()));
@@ -79,10 +88,11 @@ public class JobCancellationService {
         Job job=jobs.lockById(id).orElseThrow();
         if(job.getStatus()!=JobStatus.CANCELLED || !job.stopOutstanding())return;
         if(job.getRobot()!=null)robots.findByIdForUpdate(job.getRobot().getRobotId()).orElseThrow();
-        advanceLocked(job);
+        advanceLocked(job,false);
     }
 
-    private void advanceLocked(Job job) {
+    private void advanceLocked(Job job,boolean recheck) {
+        boolean wasInRecovery = job.getStopStatus()==JobStopStatus.RECOVERY_REQUIRED;
         boolean sent=false, pending=false;
         for(var command:commands.findByJobIdOrderByCreatedAt(job.getJobId())) {
             if(!"EXECUTE_STEP".equals(command.getCommandType()))continue;
@@ -96,11 +106,16 @@ public class JobCancellationService {
                 command.setState("ABANDONED");command.setPhysicalStopConfirmed(true);continue;
             }
             sent=true;
+            if (com.mediassistrover.backend.mqtt.MqttJobSafety.settledSpeech(command)) {
+                control.retireSpeechCancellation(command);
+                continue;
+            }
             if(settled(command,job))continue;
             JobStep step=steps.findById(command.getJobStepId()).orElseThrow();
             step.setInterruptionReason("JOB_CANCEL");
             if(step.getInterruptionRequestedAt()==null)step.setInterruptionRequestedAt(clock.instant());
-            control.handle(job,step);
+            if(recheck) control.handle(job,step,true);
+            else control.handle(job,step);
             if(!settled(command,job))pending=true;
         }
         if(mapping.open(job.getJobId())) {
@@ -124,8 +139,10 @@ public class JobCancellationService {
             if(sent)job.setStopConfirmedAt(clock.instant());
             if(job.getRobot()!=null) {
                 var others=jobs.findByRobotRobotIdAndStatusIn(job.getRobot().getRobotId(),JobOccupancyPolicy.EXECUTING);
-                if(others.stream().noneMatch(j->!j.getJobId().equals(job.getJobId())) && job.getRobot().getStatus()==RobotStatus.BUSY)
-                    job.getRobot().setStatus(RobotStatus.IDLE);
+                if(others.stream().noneMatch(j->!j.getJobId().equals(job.getJobId()))) {
+                    if (wasInRecovery) control.reconnectAfterRecovery(job);
+                    else if(job.getRobot().getStatus()==RobotStatus.BUSY) job.getRobot().setStatus(RobotStatus.IDLE);
+                }
             }
         }
         events.publishEvent(new RuntimeChanged(job.getJobId()));

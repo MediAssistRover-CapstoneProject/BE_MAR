@@ -76,10 +76,18 @@ public class JobServiceImpl implements JobService {
     @Override public Page<JobEventResponse> events(UUID id,AccountPrincipal a,Pageable p){scope(job(id),a);return eventRepository.findByJobJobId(id,p).map(e->safeEvent(e,a));}
     @Override @Transactional
     public JobResponse cancel(UUID id, CancelJobRequest request, AccountPrincipal actor, RequestMetadata metadata) {
+        return cancel(id,request,actor,metadata,false);
+    }
+    @Override @Transactional
+    public JobResponse recoverCancellation(UUID id, CancelJobRequest request, AccountPrincipal actor, RequestMetadata metadata) {
+        return cancel(id,request,actor,metadata,true);
+    }
+    private JobResponse cancel(UUID id, CancelJobRequest request, AccountPrincipal actor, RequestMetadata metadata,
+                               boolean recheck) {
         Job job = jobRepository.lockById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Job not found"));
         scope(job, actor);
-        cancellation.cancel(job,account(actor.accountId()),request.reason(),metadata);
+        cancellation.cancel(job,account(actor.accountId()),request.reason(),metadata,recheck);
         return mapper.toResponse(job);
     }
     @Override @Transactional

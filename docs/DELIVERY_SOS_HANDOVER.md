@@ -2,6 +2,7 @@
 
 Sau khi robot đã nạp hàng và kiểm tra khóa, người nhận có 120 giây để xác thực. QR sai, không thấy mặt hoặc mặt không khớp đều cho phép thử lại trong cùng thời hạn. Hết hạn, chính job giao hàng điều hướng robot về điểm SOS hợp lệ trên bản đồ của job. Xác thực người giao hết hạn trước khi nạp hàng thì kết thúc lượt lấy hàng.
 
+Nếu mất định vị tạm thời, robot dừng và chỉ tiếp tục khi có pose mới đã được xác minh trên phiên map. Thiếu điểm SOS, tuyến bị chặn đến hết thời gian, dừng chưa được xác nhận hoặc bàn giao chưa hoàn tất thì Admin xử lý recovery. Robot giữ ngăn khóa trong chuyến về SOS. Ca SOS đã check-in nhận thông báo khi robot đã đến và dừng. Nếu chưa có người trực, Admin nhận thông báo để bố trí người tiếp nhận.
 
 ## API cho Web và App
 

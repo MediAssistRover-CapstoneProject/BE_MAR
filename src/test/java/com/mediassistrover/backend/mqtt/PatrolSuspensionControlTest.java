@@ -101,4 +101,32 @@ class PatrolSuspensionControlTest {
         assertEquals(session.getTransportSessionId().toString(),cancel.getPayloadJson().path("transportSessionId").asText());
         verify(commands,times(1)).save(any(RobotCommandOutbox.class));
     }
+
+    @Test void recoveryRequestProbesRejectedMoveAcceptedAfterCurrentHello(){
+        job.setStatus(JobStatus.CANCELLED);job.setStopStatus(JobStopStatus.RECOVERY_REQUIRED);job.setCancelRequestedAt(now);
+        step.setStatus(JobStepStatus.RECOVERY_REQUIRED);step.setInterruptionReason("JOB_CANCEL");step.setOperationKey("move:1");
+        var json=new ObjectMapper();
+        var session=new RobotMqttSession();session.setTransportSessionId(UUID.randomUUID());
+        var hello=json.createObjectNode();hello.putArray("capabilities").add("cancel-stop-recheck-v1");
+        session.setHelloJson(hello);
+        var registry=mock(MqttSessionRegistry.class);
+        when(registry.observationFresh(session)).thenReturn(true);
+        ReflectionTestUtils.setField(control,"registry",registry);
+        ReflectionTestUtils.setField(control,"properties",new MqttProperties());
+        when(sessions.lock(robot.getRobotId())).thenReturn(Optional.of(session));
+        var payload=json.createObjectNode().put("transportSessionId",session.getTransportSessionId().toString());
+        execute.setPayloadJson(payload.deepCopy());execute.setAcknowledgedAt(now.minusSeconds(10));
+        execute.setState("RECOVERY_REQUIRED");execute.setPhysicalStopConfirmed(false);
+        var cancel=RobotCommandOutbox.builder().commandId(UUID.randomUUID()).state("REJECTED")
+                .payloadJson(payload).expiresAt(now.plusSeconds(1)).acknowledgedAt(now.minusSeconds(2)).build();
+        when(commands.findByJobStepIdAndCommandType(step.getJobStepId(),"CANCEL_STEP")).thenReturn(Optional.of(cancel));
+        control.handle(job,step);
+        assertEquals("REJECTED",cancel.getState());
+        control.handle(job,step,true);
+        assertEquals("PENDING",cancel.getState());
+        assertNull(cancel.getAcknowledgedAt());
+        assertEquals(JobStopStatus.RECOVERY_REQUIRED,job.getStopStatus());
+        assertFalse(execute.getPhysicalStopConfirmed());
+        verify(commands,never()).save(any());
+    }
 }

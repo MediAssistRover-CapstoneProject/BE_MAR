@@ -48,6 +48,13 @@ public class JobController {
     @GetMapping("/{id}/events") public PageResponse<JobEventResponse> events(@PathVariable UUID id,@RequestParam(defaultValue="0")@Min(0)int page,@RequestParam(defaultValue="50")@Min(1)@Max(200)int size,@AuthenticationPrincipal AccountPrincipal a){return PageResponse.from(service.events(id,a,PageRequest.of(page,size,Sort.by(Sort.Direction.ASC,"occurredAt"))));}
     @io.swagger.v3.oas.annotations.Operation(summary="Request terminal job cancellation", description="Returns CANCELLED immediately. stopStatus tracks MQTT/Pi stop independently; pending or uncertain stops retain robot ownership. Cancelling a suspended patrol disables automatic resume.")
     @PostMapping("/{id}/cancel") public JobResponse cancel(@PathVariable UUID id,@Valid @RequestBody CancelJobRequest b,@AuthenticationPrincipal AccountPrincipal a,HttpServletRequest r){return service.cancel(id,b,a,RequestMetadataFactory.from(r));}
+    @PostMapping("/{id}/cancel/recover") @PreAuthorize("hasRole('ADMIN')")
+    @io.swagger.v3.oas.annotations.Operation(summary="Cancel and request automatic Pi stop reconciliation",
+        description="Returns the current Job and stopStatus. BE continues reconciliation through MQTT after Pi reconnects. Poll GET /jobs/{id} or subscribe to the job stream. Cargo clearance may require a separate staff confirmation.")
+    public JobResponse recoverCancellation(@PathVariable UUID id,@Valid @RequestBody CancelJobRequest b,
+            @AuthenticationPrincipal AccountPrincipal a,HttpServletRequest r) {
+        return service.recoverCancellation(id,b,a,RequestMetadataFactory.from(r));
+    }
     @io.swagger.v3.oas.annotations.Operation(summary="Suspend a patrol job without losing progress",description="Returns SUSPENDING until physical stop is confirmed. Keeps the same jobId.")
     @PostMapping("/{id}/suspend") public JobDetailResponse suspend(@PathVariable UUID id,@Valid @RequestBody CancelJobRequest b,@AuthenticationPrincipal AccountPrincipal a,HttpServletRequest r){return patrolControl.suspend(id,b.reason(),a,RequestMetadataFactory.from(r));}
     @io.swagger.v3.oas.annotations.Operation(summary="Release the manual patrol hold and request continuation",description="Other SOS, voice, media and priority-job holds still prevent resume. The scheduler revalidates robot navigation and MQTT readiness.")
