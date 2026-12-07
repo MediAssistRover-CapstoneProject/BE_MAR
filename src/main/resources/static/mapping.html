@@ -100,7 +100,7 @@ $('prepareStaffQrDelivery').addEventListener('click', async () => {
   finally { button.disabled = false; }
 });
 let autoMapping=null;
-let watchEpoch=0,mapFrameRevision=null,mapFrameMetadata=null,mapLoaded=false,currentMapState=null,lastMapPose=null;
+let watchEpoch=0,mapFrameRevision=null,mapFrameMetadata=null,mapLoaded=false,currentMapState=null,lastMapPose=null,lastHeartbeatPose=null;
 let savedMapGeneration=0,savedMapLoading=false,lastMappingStatus=null,saveIntent=null;
 function savedMapButton(){$('viewSavedMap').disabled=!job||savedMapLoading}
 function resetSavedMap(){
@@ -168,33 +168,43 @@ function usableMapPose(preview){
   return pose?.fresh===true&&Number.isFinite(pose.age_sec)&&pose.age_sec>=0&&Number.isFinite(Date.parse(preview.captured_at))
     &&[value?.x_m,value?.y_m,value?.yaw_rad].every(Number.isFinite);
 }
-function canPlaceMapPose(preview,last){
-  const paired=usableMapPose(preview);
-  if(!paired&&(!preview?.frame_id||preview.frame_id!==last?.frame_id||preview.mapping_session_id!==last?.mapping_session_id))return false;
-  const point=mapPoint(preview,(paired?preview:last)?.pose?.value);
-  return !!point&&point.x>=0&&point.y>=0&&point.x<=preview.width&&point.y<=preview.height;
+function mappingHeartbeatPose(state){
+  const pose=state?.motionTelemetry?.map_pose;
+  if(!state?.mapping_session_id||pose?.value?.mapping_session_id!==state.mapping_session_id)return null;
+  const sample={mapping_session_id:state.mapping_session_id,captured_at:state.motionObservedAt,pose};
+  return usableMapPose(sample)?sample:null;
 }
 function renderMapView(state){
   currentMapState=state;
   if(lastMapPose?.mapping_session_id!==state?.mapping_session_id)lastMapPose=null;
+  if(lastHeartbeatPose?.mapping_session_id!==state?.mapping_session_id)lastHeartbeatPose=null;
   const p=pairedMapPreview(state);
   if(!p){hideRobot('Chưa có map mới cho phiên quét.');return}
   const dims=[p.width,p.height,p.resolution];
   if(!dims.every(Number.isFinite)||dims.some(x=>x<=0)){hideRobot('Metadata bản đồ chưa hợp lệ.');return}
   $('mapGeometry').textContent=(p.width*p.resolution).toFixed(2)+' × '+(p.height*p.resolution).toFixed(2)+' m • '+p.width+' × '+p.height+' ô • '+(p.resolution*100).toFixed(1)+' cm/ô';
-  if(state.state!=='MAPPING'||!state.potentially_open){lastMapPose=null;hideRobot('Phiên đã dừng hoặc đang lưu.');return}
+  if(state.state!=='MAPPING'||!state.potentially_open){lastMapPose=null;lastHeartbeatPose=null;hideRobot('Phiên đã dừng hoặc đang lưu.');return}
   if(!mapLoaded||$('mapImage').hidden){$('mapOverlay').hidden=true;return}
-  const paired=usableMapPose(p);
-  if(paired)lastMapPose=p;
-  const source=paired?p:lastMapPose;
-  if(!source||(!paired&&(!p.frame_id||p.frame_id!==source.frame_id))){hideRobot();return}
+  const heartbeat=mappingHeartbeatPose(state);
+  if(heartbeat)lastHeartbeatPose=heartbeat;
+  const sources=[p,p.frame_id&&lastMapPose?.frame_id===p.frame_id?lastMapPose:null,
+    p.frame_id?heartbeat:null,p.frame_id?lastHeartbeatPose:null]
+    .filter(source=>source?.mapping_session_id===p.mapping_session_id&&usableMapPose(source));
+  const observedAt=source=>Date.parse(source.captured_at)-source.pose.age_sec*1000;
+  sources.sort((a,b)=>observedAt(b)-observedAt(a));
+  if(!sources.length){hideRobot();return}
+  let source,point;
+  for(const candidate of sources){
+    const projected=mapPoint(p,candidate.pose.value);
+    if(projected&&projected.x>=0&&projected.y>=0&&projected.x<=p.width&&projected.y<=p.height){
+      source=candidate;point=projected;break;
+    }
+  }
+  if(!source){hideRobot('Robot nằm ngoài ảnh map hiện tại; chờ map mở rộng.');return}
+  if(source===p)lastMapPose=p;
   const sample=source.pose,age=(Date.now()-Date.parse(source.captured_at))/1000;
   const totalAge=Math.max(0,age)+sample.age_sec;
-  if(!Number.isFinite(totalAge)){hideRobot();return}
-  const live=paired&&age>= -1&&totalAge<=2.5;
-  const point=mapPoint(p,sample.value);
-  if(!point){hideRobot('Tọa độ robot chưa hợp lệ.');return}
-  if(point.x<0||point.y<0||point.x>p.width||point.y>p.height){hideRobot('Robot nằm ngoài ảnh map hiện tại; chờ map mở rộng.');return}
+  const live=(source===p||source===heartbeat)&&age>=-1&&totalAge<=2.5;
   $('robotPose').textContent=live?'Robot: x='+sample.value.x_m.toFixed(2)+' m, y='+sample.value.y_m.toFixed(2)+' m, hướng '+(sample.value.yaw_rad*180/Math.PI).toFixed(0)+'°'
     :age< -1?'Vị trí cuối • Đồng hồ Pi và trình duyệt đang lệch'
     :'Vị trí cuối '+Math.ceil(totalAge)+' giây trước • Chờ vị trí mới từ Pi';
@@ -280,7 +290,7 @@ const jog=new TimedJog(control,(message,receipt,intent)=>{$('jogStatus').textCon
 
 async function api(path,body,raw=false,options={}){const token=$('token').value.trim().replace(/^Bearer\s+/i,'');if(!token)throw Error('Cần access token ADMIN.');const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+token,...(body===undefined?{}:{'Content-Type':'application/json'}),...(options.headers??{})},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',signal:AbortSignal.timeout(options.timeoutMs??5000),keepalive:options.keepalive??false});if(!r.ok){const t=await r.text();const error=Error(r.status+' '+t.slice(0,300));error.status=r.status;try{const detail=JSON.parse(t);error.apiCode=detail?.error;error.apiMessage=detail?.message;error.retryAfterMs=detail?.retryAfterMs}catch{}throw error}return raw?r:r.status===204?null:r.json()}
 function buttons(){savedMapButton();document.querySelectorAll('[data-x]').forEach(b=>b.disabled=!mapping||busy||jog.active||!!autoMapping?.owned||manualSource==='gamepad');$('save').disabled=busy||recovery||!session||lastMappingStatus?.state!=='MAPPING'||lastMappingStatus?.potentially_open!==true||saveIntent?.accepted===true;$('stop').disabled=!session;$('create').disabled=busy||mapping||lastMappingStatus?.potentially_open===true||recovery||jog.active;$('recover').disabled=busy||!recovery;autoMapping?.buttons()}
-function clearImage(id,label,text){if(id==='cameraImage'&&cameraStreaming)return;$(id).hidden=true;$(label).textContent=text;if(id==='mapImage'){mapImageSerial++;for(const url of mapFrameUrls)URL.revokeObjectURL(url);mapFrameUrls.clear();mapFrameRevision=null;mapFrameMetadata=null;mapLoaded=false;currentMapState=null;lastMapPose=null;hideRobot('Chưa có vị trí robot trong phiên quét.')}if(images[id]){URL.revokeObjectURL(images[id]);delete images[id]}$(id).removeAttribute('src')}
+function clearImage(id,label,text){if(id==='cameraImage'&&cameraStreaming)return;$(id).hidden=true;$(label).textContent=text;if(id==='mapImage'){mapImageSerial++;for(const url of mapFrameUrls)URL.revokeObjectURL(url);mapFrameUrls.clear();mapFrameRevision=null;mapFrameMetadata=null;mapLoaded=false;currentMapState=null;lastMapPose=null;lastHeartbeatPose=null;hideRobot('Chưa có vị trí robot trong phiên quét.')}if(images[id]){URL.revokeObjectURL(images[id]);delete images[id]}$(id).removeAttribute('src')}
 let mapStreamController=null,mapStreamEpoch=-1,mapStreamLastAt=-Infinity,mapStreamRetryAt=0,mapImageSerial=0,cameraProbeAt=-Infinity;const mapFrameUrls=new Set();
 function stopMappingStream(){mapStreamController?.abort();mapStreamController=null;mapStreamEpoch=-1;mapStreamLastAt=-Infinity;mapImageSerial++;}
 function validMappingFrame(meta,current,expectedSession){
@@ -291,7 +301,6 @@ function validMappingFrame(meta,current,expectedSession){
 }
 function stageMappingImage(meta,blob,epoch,observedJob){
   if(epoch!==watchEpoch||observedJob!==job||!validMappingFrame(meta,mapFrameMetadata,session))return;
-  if(lastMapPose?.mapping_session_id===session&&!canPlaceMapPose(meta,lastMapPose))return;
   const serial=++mapImageSerial,url=URL.createObjectURL(blob),staging=new Image();mapFrameUrls.add(url);
   const valid=()=>serial===mapImageSerial&&epoch===watchEpoch&&observedJob===job&&meta.mapping_session_id===session;
   staging.onerror=()=>{URL.revokeObjectURL(url);mapFrameUrls.delete(url);};
