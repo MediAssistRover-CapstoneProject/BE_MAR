@@ -31,7 +31,7 @@ class RobotTaskArbitrationTest {
         return Job.builder().jobId(UUID.randomUUID()).robot(robot).status(state).priority(priority)
                 .workflow(Workflow.builder().serviceType(type).build()).beOrchestrated(true).schemaVersion(3).queuedAt(Instant.now()).build();
     }
-    void owners(Job... jobs){when(this.jobs.findByRobotRobotIdAndStatusIn(eq(robot.getRobotId()),eq(JobOccupancyPolicy.MOTION_OWNERS))).thenReturn(List.of(jobs));}
+    void owners(Job... jobs){when(this.jobs.findByRobotRobotIdAndStatusIn(eq(robot.getRobotId()),eq(JobOccupancyPolicy.NON_TERMINAL))).thenReturn(List.of(jobs));}
 
     @Test void blockedPriorityHeadCannotHideFreeTailRobotAndHeadIsRetriedBeforeTail(){
         var mapA=FacilityMap.builder().mapId(UUID.randomUUID()).build();
