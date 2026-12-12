@@ -336,7 +336,10 @@ public class JobExecutionServiceImpl implements JobExecutionService {
                         String expected="DELIVERY_RECEIVER".equals(purpose)?d.getAuthenticationMethod().name():DeliveryAuthenticationMethod.QR_CODE.name();
                         return expected.equals(params.path("method").asText()) && !s.getInputMappingJson().has("method") && !s.getInputMappingJson().has("purpose");});})
             .max(java.util.Comparator.<Workflow,Boolean>comparing(w->w.getInputUiJson()!=null
-                    && w.getInputUiJson().path("deliverySosHandover").asBoolean()).thenComparingInt(Workflow::getVersionNo))
+                    && w.getInputUiJson().path("deliverySosHandover").asBoolean())
+                // Drafts can have different workflow codes and both start at version 1.
+                .thenComparing(Workflow::getPublishedAt, java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()))
+                .thenComparingInt(Workflow::getVersionNo))
             .orElseThrow(()->new BusinessRuleException("No published delivery workflow for "+d.getAuthenticationMethod()));
     }
     /** Never send a group request into an older published direct-endpoint workflow. */

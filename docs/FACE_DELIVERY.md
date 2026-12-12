@@ -26,7 +26,7 @@ Mỗi chặng vẫn giữ: MOVE → AUTH → UNLOCK → xác nhận hàng → x�
 6. Trong quản lý staff, mở hồ sơ và mục **Xác thực khuôn mặt**, xem ảnh, bấm **Xác nhận đúng người — Duyệt ảnh**. Nếu thay avatar, lưu và mở lại hồ sơ trước khi duyệt. Duyệt staff nhận hàng; ảnh phải đúng một mặt rõ và tối đa 2 MiB cho enrollment.
 7. Staff tạo đơn tại `/delivery-qr.html`, đánh dấu **Hàng quan trọng**, chọn người nhận đang trực và gửi robot. Form gửi `sensitive:true`; BE bắt buộc face. Người gửi luôn dùng QR; bỏ đánh dấu thì người nhận cũng dùng QR. Camera chỉ xử lý khi robot đứng yên và bước face đang hoạt động.
 
-Pi gửi tối đa một request mỗi giây, một request tại một thời điểm; frame phải mới trong phiên. BE gọi AI timeout 5 giây, Pi chờ HTTP 6 giây; auth window không vượt 120 giây và deadline bước/workflow. Hết hạn hoặc lỗi giữ khóa; nhân viên xử lý trạng thái thất bại theo quy trình hiện có.
+Pi gửi tối đa một request mỗi giây và chỉ xử lý một request tại một thời điểm. BE gọi AI với timeout 5 giây, Pi chờ HTTP 6 giây. Mẫu giao nhận mới dành 30 giây cho bước xác thực người nhận. BE giới hạn cửa sổ theo deadline của bước và workflow. Hết thời gian xác thực, job giữ khóa và chuyển sang nhánh bàn giao tại phòng SOS nếu đủ điều kiện. Xem [luồng bàn giao tại SOS](DELIVERY_SOS_HANDOVER.md).
 
 ## Hợp đồng API
 

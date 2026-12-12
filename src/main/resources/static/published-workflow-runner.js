@@ -70,7 +70,7 @@
     const round=detail.patrol.round;
     const roundStart=round>1?steps.find(step=>step.stepCodeSnapshot==='CHECKPOINT_1'&&step.visitNo===round):null;
     for(const step of steps){
-      const match=/^(?:CHECKPOINT|GROUP|MOVE|SENSE)_(\d+)(?:_|$)/.exec(step.stepCodeSnapshot||'');
+      const match=/^(?:HAS_CHECKPOINT|CHECKPOINT|GROUP|MOVE|SENSE)_(\d+)(?:_|$)/.exec(step.stepCodeSnapshot||'');
       if(!match){other.push(step);continue;}
       const number=Number(match[1]);
       if(Array.isArray(bindings)&&number>bindings.length)continue;
@@ -395,13 +395,15 @@
         for(const group of grouped.groups){
           const item=document.createElement('li'),title=document.createElement('strong'),latest=group.latest;
           const phase=latest?.stepTypeSnapshot==='EXECUTE_SENSING'?'quan sát':latest?.stepTypeSnapshot==='MOVE'?'di chuyển':'điều phối';
+          const status={PENDING:'Chờ thực hiện',RUNNING:'Đang chạy',SUCCEEDED:'Hoàn tất',FAILED:'Thất bại',
+            TIMED_OUT:'Hết thời gian',CANCELLED:'Đã hủy',NOT_VISITED:'Bỏ qua'}[latest?.status]||latest?.status;
           title.textContent=group.checkpointStatus==='BLOCKED'?'Điểm '+group.number+' · Bị chặn ở cả hai điểm · Đã bỏ qua'
-            :'Điểm '+group.number+' · '+(latest?latest.status+' · '+phase:'Chờ thực hiện')+(group.current?' · hiện tại':'');item.append(title);
+            :'Điểm '+group.number+' · '+(latest?status+' · '+phase:'Chờ thực hiện')+(group.current?' · hiện tại':'');item.append(title);
           const destination=document.createElement('small'),binding=group.binding;
           const frozen=group.snapshot;
           destination.textContent=frozen?.target_mode==='ENDPOINT_GROUP'?'Nhóm '+frozen.endpoint_group_name+' · '+(frozen.targets||[]).map(point=>point.endpoint_name||point.endpoint_code).join(' → '):frozen?.endpoint?.endpoint_name||frozen?.endpoint?.endpoint_code||(binding?.endpoint_group_id?'Nhóm hai điểm cùng phòng · '+binding.endpoint_group_id:binding?.endpoint_id?'Endpoint · '+binding.endpoint_id:'Đi tới điểm');item.append(destination);
           const technical=document.createElement('details'),summary=document.createElement('summary'),steps=document.createElement('ol');
-          summary.textContent='Chi tiết kỹ thuật · '+group.steps.length+' lần thực thi';technical.append(summary,steps);
+          summary.textContent='Các bước kỹ thuật';technical.append(summary,steps);
           for(const step of group.steps)steps.append(stepItem(step));item.append(technical);$('publishedJobSteps').append(item);
         }
         if(grouped.other.length){const item=document.createElement('li'),details=document.createElement('details'),summary=document.createElement('summary'),steps=document.createElement('ol');summary.textContent='Điều phối tuần tra · '+grouped.other.length+' lần thực thi';for(const step of grouped.other)steps.append(stepItem(step));details.append(summary,steps);item.append(details);$('publishedJobSteps').append(item);}

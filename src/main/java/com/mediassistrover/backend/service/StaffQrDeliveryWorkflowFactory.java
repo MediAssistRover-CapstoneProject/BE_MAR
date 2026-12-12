@@ -155,7 +155,8 @@ public class StaffQrDeliveryWorkflowFactory {
                 inputs(Map.of("map_id", "map_id", "endpoint_id", endpoint)));
         addAnnouncement(steps, stage, "ARRIVAL", "Thông báo đã tới điểm giao nhận",
                 "DELIVERY_ARRIVAL_" + stage, "SENDER".equals(stage) ? "pickup_arrival_text" : "delivery_arrival_text");
-        add(steps, stage, "AUTH", StepType.AUTHENTICATE, method==DeliveryAuthenticationMethod.QR_CODE?"Xác thực QR staff":"Xác thực khuôn mặt staff", 120,
+        int authTimeoutSec = "RECEIVER".equals(stage) ? 30 : 120;
+        add(steps, stage, "AUTH", StepType.AUTHENTICATE, method==DeliveryAuthenticationMethod.QR_CODE?"Xác thực QR staff":"Xác thực khuôn mặt staff", authTimeoutSec,
                 json.createObjectNode().put("method", method.name()).put("purpose", purpose),
                 inputs(Map.of("service_request_id", "service_request_id")));
 

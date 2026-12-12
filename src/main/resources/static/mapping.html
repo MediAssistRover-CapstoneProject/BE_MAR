@@ -45,7 +45,7 @@
 <div id="notice" role="status"></div>
 <button id="recover" disabled>Đóng job lỗi đã có bằng chứng dừng</button>
 <div class="row"><section class="main panel"><h2>Bản đồ đang quét</h2><label class="map-render-option"><input id="liveOriginalCells" type="checkbox"> Xem ô bản đồ gốc</label><small>Nét hiển thị mượt mặc định; map lưu giữ nguyên dữ liệu quét.</small><div id="mapStage" style="position:relative;line-height:0"><img id="mapImage" class="map" style="display:block" alt="Chưa nhận dữ liệu bản đồ" hidden><div id="mapOverlay" hidden style="position:absolute;inset:0;pointer-events:none"><svg id="mapSvg" aria-label="Vị trí và hướng robot" style="width:100%;height:100%" preserveAspectRatio="xMidYMid meet"><g id="robotMarker"><circle id="robotDot" fill="#0879ee" fill-opacity=".7" stroke="white" stroke-width="1"/><path id="robotArrow" fill="#ff7900" stroke="white" stroke-width=".6"/></g></svg></div></div><small id="mapTime">Đang chờ dữ liệu mới từ Pi.</small><small id="mapGeometry">Kích thước map lấy từ dữ liệu quét, không cố định 3 × 5 m.</small><small id="robotPose">Chưa có vị trí robot trong phiên quét.</small></section>
-<aside class="side"><section class="panel"><h2>Camera robot</h2><img id="cameraImage" class="camera" alt="Chưa nhận ảnh camera" hidden><img id="cameraStreamImage" class="camera" alt="Video trực tiếp từ robot" hidden><small id="cameraTime">Chưa có ảnh.</small>
+<aside class="side"><section class="panel"><h2>Camera robot</h2><a id="aiCameraLink" href="/media-call.html" target="_blank" rel="noopener">Xem camera với khung và khớp AI</a><img id="cameraImage" class="camera" alt="Chưa nhận ảnh camera" hidden><img id="cameraStreamImage" class="camera" alt="Video trực tiếp từ robot" hidden><small id="cameraTime">Chưa có ảnh.</small>
 <details><summary>Video trực tiếp cùng mạng</summary><label>URL video từ robot<input id="cameraStreamUrl" type="url" placeholder="http://IP_PI:8080/stream?topic=/ascamera/camera_publisher/rgb0/image&amp;type=mjpeg&amp;width=640&amp;height=480&amp;quality=60"></label><button id="startCameraStream">Xem video trực tiếp</button><button id="stopCameraStream">Dùng ảnh MQTT</button><small>Video trực tiếp cần laptop truy cập được Pi. Muốn dùng ảnh MQTT cần bật tùy chọn thumbnail trên Pi. Video cổng 8080 cần mạng truy cập trực tiếp hoặc đường hầm.</small></details></section>
 <section class="panel"><h2>Di chuyển</h2><small id="manualControlStatus">Đang chờ cấu hình điều khiển từ Pi.</small><p>Bấm một lần để chạy trong thời gian đã chọn. Trang gia hạn lệnh ngắn; có thể Dừng bất kỳ lúc nào.</p>
 <label>Thời gian chạy (giây)<input id="jogSeconds" type="number" min="0.4" max="10" step="0.2" value="4"></label>
@@ -83,7 +83,7 @@
 
 <details class="panel"><summary>Trạng thái nhiệm vụ</summary><pre id="state"></pre></details>
 <script src="/robot-data-selectors.js?v=20261124-endpoint-groups"></script>
-<script src="/mapping-autonomy.js?v=20261205-lease-rate"></script>
+<script src="/mapping-autonomy.js?v=20261212-control-lease"></script>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);let job='',session='',mapping=false,timer=null,busy=false,polling=false,cameraStreaming=false,recovery=false,manualSource=null;const images={};
@@ -218,7 +218,7 @@ function renderMapView(state){
 
 class TimedJog {
   constructor(send,onState){this.send=send;this.onState=onState;this.active=false;this.generation=0;this.renewTimer=null;this.stopTimer=null;this.resetReceipts()}
-  resetReceipts(){this.commandId=null;this.pending=new Map();this.failure=null;this.runGeneration=this.generation}
+  resetReceipts(){this.commandId=null;this.pending=new Map();this.failure=null;this.runGeneration=this.generation;this.lastDispatchAt=null}
   emit(message,receipt,intent='MOVE'){
     const failure=this.failure;
     this.onState(failure?.message??message,failure?.receipt??receipt,failure?'MOVE':intent);
@@ -260,18 +260,29 @@ class TimedJog {
     this.stopTimer=setTimeout(()=>this.stop('Đã hết thời gian chạy.').catch(()=>{}),totalMs);
     this.renew(x,z,generation);
   }
-  async renew(x,z,generation){
+  async renew(x,z,generation,retry=null){
     if(!this.active||generation!==this.generation)return;
     const started=performance.now();
+    const deadline=retry?.deadline??MappingAutonomy.renewalDeadline(this.lastDispatchAt??started);
     try{
+      if(retry&&started>=deadline)throw retry.error;
       if(this.pending.size>=16)throw Error('Quá nhiều lệnh chưa có xác nhận từ Pi; kiểm tra kết nối.');
       const receipt=await this.send(x,z);
       if(generation!==this.runGeneration)return;
       this.remember(receipt,'MOVE');await this.observeReceipt(receipt);
       if(!this.active||generation!==this.generation)return;
+      this.lastDispatchAt=started;
       this.emit('Đang gia hạn lệnh. Pi nhận gói lệnh chưa đồng nghĩa bánh đã chạy.',receipt);
-      this.renewTimer=setTimeout(()=>this.renew(x,z,generation),Math.max(0,300-(performance.now()-started)));
-    }catch(error){if(this.active&&generation===this.generation)await this.stop('Đã ngừng gia hạn: '+error.message).catch(()=>{})}
+      this.renewTimer=setTimeout(()=>this.renew(x,z,generation),MappingAutonomy.renewalDelay(performance.now()-started));
+    }catch(error){
+      if(!this.active||generation!==this.generation)return;
+      const delay=MappingAutonomy.renewalRetryDelay(error);
+      if(delay!==null&&performance.now()+delay<deadline){
+        this.renewTimer=setTimeout(()=>this.renew(x,z,generation,{error,deadline}),delay);
+        return;
+      }
+      await this.stop('Đã ngừng gia hạn: '+error.message).catch(()=>{});
+    }
   }
   async stop(message='Đã ngừng gia hạn và gửi lệnh dừng.'){
     this.active=false;const generation=++this.generation;
@@ -355,6 +366,12 @@ async function picture(route,id,label,epoch=watchEpoch,observedJob=job){
   $(id).src=url;$(id).hidden=false;$(label).textContent='Bản '+revision+' • '+r.headers.get('X-Captured-At');
 }
 function stopCameraStream(){cameraStreaming=false;$('cameraStreamImage').hidden=true;$('cameraStreamImage').removeAttribute('src');$('cameraTime').textContent='Đã chuyển về ảnh MQTT.'}
+$('aiCameraLink').addEventListener('click',event=>{
+  const url=new URL('/media-call.html',location.origin);
+  const robotId=$('robot').value.trim();
+  if(robotId)url.searchParams.set('robotId',robotId);
+  event.currentTarget.href=url.href;
+});
 try{$('cameraStreamUrl').value=localStorage.getItem('mar.camera.url')||''}catch(e){}
 $('startCameraStream').onclick=()=>{try{const url=new URL($('cameraStreamUrl').value.trim());if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('Cần URL video HTTP/HTTPS, không kèm mật khẩu.');if(location.protocol==='https:'&&url.protocol!=='https:')throw Error('Trang HTTPS cần URL video HTTPS; hoặc dùng trang HTTP khi thử cùng mạng.');clearImage('cameraImage','cameraTime','Đang kết nối video trực tiếp…');cameraStreaming=true;try{localStorage.setItem('mar.camera.url',url.href)}catch(e){}$('cameraStreamImage').src=url.href;$('cameraStreamImage').hidden=false}catch(e){notice(e.message)}};
 $('stopCameraStream').onclick=stopCameraStream;
@@ -467,8 +484,8 @@ autoMapping=MappingAutonomy.mount({
 });buttons();
 </script>
 <script src="/robot-test-workflow.js?v=20261117-speed"></script>
-<script src="/published-workflow-runner.js?v=20261203-patrol-form"></script>
-<script src="/patrol-workflow-builder.js?v=20261203-patrol-form"></script>
+<script src="/published-workflow-runner.js?v=20261212-patrol-steps"></script>
+<script src="/patrol-workflow-builder.js?v=20261212-patrol-steps"></script>
 <script src="/endpoint-group-editor.js?v=20261127-single-fallback"></script>
 <script>
 let workflowRunner,publishedRunner,patrolBuilder,savedMapNavigation;

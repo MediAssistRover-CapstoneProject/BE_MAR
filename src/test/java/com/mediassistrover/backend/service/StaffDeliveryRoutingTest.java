@@ -90,7 +90,9 @@ class StaffDeliveryRoutingTest {
    assertEquals(1,handover.size());
    assertEquals("AUTH_RECEIVER",handover.getFirst().fromStepCode());
    assertEquals(TransitionOutcome.TIMEOUT,handover.getFirst().outcome());
-   assertEquals(120,graph.steps().stream().filter(s->"AUTH_RECEIVER".equals(s.stepCode())).findFirst().orElseThrow().timeoutSec());
+   assertEquals(30,graph.steps().stream().filter(s->"AUTH_RECEIVER".equals(s.stepCode())).findFirst().orElseThrow().timeoutSec());
+   assertEquals(120,graph.steps().stream().filter(s->"AUTH_SENDER".equals(s.stepCode())).findFirst().orElseThrow().timeoutSec());
+   assertEquals(300,graph.steps().stream().filter(s->"AUTH_SOS".equals(s.stepCode())).findFirst().orElseThrow().timeoutSec());
    for (String code:List.of("MOVE_SOS","ARRIVAL_SOS","AUTH_SOS","UNLOCK_SOS","LOCK_SOS")) {
     var failure=graph.transitions().stream().filter(t->code.equals(t.fromStepCode()) && t.outcome()==TransitionOutcome.FAILURE).findFirst().orElseThrow();
     assertEquals(TerminalStatus.RECOVERY_REQUIRED,failure.terminalStatus());

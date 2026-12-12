@@ -12,6 +12,12 @@
     const delay=error.retryAfterMs;
     return Number.isFinite(delay)&&delay>=0&&delay<=MIN_SERVER_GAP_MS?Math.max(40,delay+25):RATE_LIMIT_RETRY_MS;
   }
+  function renewalDeadline(dispatchedAt){return dispatchedAt+LEASE_MS-RETRY_HEADROOM_MS;}
+  function renewalDelay(elapsed){
+    // Keep a gap after the BE response when the lease has enough time left.
+    const responseGap=Math.max(0,Math.min(MIN_SERVER_GAP_MS,LEASE_MS-2*RETRY_HEADROOM_MS-elapsed));
+    return Math.max(RENEW_DELAY_MS-elapsed,responseGap);
+  }
 
   class AutonomyRun {
     constructor(send,onChange,onFinish){
@@ -32,7 +38,7 @@
     async renew(generation,retryError=null){
       if(!this.active||generation!==this.generation)return;
       const started=performance.now();
-      const retryDeadline=(this.lastDispatchAt??this.startedAt)+LEASE_MS-RETRY_HEADROOM_MS;
+      const retryDeadline=renewalDeadline(this.lastDispatchAt??this.startedAt);
       try{
         if(retryError&&started>=retryDeadline)throw retryError;
         if(!this.confirmed&&performance.now()-this.startedAt>3500)throw Error('Pi chưa xác nhận START; kiểm tra receipt và đồng hồ BE/Pi.');
@@ -42,10 +48,7 @@
         if(['PI_REJECTED','NO_PI_ACK','PUBLISH_FAILED'].includes(receipt?.status))throw Error(receipt.errorCode||receipt.status);
         if(receipt?.status==='PI_ACCEPTED')this.confirmed=true;
         this.lastDispatchAt=started;
-        // Space commands from BE's response when the remaining lease allows it.
-        const elapsed=performance.now()-started;
-        const responseGap=Math.max(0,Math.min(MIN_SERVER_GAP_MS,LEASE_MS-2*RETRY_HEADROOM_MS-elapsed));
-        this.timer=setTimeout(()=>this.renew(generation),Math.max(RENEW_DELAY_MS-elapsed,responseGap));
+        this.timer=setTimeout(()=>this.renew(generation),renewalDelay(performance.now()-started));
       }catch(e){
         if(!this.active||generation!==this.generation)return;
         const delay=renewalRetryDelay(e);
@@ -154,7 +157,7 @@
       }
     };
   }
-  const api={AutonomyRun,mount};
+  const api={AutonomyRun,mount,renewalRetryDelay,renewalDeadline,renewalDelay};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else root.MappingAutonomy=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

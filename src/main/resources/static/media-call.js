@@ -13,6 +13,32 @@ let aiOverlay=null,overlaySequence=0,overlayAt=0;
 // elapsed time since this browser received the latest authenticated packet.
 const overlayIdleMs=3000;
 const overlayStates=new Set(['PERSON','OBSERVING','SUSPECTED_FALL','PERSON_ON_FLOOR']);
+const cocoBones=[[0,1],[0,2],[1,3],[2,4],[3,5],[4,6],[5,6],[5,7],[7,9],[6,8],[8,10],
+  [5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]];
+function drawJoints(ctx,joints,ox,oy,vw,vh,mirrored){
+  if(!Array.isArray(joints)||joints.length>17)return 0;
+  const points=new Map();
+  for(const point of joints){
+    if(!Array.isArray(point)||point.length!==3)continue;
+    const [id,x,y]=point;
+    if(!Number.isInteger(id)||id<0||id>=17
+      ||![x,y].every(n=>Number.isFinite(n)&&n>=0&&n<=1))continue;
+    points.set(id,[ox+(mirrored?1-x:x)*vw,oy+y*vh]);
+  }
+  ctx.save();
+  ctx.strokeStyle='#28cce6';ctx.fillStyle='#ffd85d';ctx.lineWidth=2;
+  ctx.beginPath();
+  for(const [a,b] of cocoBones){
+    if(!points.has(a)||!points.has(b))continue;
+    ctx.moveTo(...points.get(a));ctx.lineTo(...points.get(b));
+  }
+  ctx.stroke();
+  for(const point of points.values()){
+    ctx.beginPath();ctx.arc(...point,3,0,Math.PI*2);ctx.fill();
+  }
+  ctx.restore();
+  return points.size;
+}
 function clearOverlay(text='Chưa có dữ liệu nhận diện.'){
   aiOverlay=null;overlayAt=0;
   const canvas=$('aiOverlay');canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
@@ -52,7 +78,7 @@ function drawOverlay(){
     $('overlayStatus').textContent=aiOverlay.status==='PAUSED'?'AI đang tạm nhường tác vụ ưu tiên.':'AI chưa phản hồi; video vẫn hoạt động.';return;
   }
   const n=aiOverlay.detections.length;
-  $('overlayStatus').textContent=(n?`${n} người · `:'Chưa nhận diện người · ')+`đã nhận kết quả ${Math.max(0,age/1000).toFixed(1)} giây trước`;
+  $('overlayStatus').textContent=(n?`${n} khung nhận diện · `:'Chưa có khung nhận diện · ')+`đã nhận kết quả ${Math.max(0,age/1000).toFixed(1)} giây trước`;
   if(!$('overlayEnabled').checked||!video.videoWidth||!video.videoHeight)return;
   const ratio=video.videoWidth/video.videoHeight;
   if(Math.abs(ratio-aiOverlay.width/aiOverlay.height)>.02){$('overlayStatus').textContent='Kích thước ảnh AI chưa khớp camera.';return;}
@@ -60,12 +86,16 @@ function drawOverlay(){
   const ox=(w-vw)/2,oy=(h-vh)/2;
   ctx.lineWidth=2;ctx.font='14px system-ui,sans-serif';
   const labels={PERSON:'Người',OBSERVING:'Đang quan sát',SUSPECTED_FALL:'Nghi té ngã',PERSON_ON_FLOOR:'Nghi nằm trên sàn'};
+  const mirrored=$('mirrorVideo').checked;
   for(const d of aiOverlay.detections){
-    const [x,y,bw,bh]=d.bbox,left=ox+($('mirrorVideo').checked?1-x-bw:x)*vw,top=oy+y*vh;
+    const [x,y,bw,bh]=d.bbox,left=ox+(mirrored?1-x-bw:x)*vw,top=oy+y*vh;
+    const joints=$('overlayJoints').checked?drawJoints(ctx,d.joints,ox,oy,vw,vh,mirrored):0;
     ctx.strokeStyle=d.state==='PERSON'?'#35d98b':d.state==='OBSERVING'?'#ffda65':'#ff6060';
     ctx.strokeRect(left,top,bw*vw,bh*vh);
-    const text=labels[d.state]+(d.track_id===null?'':` #${d.track_id}`)
-      +(['PERSON','OBSERVING'].includes(d.state)?` · nhận diện người ${Math.round(d.confidence*100)}%`:'')
+    const title=d.subject==='DOLL'?(d.state==='PERSON'?'Ken':'Ken · '+labels[d.state]):labels[d.state];
+    const text=title+(d.track_id===null?'':` #${d.track_id}`)
+      +(['PERSON','OBSERVING'].includes(d.state)?` · ${Math.round(d.confidence*100)}%`:'')
+      +(joints?` · ${joints}/17 khớp`:'')
       +(d.distance_m===undefined?'':` · ${d.distance_m.toFixed(1)} m`);
     const tw=ctx.measureText(text).width+10,tx=Math.max(0,Math.min(left,w-tw)),ty=Math.max(0,top-23);
     ctx.fillStyle='rgba(0,0,0,.8)';ctx.fillRect(tx,ty,Math.min(tw,w),23);
@@ -73,6 +103,7 @@ function drawOverlay(){
   }
 }
 $('overlayEnabled').addEventListener('change',drawOverlay);
+$('overlayJoints').addEventListener('change',drawOverlay);
 $('mirrorVideo').addEventListener('change',()=>{
   $('video').style.transform=$('mirrorVideo').checked?'scaleX(-1)':'';
   drawOverlay();

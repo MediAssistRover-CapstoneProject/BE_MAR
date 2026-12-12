@@ -72,16 +72,17 @@
       #patrolWorkflowBuilder .patrol-point{margin:10px 0;padding:10px;border:1px solid #ddd;border-radius:6px}
       #patrolWorkflowBuilder .patrol-point label{margin:0}
     </style><h2>Chạy tuần tra</h2>
-      <p>Chọn 3–11 điểm theo thứ tự robot sẽ ghé. Phát hiện té ngã chạy liên tục trong phiên robot.</p>
       <small id="patrolMonitorStatus" role="status">Mở phiên robot để kiểm tra trạng thái theo dõi liên tục.</small>
       <button id="patrolLoad" type="button">Tải lại bản đồ và điểm đến</button>
       <div id="patrolConfig"><div class="fields">
       <label>Số điểm ghé<select id="patrolCount">${Array.from({length:9},(_,i)=>'<option value="'+(i+3)+'">'+(i+3)+' điểm</option>').join('')}</select></label>
       <label>Bản đồ<select id="patrolMap"><option value="">Chọn map</option></select></label>
+      </div>
+      <ol id="patrolPoints"></ol><small id="patrolMapStatus" role="status">Chọn map để tải điểm đến.</small>
+      <details><summary>Tốc độ và số vòng</summary><div class="fields">
       <label>Tốc độ MOVE (m/s)<input id="patrolSpeed" type="number" min="0.05" max="0.35" step="0.01" value="0.25"></label>
       <label>Số vòng, 0 = liên tục<input id="patrolRepeats" type="number" min="0" max="1000" step="1" value="1"></label>
-      </div>
-      <ol id="patrolPoints"></ol><small id="patrolMapStatus" role="status">Chọn map để tải endpoint và nhóm cùng phòng.</small></div>
+      </div></details></div>
       <button id="patrolRun" type="button">Chạy tuần tra</button>
       <small><a href="#publishedWorkflowRunner">Theo dõi, tạm dừng hoặc hủy lượt</a></small>
       <details id="patrolSchedule"><summary>Đặt lịch tuần tra</summary><div id="patrolScheduleConfig"><div class="fields">
@@ -115,9 +116,11 @@
     }
     function monitorStatus(){
       const nav=options.getNavigation?.(),snapshot=nav?.snapshot;
-      if(!snapshot?.mqttConnected||!snapshot.heartbeatFresh||!Number.isFinite(nav.receivedAt)||performance.now()-nav.receivedAt>15000){$('patrolMonitorStatus').textContent='Chưa có xác nhận mới từ robot về theo dõi liên tục. Kiểm tra chế độ giám sát trên phiên robot.';return;}
+      if(!snapshot?.mqttConnected||!snapshot.heartbeatFresh||!Number.isFinite(nav.receivedAt)||performance.now()-nav.receivedAt>15000){$('patrolMonitorStatus').textContent='Chờ robot kết nối để kiểm tra giám sát té ngã và vùng cấm.';return;}
       const capabilities=snapshot.robot?.capabilitiesJson;
-      $('patrolMonitorStatus').textContent=Array.isArray(capabilities)?'Phiên robot hiện tại: té ngã khi di chuyển/chờ '+(capabilities.includes('continuous-fall-v1')?'đã bật':'chưa bật')+' · vùng cấm khi tuần tra '+(capabilities.includes('continuous-restricted-v1')?'đã bật':'chưa bật')+'. Camera chỉ quan sát người trong khung hình.':'Phiên robot đã kết nối; chưa có thông tin về hai chế độ theo dõi liên tục.';
+      $('patrolMonitorStatus').textContent=Array.isArray(capabilities)
+        ?`Té ngã ${capabilities.includes('continuous-fall-v1')?'đã bật':'chưa bật'} · Vùng cấm ${capabilities.includes('continuous-restricted-v1')?'đã bật':'chưa bật'}`
+        :'Robot đã kết nối, đang chờ thông tin giám sát.';
     }
     function render(){
       monitorStatus();const lock=state.busy||state.loading||!!state.pendingSchedule,groups=validGroups(state.mapId,state.endpoints,state.groups,state.members);
