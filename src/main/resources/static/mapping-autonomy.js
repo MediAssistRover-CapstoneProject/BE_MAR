@@ -18,6 +18,9 @@
     const responseGap=Math.max(0,Math.min(MIN_SERVER_GAP_MS,LEASE_MS-2*RETRY_HEADROOM_MS-elapsed));
     return Math.max(RENEW_DELAY_MS-elapsed,responseGap);
   }
+  function mayResumeIncomplete(report){
+    return report?.state==='STOPPED'&&report.finished===true&&report.coverage_complete===false;
+  }
 
   class AutonomyRun {
     constructor(send,onChange,onFinish){
@@ -90,9 +93,11 @@
       if(report.state==='RUNNING')this.confirmed=true;
       this.onChange('Pi: '+report.state+' / '+report.reason+' • '+report.elapsed_sec+' giây • '+report.travel_m+' m.');
       if(report.finished){
-        const covered=report.reason==='COVERAGE_COMPLETE'&&report.coverage_complete===true&&report.exploration?.state==='COMPLETE';
-        const finish=this.saveAfter&&(['TIME_LIMIT','RETURNED_TO_START'].includes(report.reason)||covered&&report.save_on_complete!==true),generation=this.generation;
+        const covered=report.state==='STOPPED'&&report.reason==='COVERAGE_COMPLETE'&&report.coverage_complete===true
+          &&report.exploration?.state==='COMPLETE'&&report.exploration.frontier_count===0;
+        const finish=this.saveAfter&&covered&&report.save_on_complete!==true,generation=this.generation;
         this.cancel();
+        if(!covered)this.stopMessage='Lượt tự quét đã dừng ('+report.reason+'). Phiên map vẫn mở để quét tiếp hoặc lưu thủ công.';
         if(finish)this.onFinish(this.context,report,generation);
       }
     }
@@ -102,8 +107,8 @@
     el.innerHTML='<h2>Tự chạy tránh vật cản để quét map</h2>'+
       '<p>Profile frontier: Pi tìm vùng chưa biết có đường tiếp cận, giảm tốc theo LiDAR và dừng khi không còn frontier đáng kể trong vùng đi tới được, sau thời gian xác nhận. Màu đen là vật cản; màu xám ngoài tường được giữ nguyên. Profile reactive cũ chỉ tránh vật cản theo thời gian.</p>'+
       '<label>Giới hạn thời gian (giây)<input id="autoSeconds" type="number" min="10" max="600" value="180"></label>'+
-      '<label><input id="autoReturn" type="checkbox"> Dừng nếu đi qua gần điểm đầu sau khi đã rời xa và đi đủ quãng đường</label>'+
-      '<label><input id="autoSave" type="checkbox"> Lưu map và kết thúc khi hoàn tất, hết thời gian hoặc trở lại gần điểm đầu (hết thời gian không có nghĩa đã quét hết)</label>'+
+      '<label><input id="autoReturn" type="checkbox"> Dừng khi quay lại điểm đầu (chế độ tránh vật cản)</label>'+
+      '<label><input id="autoSave" type="checkbox"> Tự lưu và đóng phiên khi Pi xác nhận đã quét hết vùng tiếp cận được</label>'+
       '<button id="autoStart" disabled>Bắt đầu tự quét</button> <button id="autoStop" disabled>Dừng tự chạy</button>'+
       '<small id="autoStatus" role="status">Chờ Pi có bản vá và cấu hình kích thước robot.</small>'+
       '<pre id="autoReport">Chưa có trạng thái tự chạy.</pre>';
@@ -118,7 +123,8 @@
     });
     $('autoStart').onclick=()=>{
       const c=host.context();
-      if(!c.mapping||c.busy||c.jogActive||!fresh||!report?.available)return;
+      if(!c.mapping||c.busy||c.jogActive||!fresh||!report?.available||run.active
+          ||report.control_selected&&!mayResumeIncomplete(report))return;
       try{run.start(c,Number($('autoSeconds').value),report?.exploration_mode==='frontier'?false:$('autoReturn').checked,$('autoSave').checked);}
       catch(e){$('autoStatus').textContent=e.message;}
     };
@@ -150,14 +156,17 @@
       },
       buttons(){
         const c=host.context(),owned=run.active||fresh&&!!report?.control_selected;
-        $('autoStart').disabled=!c.mapping||c.busy||c.jogActive||owned||saving||!fresh||!report?.available;
+        const resuming=!run.active&&mayResumeIncomplete(report);
+        const canStart=!owned||resuming;
+        $('autoStart').disabled=!c.mapping||c.busy||c.jogActive||!canStart||saving||!fresh||!report?.available;
+        $('autoStart').textContent=resuming?'Quét tiếp':'Bắt đầu tự quét';
         $('autoStop').disabled=!c.session||c.busy;
-        for(const id of ['autoSeconds','autoReturn','autoSave'])$(id).disabled=owned||saving;
+        for(const id of ['autoSeconds','autoReturn','autoSave'])$(id).disabled=!canStart||saving;
         if(report?.exploration_mode==='frontier'){$('autoReturn').checked=false;$('autoReturn').disabled=true;}
       }
     };
   }
-  const api={AutonomyRun,mount,renewalRetryDelay,renewalDeadline,renewalDelay};
+  const api={AutonomyRun,mount,leaseMs:LEASE_MS,renewalRetryDelay,renewalDeadline,renewalDelay};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else root.MappingAutonomy=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

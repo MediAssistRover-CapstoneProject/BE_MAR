@@ -6,6 +6,7 @@
 #mapNavigation .nav-layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:20px}
 #mapNavigation .nav-map-wrap{position:relative;display:flex;justify-content:center;align-items:start;background:#e7e7e7;min-height:180px;padding:8px;overflow:hidden;border-radius:14px}
 #mapNavigation .nav-guidance{position:absolute;top:18px;left:18px;right:18px;display:flex;gap:14px;align-items:center;background:#0757a6;color:white;padding:14px 18px;border-radius:12px;box-shadow:0 4px 18px #102c4933;pointer-events:none}
+#jogPad button{touch-action:none;user-select:none}
 #mapNavigation .nav-guidance[hidden],#mapNavigation .nav-map-tools[hidden]{display:none}
 #mapNavigation .nav-guidance-icon{font-size:38px;line-height:1}
 #mapNavigation .nav-guidance strong{display:block;font-size:clamp(16px,2vw,23px);line-height:1.3}
@@ -47,11 +48,15 @@
 <div class="row"><section class="main panel"><h2>Bản đồ đang quét</h2><label class="map-render-option"><input id="liveOriginalCells" type="checkbox"> Xem ô bản đồ gốc</label><small>Nét hiển thị mượt mặc định; map lưu giữ nguyên dữ liệu quét.</small><div id="mapStage" style="position:relative;line-height:0"><img id="mapImage" class="map" style="display:block" alt="Chưa nhận dữ liệu bản đồ" hidden><div id="mapOverlay" hidden style="position:absolute;inset:0;pointer-events:none"><svg id="mapSvg" aria-label="Vị trí và hướng robot" style="width:100%;height:100%" preserveAspectRatio="xMidYMid meet"><g id="robotMarker"><circle id="robotDot" fill="#0879ee" fill-opacity=".7" stroke="white" stroke-width="1"/><path id="robotArrow" fill="#ff7900" stroke="white" stroke-width=".6"/></g></svg></div></div><small id="mapTime">Đang chờ dữ liệu mới từ Pi.</small><small id="mapGeometry">Kích thước map lấy từ dữ liệu quét, không cố định 3 × 5 m.</small><small id="robotPose">Chưa có vị trí robot trong phiên quét.</small></section>
 <aside class="side"><section class="panel"><h2>Camera robot</h2><a id="aiCameraLink" href="/media-call.html" target="_blank" rel="noopener">Xem camera với khung và khớp AI</a><img id="cameraImage" class="camera" alt="Chưa nhận ảnh camera" hidden><img id="cameraStreamImage" class="camera" alt="Video trực tiếp từ robot" hidden><small id="cameraTime">Chưa có ảnh.</small>
 <details><summary>Video trực tiếp cùng mạng</summary><label>URL video từ robot<input id="cameraStreamUrl" type="url" placeholder="http://IP_PI:8080/stream?topic=/ascamera/camera_publisher/rgb0/image&amp;type=mjpeg&amp;width=640&amp;height=480&amp;quality=60"></label><button id="startCameraStream">Xem video trực tiếp</button><button id="stopCameraStream">Dùng ảnh MQTT</button><small>Video trực tiếp cần laptop truy cập được Pi. Muốn dùng ảnh MQTT cần bật tùy chọn thumbnail trên Pi. Video cổng 8080 cần mạng truy cập trực tiếp hoặc đường hầm.</small></details></section>
-<section class="panel"><h2>Di chuyển</h2><small id="manualControlStatus">Đang chờ cấu hình điều khiển từ Pi.</small><p>Bấm một lần để chạy trong thời gian đã chọn. Trang gia hạn lệnh ngắn; có thể Dừng bất kỳ lúc nào.</p>
-<label>Thời gian chạy (giây)<input id="jogSeconds" type="number" min="0.4" max="10" step="0.2" value="4"></label>
+<section class="panel"><h2>Di chuyển</h2><small id="manualControlStatus">Đang chờ cấu hình điều khiển từ Pi.</small><p>Giữ nút hướng để chạy, nhả để dừng. Mỗi lần giữ tối đa 10 giây. Có thể dùng phím mũi tên sau khi chọn vùng điều khiển bằng Tab.</p>
 <label>Tốc độ tiến/lùi<select id="jogSpeed"><option value="0.05">0,05 m/s</option><option value="0.08">0,08 m/s</option><option value="0.10" selected>0,10 m/s</option><option value="0.15">0,15 m/s</option><option value="0.20">0,20 m/s</option><option value="0.25">0,25 m/s</option><option value="0.30">0,30 m/s</option></select></label>
 <label>Tốc độ quay<select id="jogTurnSpeed"><option value="0.20">0,20 rad/s</option><option value="0.35">0,35 rad/s</option><option value="0.45" selected>0,45 rad/s</option><option value="0.50">0,50 rad/s</option><option value="0.80">0,80 rad/s</option><option value="1.00">1,00 rad/s</option></select></label><small id="jogStatus">Chưa chạy.</small>
-<button data-x="1" data-z="0" disabled>Tiến</button><button data-x="-1" data-z="0" disabled>Lùi</button><button data-x="0" data-z="1" disabled>Quay trái</button><button data-x="0" data-z="-1" disabled>Quay phải</button><button id="stop" disabled>Dừng di chuyển</button>
+<div id="jogPad" role="group" tabindex="0" aria-label="Điều khiển hướng bằng nút hoặc phím mũi tên">
+  <button type="button" data-key="ArrowUp" data-x="1" data-z="0" disabled>Tiến</button>
+  <button type="button" data-key="ArrowDown" data-x="-1" data-z="0" disabled>Lùi</button>
+  <button type="button" data-key="ArrowLeft" data-x="0" data-z="1" disabled>Quay trái</button>
+  <button type="button" data-key="ArrowRight" data-x="0" data-z="-1" disabled>Quay phải</button>
+</div><button id="stop" disabled>Dừng di chuyển</button>
 <small>M1 quay tại chỗ. Giới hạn lùi phụ thuộc profile Pi; cần LiDAR phía sau sẵn sàng. Tốc độ thực bị giới hạn theo cấu hình Pi; góc quay phụ thuộc tốc độ và thời gian chạy.</small><small id="motionStatus">Chưa có phản hồi chuyển động.</small><pre id="receipt">Chưa gửi lệnh.</pre>
 <button id="save" disabled>Lưu bản đồ và kết thúc</button><small>Pi phải được cấu hình HTTPS upload để hoàn tất lưu bản đồ vào hệ thống.</small></section></aside></div>
 <section class="panel"><h2>Bản đồ đã lưu của nhiệm vụ</h2>
@@ -83,7 +88,7 @@
 
 <details class="panel"><summary>Trạng thái nhiệm vụ</summary><pre id="state"></pre></details>
 <script src="/robot-data-selectors.js?v=20261124-endpoint-groups"></script>
-<script src="/mapping-autonomy.js?v=20261212-control-lease"></script>
+<script src="/mapping-autonomy.js?v=20261212-coverage-save"></script>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);let job='',session='',mapping=false,timer=null,busy=false,polling=false,cameraStreaming=false,recovery=false,manualSource=null;const images={};
@@ -216,9 +221,10 @@ function renderMapView(state){
   $('mapOverlay').hidden=false;
 }
 
-class TimedJog {
+const MANUAL_HOLD_MS=10000;
+class HoldToDrive {
   constructor(send,onState){this.send=send;this.onState=onState;this.active=false;this.generation=0;this.renewTimer=null;this.stopTimer=null;this.resetReceipts()}
-  resetReceipts(){this.commandId=null;this.pending=new Map();this.failure=null;this.runGeneration=this.generation;this.lastDispatchAt=null}
+  resetReceipts(){this.pending=new Map();this.failure=null;this.lastDispatchAt=null}
   emit(message,receipt,intent='MOVE'){
     const failure=this.failure;
     this.onState(failure?.message??message,failure?.receipt??receipt,failure?'MOVE':intent);
@@ -228,7 +234,6 @@ class TimedJog {
     // STOP is always allowed, but only its newest receipt needs following.
     if(intent==='STOP')for(const [id,item] of this.pending)if(item.intent==='STOP')this.pending.delete(id);
     this.pending.set(receipt.commandId,{intent,receivedAt:performance.now()});
-    if(intent==='MOVE')this.commandId=receipt.commandId;
   }
   receiptCommandIds(){
     // Follow older renewals by ID: the newest lease usually has no Pi ACK yet.
@@ -252,23 +257,25 @@ class TimedJog {
         'Pi đã nhận lệnh vận tốc; xem phản hồi safety gate để biết bánh có được phép chạy.',receipt,item.intent);
     }else if(rejected)this.emit('Lệnh Dừng chưa được Pi chấp nhận: '+(receipt.errorCode||receipt.status),receipt,'STOP');
   }
-  start(x,z,totalMs){
+  start(x,z){
     if(this.active)throw Error('Dừng chuyển động hiện tại trước khi gửi hướng mới.');
-    if(!Number.isFinite(totalMs)||totalMs<400||totalMs>10000)throw Error('Thời gian chạy phải từ 0,4 đến 10 giây.');
     this.active=true;const generation=++this.generation;this.resetReceipts();
-    this.emit('Đang gia hạn lệnh; thời gian chọn '+(totalMs/1000)+' giây.');
-    this.stopTimer=setTimeout(()=>this.stop('Đã hết thời gian chạy.').catch(()=>{}),totalMs);
+    this.holdUntil=performance.now()+MANUAL_HOLD_MS;
+    this.emit('Đang gửi lệnh. Nhả nút hoặc phím để dừng.');
+    this.stopTimer=setTimeout(()=>this.stop('Đã giữ đủ 10 giây. Nhả rồi giữ lại để đi tiếp.').catch(()=>{}),MANUAL_HOLD_MS);
     this.renew(x,z,generation);
   }
   async renew(x,z,generation,retry=null){
     if(!this.active||generation!==this.generation)return;
     const started=performance.now();
-    const deadline=retry?.deadline??MappingAutonomy.renewalDeadline(this.lastDispatchAt??started);
+    const durationMs=Math.min(MappingAutonomy.leaseMs,Math.floor(this.holdUntil-started));
+    if(durationMs<100)return;
+    const deadline=Math.min(retry?.deadline??MappingAutonomy.renewalDeadline(this.lastDispatchAt??started),this.holdUntil);
     try{
       if(retry&&started>=deadline)throw retry.error;
       if(this.pending.size>=16)throw Error('Quá nhiều lệnh chưa có xác nhận từ Pi; kiểm tra kết nối.');
-      const receipt=await this.send(x,z);
-      if(generation!==this.runGeneration)return;
+      const receipt=await this.send(x,z,durationMs);
+      if(!this.active||generation!==this.generation)return;
       this.remember(receipt,'MOVE');await this.observeReceipt(receipt);
       if(!this.active||generation!==this.generation)return;
       this.lastDispatchAt=started;
@@ -287,6 +294,7 @@ class TimedJog {
   async stop(message='Đã ngừng gia hạn và gửi lệnh dừng.'){
     this.active=false;const generation=++this.generation;
     clearTimeout(this.renewTimer);clearTimeout(this.stopTimer);
+    for(const [id,item] of this.pending)if(item.intent==='MOVE')this.pending.delete(id);
     this.emit(message);
     try{const receipt=await this.send(0,0);if(generation===this.generation){this.remember(receipt,'STOP');this.emit(message,receipt,'STOP');await this.observeReceipt(receipt)}return receipt}
     catch(error){if(generation===this.generation)this.emit('Đã ngừng gia hạn; chưa xác nhận được lệnh dừng: '+error.message);throw error}
@@ -297,10 +305,12 @@ function receiptText(receipt,intent){
   const label=intent==='STOP'?'Lệnh Dừng':intent==='MOVE'?'Lệnh di chuyển':'Lệnh tự quét';
   return label+(receipt.status==='PI_ACCEPTED'?' — Pi đã nhận lệnh; chưa xác nhận chuyển động thực tế.':'')+'\n'+JSON.stringify(receipt,null,2);
 }
-const jog=new TimedJog(control,(message,receipt,intent)=>{$('jogStatus').textContent=message;if(receipt&&!autoMapping?.owned)$('receipt').textContent=receiptText(receipt,intent);buttons()});
+const jog=new HoldToDrive(control,(message,receipt,intent)=>{$('jogStatus').textContent=message;if(receipt&&!autoMapping?.owned)$('receipt').textContent=receiptText(receipt,intent);buttons()});
+const jogPad=$('jogPad'),jogButtons=[...jogPad.querySelectorAll('[data-x]')];
+let heldJog=null;
 
 async function api(path,body,raw=false,options={}){const token=$('token').value.trim().replace(/^Bearer\s+/i,'');if(!token)throw Error('Cần access token ADMIN.');const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+token,...(body===undefined?{}:{'Content-Type':'application/json'}),...(options.headers??{})},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',signal:AbortSignal.timeout(options.timeoutMs??5000),keepalive:options.keepalive??false});if(!r.ok){const t=await r.text();const error=Error(r.status+' '+t.slice(0,300));error.status=r.status;try{const detail=JSON.parse(t);error.apiCode=detail?.error;error.apiMessage=detail?.message;error.retryAfterMs=detail?.retryAfterMs}catch{}throw error}return raw?r:r.status===204?null:r.json()}
-function buttons(){savedMapButton();document.querySelectorAll('[data-x]').forEach(b=>b.disabled=!mapping||busy||jog.active||!!autoMapping?.owned||manualSource==='gamepad');$('save').disabled=busy||recovery||!session||lastMappingStatus?.state!=='MAPPING'||lastMappingStatus?.potentially_open!==true||saveIntent?.accepted===true;$('stop').disabled=!session;$('create').disabled=busy||mapping||lastMappingStatus?.potentially_open===true||recovery||jog.active;$('recover').disabled=busy||!recovery;autoMapping?.buttons()}
+function buttons(){savedMapButton();jogButtons.forEach(b=>b.disabled=!mapping||busy||!!autoMapping?.owned||manualSource==='gamepad');$('save').disabled=busy||recovery||!session||lastMappingStatus?.state!=='MAPPING'||lastMappingStatus?.potentially_open!==true||saveIntent?.accepted===true;$('stop').disabled=!session;$('create').disabled=busy||mapping||lastMappingStatus?.potentially_open===true||recovery||jog.active;$('recover').disabled=busy||!recovery;autoMapping?.buttons()}
 function clearImage(id,label,text){if(id==='cameraImage'&&cameraStreaming)return;$(id).hidden=true;$(label).textContent=text;if(id==='mapImage'){mapImageSerial++;for(const url of mapFrameUrls)URL.revokeObjectURL(url);mapFrameUrls.clear();mapFrameRevision=null;mapFrameMetadata=null;mapLoaded=false;currentMapState=null;lastMapPose=null;lastHeartbeatPose=null;hideRobot('Chưa có vị trí robot trong phiên quét.')}if(images[id]){URL.revokeObjectURL(images[id]);delete images[id]}$(id).removeAttribute('src')}
 let mapStreamController=null,mapStreamEpoch=-1,mapStreamLastAt=-Infinity,mapStreamRetryAt=0,mapImageSerial=0,cameraProbeAt=-Infinity;const mapFrameUrls=new Set();
 function stopMappingStream(){mapStreamController?.abort();mapStreamController=null;mapStreamEpoch=-1;mapStreamLastAt=-Infinity;mapImageSerial++;}
@@ -378,7 +388,50 @@ $('stopCameraStream').onclick=stopCameraStream;
 $('cameraStreamImage').onload=()=>{if(cameraStreaming)$('cameraTime').textContent='Video trực tiếp từ topic camera của Pi.'};
 $('cameraStreamImage').onerror=()=>{if(cameraStreaming){stopCameraStream();$('cameraTime').textContent='Không kết nối được video. Kiểm tra URL/Pi; đang dùng lại ảnh MQTT.'}};
 window.addEventListener('pagehide',stopCameraStream);
-function renderMotion(state){const manual=state.autonomy?.manual_control;manualSource=manual?.source??null;$('manualControlStatus').textContent=manual?('Nguồn: '+manual.source+' • '+manual.layout+' • '+manual.forward_mps+' m/s • '+manual.angular_rps+' rad/s'+(manual.continuous?' • giữ cần chạy liên tục':'')+(manual.session_required?' • cần phiên quét':' • joystick chạy cả khi chưa tạo job')):'Chưa nhận cấu hình điều khiển từ Pi.';const age=state.motionObservedAt?(Date.now()-Date.parse(state.motionObservedAt))/1000:Infinity;const sample=state.motionTelemetry?.gate;let gate;try{gate=JSON.parse(sample?.value??'null')}catch{}if(!gate||age>10){$('motionStatus').textContent='Chưa có phản hồi chuyển động mới từ Pi.';return}const labels={LIDAR_PADDING_ESCAPE:'Đang bò chậm ra xa vật cản trong vùng đệm',CLEAR:'Đường điều khiển đang cho phép chuyển động',NO_LEASE:'Đang dừng/chờ lệnh',STALE_COMMAND:'Chưa nhận được lệnh mới',STALE_OR_INVALID_US100:'Dừng: dữ liệu siêu âm chưa hợp lệ hoặc đã cũ',SIDE_OBSTACLE:'Dừng: có vật cản bên cạnh',REAR_OBSTACLE:'Dừng: có vật cản phía sau',REAR_LIDAR_NOT_READY:'Dừng: LiDAR phía sau chưa đủ dữ liệu',REAR_LIDAR_TF_NOT_READY:'Dừng: chưa xác định được hướng LiDAR phía sau',STALE_REAR_LIDAR:'Dừng: dữ liệu LiDAR phía sau đã cũ',REVERSE_NOT_ENABLED:'Chưa bật cấu hình lùi M1',NOT_COMMISSIONED:'Cấu hình chuyển động chưa được bật'};$('motionStatus').textContent=(labels[gate.reason]??('Robot dừng/giới hạn: '+gate.reason))+' • cập nhật '+Math.max(0,Math.round(age))+' giây trước'}
+const motionReasons={
+  CLEAR:'Cho phép vận tốc',NO_LEASE:'Đang chờ lệnh',STALE_COMMAND:'Thiếu lệnh vận tốc mới',
+  CONTROL_LEASE_ACTIVE:'Lệnh web còn hạn',CONTROL_LEASE_EXPIRED:'Lệnh web đã hết hạn',
+  WAITING_FOR_CONTROL_LEASE:'Tự quét đang chờ gia hạn lệnh',
+  JOY_STALE:'Mất mẫu tay cầm',JOY_DISCONNECTED:'Tay cầm ngắt kết nối',
+  RUN_LIMIT_RETURN_NEUTRAL:'Hết thời gian giữ cần, thả cần về giữa',
+  RETURN_NEUTRAL:'Chờ cần về giữa',READY:'Tay cầm sẵn sàng',DRIVING:'Đang nhận lệnh từ tay cầm',
+  WAITING_FOR_MAPPING_POSE:'Đang chờ TF bản đồ',MAPPING_POSE_NOT_READY:'Quá thời gian chờ TF bản đồ',
+  ODOM_NOT_READY:'Odom chưa sẵn sàng',IMU_NOT_READY:'IMU chưa sẵn sàng',
+  SENSORS_NOT_READY:'Cảm biến chưa sẵn sàng',SIDE_OBSTACLE:'Có vật cản cạnh robot',
+  REAR_OBSTACLE:'Có vật cản phía sau',REAR_LIDAR_NOT_READY:'LiDAR sau thiếu dữ liệu',
+  REAR_LIDAR_TF_NOT_READY:'Thiếu TF LiDAR phía sau',STALE_REAR_LIDAR:'Dữ liệu LiDAR phía sau đã cũ',
+  WAITING_FOR_LIDAR_REFRESH:'Đang chờ LiDAR mới',WAITING_FOR_LIDAR_COVERAGE:'Đang chờ đủ dữ liệu LiDAR',
+  STALE_OR_INVALID_US100:'Dữ liệu siêu âm cũ hoặc không hợp lệ',
+  REVERSE_NOT_ENABLED:'Chưa bật cấu hình lùi M1',NOT_COMMISSIONED:'Chưa bật cấu hình chuyển động',
+  LIDAR_PADDING_ESCAPE:'Đang bò chậm ra xa vật cản'
+};
+function motionReason(code){return motionReasons[code]?motionReasons[code]+' ('+code+')':code||'chưa có dữ liệu';}
+function sampleAge(age){return Number.isFinite(age)&&age>=0?Math.round(age*1000)+' ms':'chưa có mẫu';}
+function renderMotion(state){
+  const autonomy=state.autonomy,manual=autonomy?.manual_control,telemetry=state.motionTelemetry;
+  const heartbeatAge=(Date.now()-Date.parse(state.motionObservedAt))/1000;
+  manualSource=manual?.source??null;
+  const mode=manual?.configured_source==='auto'?' · cấu hình auto':'';
+  const source=autonomy?.control_selected?'Tự quét':({gamepad:'Tay cầm USB',mqtt:'HTML qua MQTT',local:'ROS cục bộ'}[manualSource]||'chưa xác định');
+  $('manualControlStatus').textContent='Nguồn điều khiển: '+source+mode+(manualSource==='gamepad'&&manual.max_run_sec>0
+    ?' · tối đa '+manual.max_run_sec+' giây giữ cần':'');
+  if(!Number.isFinite(heartbeatAge)||heartbeatAge< -1||heartbeatAge>10){
+    $('motionStatus').textContent='Chưa có heartbeat mới từ Pi để xác định nguyên nhân dừng.';return;
+  }
+  const pose=telemetry?.map_pose,gateValue=telemetry?.gate?.value;
+  let gate=gateValue;
+  if(typeof gateValue==='string'){try{gate=JSON.parse(gateValue)}catch{gate=null}}
+  const reason=autonomy?.control_selected?autonomy.reason:manual?.reason;
+  $('motionStatus').textContent=[
+    'Điều khiển: '+motionReason(reason),
+    manualSource==='gamepad'?'Joystick: '+sampleAge(manual?.sample_age_sec):null,
+    'Odom: '+sampleAge(telemetry?.odom_speed?.age_sec),
+    'TF bản đồ: '+(pose?.fresh===true?'mới':pose?.fresh===false?'chưa hợp lệ':'chưa có dữ liệu')
+      +(Number.isFinite(pose?.age_sec)?' · '+sampleAge(pose.age_sec):''),
+    'Bộ an toàn: '+motionReason(gate?.reason),
+    'Heartbeat '+Math.max(0,Math.round(heartbeatAge))+' giây trước'
+  ].filter(Boolean).join(' • ');
+}
 async function pollControlReceipts(epoch,observedJob){
   const route='/api/v1/jobs/'+encodeURIComponent(observedJob)+'/mapping-control?commandId=';
   const receiptId=autoMapping?.receiptCommandId();
@@ -392,9 +445,42 @@ async function pollControlReceipts(epoch,observedJob){
 }
 async function poll(){if(!job||polling)return;polling=true;const epoch=watchEpoch,observedJob=job;try{const state=await api('/api/v1/jobs/'+encodeURIComponent(observedJob)+'/mapping-session?includePreview=false');if(epoch!==watchEpoch)return;session=state.mapping_session_id;lastMappingStatus=state;if(!state.potentially_open)stopMappingStream();renderMotion(state);recovery=state.job_status==='RECOVERY_REQUIRED';mapping=state.state==='MAPPING'&&state.potentially_open&&state.job_status==='RUNNING';autoMapping?.render(state);if(!mapping&&jog.active)await jog.stop('Nhiệm vụ không còn cho phép di chuyển.').catch(()=>{});notice(state.job_status==='RECOVERY_REQUIRED'?'Nhiệm vụ cần khôi phục. Đã khóa nút di chuyển; không tạo thêm nhiệm vụ.':mapping?'Đang quét bản đồ.':'Trạng thái nhiệm vụ: '+state.job_status+' / '+state.state);const p=state.preview;const summary={...state,preview:p?{revision:p.revision,width:p.width,height:p.height,resolution:p.resolution,captured_at:p.captured_at,pose:p.pose}:null};$('state').textContent=JSON.stringify(summary,null,2);buttons();renderMapView(state);await pollControlReceipts(epoch,observedJob).catch(()=>{});if(epoch!==watchEpoch)return;ensureMappingStream(epoch,observedJob);if(performance.now()-mapStreamLastAt>6000)await picture('mapping-preview.png','mapImage','mapTime',epoch,observedJob).catch(()=>{});if(!cameraStreaming&&performance.now()-cameraProbeAt>10000){cameraProbeAt=performance.now();picture('camera-preview.jpg','cameraImage','cameraTime',epoch,observedJob).catch(()=>{});}if(epoch!==watchEpoch)return;renderMapView(state);if(state.job_status==='FAILED'){const detail=await api('/api/v1/jobs/'+encodeURIComponent(job));const failed=detail.steps?.find(s=>s.status==='FAILED');if(failed)notice('Nhiệm vụ thất bại tại '+failed.stepCodeSnapshot+': '+(failed.errorCode||'Xem chi tiết nhiệm vụ')+(failed.errorCode==='MAP_UPLOAD_UNAUTHORIZED'?' — upload bị từ chối xác thực; map vẫn giữ trên Pi.':''))}}catch(e){if(epoch!==watchEpoch)return;mapping=false;if(autoMapping?.active)await autoMapping.stop().catch(()=>{});if(jog.active)await jog.stop('Mất kết nối theo dõi nhiệm vụ.').catch(()=>{});buttons();if(e.status===404){try{const detail=await api('/api/v1/jobs/'+encodeURIComponent(job));$('state').textContent=JSON.stringify(detail,null,2);if(['QUEUED','ACCEPTED','RUNNING'].includes(detail.job.status)){notice('Đang chờ Pi mở phiên quét.');return}}catch(lookup){notice(lookup.message)}}notice('UI chưa nhận trạng thái mới: '+e.message);if(e.status===401||e.status===403){stopMappingStream();clearImage('mapImage','mapTime','Cần đăng nhập lại.');}else{$('mapTime').textContent='Đang giữ ảnh cuối; chờ trạng thái mới từ BE.';renderMapView(lastMappingStatus);}}finally{polling=false}}
 async function watch(){if(autoMapping?.active)await autoMapping.stop().catch(()=>{});if(jog.active)await jog.stop().catch(()=>{});if(timer)clearInterval(timer);job=$('job').value.trim();if(!job){notice('Cần jobId.');return}stopMappingStream();watchEpoch++;jog.resetReceipts();resetSavedMap();lastMappingStatus=null;saveIntent=null;session='';mapping=false;recovery=false;clearImage('mapImage','mapTime','Đang chờ map của phiên mới.');$('mapGeometry').textContent='Đang chờ kích thước map mới.';clearImage('cameraImage','cameraTime','Đang chờ ảnh của phiên mới.');buttons();syncWatchedConnectionJob(watchEpoch,job);poll();timer=setInterval(poll,1000)}
-async function control(x,z){if(!session)throw Error('Chưa có phiên quét.');return api('/api/v1/jobs/'+encodeURIComponent(job)+'/mapping-control',{mappingSessionId:session,linearX:x,angularZ:z,durationMs:900,controlSessionId,controlSequence:++controlSequence,requestedAt:new Date().toISOString()},false,{timeoutMs:x===0&&z===0?15000:1200,keepalive:x===0&&z===0})}
+async function control(x,z,durationMs=MappingAutonomy.leaseMs){if(!session)throw Error('Chưa có phiên quét.');return api('/api/v1/jobs/'+encodeURIComponent(job)+'/mapping-control',{mappingSessionId:session,linearX:x,angularZ:z,durationMs,controlSessionId,controlSequence:++controlSequence,requestedAt:new Date().toISOString()},false,{timeoutMs:x===0&&z===0?15000:1200,keepalive:x===0&&z===0})}
 function jogVelocity(directionX,directionZ,speed,turn){if(!Number.isFinite(speed)||speed<0||speed>.30||!Number.isFinite(turn)||turn<0||turn>1.0)throw Error('Tốc độ không hợp lệ.');return [Math.sign(directionX)*speed,Math.sign(directionZ)*turn]}
-document.querySelectorAll('[data-x]').forEach(b=>b.onclick=()=>{if(busy||!mapping||jog.active||autoMapping?.owned)return;try{const [x,z]=jogVelocity(Number(b.dataset.x),Number(b.dataset.z),Number($('jogSpeed').value),Number($('jogTurnSpeed').value));jog.start(x,z,Number($('jogSeconds').value)*1000)}catch(e){notice(e.message)}});
+function beginJog(button,input){
+  if(!button||button.disabled||heldJog||jog.active||busy||!mapping||autoMapping?.owned||manualSource==='gamepad')return;
+  try{
+    const [x,z]=jogVelocity(Number(button.dataset.x),Number(button.dataset.z),Number($('jogSpeed').value),Number($('jogTurnSpeed').value));
+    heldJog=input;jog.start(x,z);
+    return true;
+  }catch(error){heldJog=null;notice(error.message);}
+}
+function releaseJog(message='Đã nhả điều khiển và gửi lệnh dừng.'){
+  heldJog=null;
+  return jog.active?jog.stop(message).catch(()=>{}):Promise.resolve();
+}
+function releaseJogPointer(event){if(heldJog?.pointerId===event.pointerId)releaseJog();}
+for(const button of jogButtons){
+  button.addEventListener('pointerdown',event=>{
+    if(event.button!==0||!event.isPrimary)return;
+    event.preventDefault();
+    if(beginJog(button,{pointerId:event.pointerId})){
+      try{button.setPointerCapture(event.pointerId)}catch{/* Window release still applies. */}
+    }
+  });
+  button.addEventListener('lostpointercapture',releaseJogPointer);
+}
+window.addEventListener('pointerup',releaseJogPointer);
+window.addEventListener('pointercancel',releaseJogPointer);
+jogPad.addEventListener('keydown',event=>{
+  const button=event.key===' '||event.key==='Enter'?event.target.closest('[data-x]'):
+    jogButtons.find(button=>button.dataset.key===event.key);
+  if(!button)return;
+  event.preventDefault();
+  if(!event.repeat)beginJog(button,{key:event.code||event.key});
+});
+window.addEventListener('keyup',event=>{if(heldJog?.key===(event.code||event.key))releaseJog();});
+jogPad.addEventListener('focusout',event=>{if(heldJog?.key&&!jogPad.contains(event.relatedTarget))releaseJog();});
 $('stop').onclick=async()=>{try{autoMapping?.cancel();await jog.stop();notice('Đã gửi yêu cầu dừng.')}catch(e){notice(e.message)}};
 async function requestSaveMap(){
   if(busy)return;if(!job||!session)throw Error('Cần phiên quét hiện tại để lưu.');
@@ -445,9 +531,10 @@ $('recover').onclick=async()=>{busy=true;buttons();try{
 setInterval(()=>{if(lastMappingStatus)renderMapView(lastMappingStatus)},500);
 $('liveOriginalCells').onchange=()=>{$('mapImage').dataset.originalCells=String($('liveOriginalCells').checked)};
 $('watch').onclick=watch;$('unwatch').onclick=()=>{stopMappingStream();if(autoMapping?.active)autoMapping.stop().catch(()=>{});watchEpoch++;if(jog.active)jog.stop('Đã ngừng theo dõi và ngừng gia hạn.').catch(()=>{});clearInterval(timer);timer=null;mapping=false;buttons();notice('Đã ngừng theo dõi. Nhiệm vụ trên BE vẫn còn; lệnh di chuyển tự hết hạn.');clearImage('mapImage','mapTime','Đã ngừng theo dõi.');clearImage('cameraImage','cameraTime','Đã ngừng theo dõi.')};
-document.addEventListener('visibilitychange',()=>{if(document.hidden){if(autoMapping?.active)autoMapping.stop().catch(()=>{});mapping=false;if(jog.active)jog.stop('Trang đã ẩn; đã ngừng gia hạn.').catch(()=>{});buttons()}});
-window.addEventListener('blur',()=>{if(jog.active)jog.stop('Cửa sổ mất focus; đã ngừng gia hạn.').catch(()=>{})});
-window.addEventListener('pagehide',()=>{stopMappingStream();if(autoMapping?.active)autoMapping.stop().catch(()=>{});if(jog.active)jog.stop().catch(()=>{})});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(autoMapping?.active)autoMapping.stop().catch(()=>{});mapping=false;releaseJog('Trang đã ẩn; đã ngừng gia hạn.');buttons()}});
+window.addEventListener('blur',()=>releaseJog('Cửa sổ mất focus; đã ngừng gia hạn.'));
+window.addEventListener('offline',()=>releaseJog('Mất mạng; đã ngừng gia hạn.'));
+window.addEventListener('pagehide',()=>{stopMappingStream();if(autoMapping?.active)autoMapping.stop().catch(()=>{});releaseJog();});
 
 async function prepareWorkflow(file,code,field,upgrade=false){
   const definition=upgrade?await api('/'+file):null;
