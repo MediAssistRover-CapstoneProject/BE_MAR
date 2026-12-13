@@ -153,6 +153,22 @@ class SosResponseRouteServiceTest {
         evidence.put("source", "CONTINUOUS_VISION_AI");
         assertEquals("PATIENT_RGBD", service.route(incident.getIncidentId(), null).destinationBasis());
 
+        var later = observedAt.plusSeconds(4);
+        patient.put("captured_at", later.toString());
+        assertNull(service.route(incident.getIncidentId(), null).patientLocation());
+        var refinement = evidence.putObject("location_refinement").put("captured_at", later.toString());
+        var refinedView = refinement.putObject("robot_viewpoint").put("x_m", .25).put("y_m", .10)
+                .put("captured_at", later.toString()).put("map_asset_hash", map.getAssetHash());
+        var enriched = service.route(incident.getIncidentId(), null);
+        assertEquals("FOUND", enriched.status());
+        assertEquals(later, enriched.destinationCapturedAt());
+        assertEquals(25, enriched.robotObservationLocation().xCm(), 1e-9);
+        assertEquals(215, enriched.patientLocation().xCm(), 1e-9);
+        refinedView.put("captured_at", observedAt.toString());
+        assertNull(service.route(incident.getIncidentId(), null).patientLocation());
+        evidence.remove("location_refinement");
+        patient.put("captured_at", observedAt.toString());
+
         open[8] = false;
         when(endpoints.findByMapMapIdOrderByEndpointCodeAsc(map.getMapId())).thenReturn(List.of());
         var nearby = service.route(incident.getIncidentId(), null);

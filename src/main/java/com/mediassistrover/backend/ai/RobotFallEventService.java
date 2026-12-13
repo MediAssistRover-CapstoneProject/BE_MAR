@@ -31,11 +31,19 @@ import java.util.UUID;
 @Service
 @RequiredArgsConstructor
 public class RobotFallEventService {
+    public static final long LOCATION_WINDOW_SECONDS = 12;
+
     public record Request(@NotNull UUID eventId, @NotNull UUID monitoringSessionId, @NotNull Instant detectedAt,
                           @NotNull @DecimalMin("0") @DecimalMax("1") BigDecimal confidence,
                           @NotBlank @Size(max = 100) String algorithm, @NotNull DetectionKind detectionKind,
                           PatientLocation patientLocation, boolean visualReview, UUID observationId,
-                          PatientLocation patientLocationEstimate) {
+                          PatientLocation patientLocationEstimate, @PositiveOrZero Long trackId, UUID trackingRevision) {
+        public Request(UUID eventId, UUID monitoringSessionId, Instant detectedAt, BigDecimal confidence,
+                       String algorithm, DetectionKind detectionKind, PatientLocation patientLocation,
+                       boolean visualReview, UUID observationId, PatientLocation patientLocationEstimate) {
+            this(eventId, monitoringSessionId, detectedAt, confidence, algorithm, detectionKind, patientLocation,
+                    visualReview, observationId, patientLocationEstimate, null, null);
+        }
         public Request(UUID eventId, UUID monitoringSessionId, Instant detectedAt, BigDecimal confidence,
                        String algorithm, DetectionKind detectionKind, PatientLocation patientLocation,
                        boolean visualReview, UUID observationId) {
@@ -51,6 +59,8 @@ public class RobotFallEventService {
             this(eventId, monitoringSessionId, detectedAt, confidence, algorithm, detectionKind, patientLocation, false, null);
         }
     }
+    public record LocationUpdate(@NotNull UUID monitoringSessionId, @NotNull @PositiveOrZero Long trackId,
+                                 @NotNull UUID trackingRevision, @NotNull PatientLocation patientLocation) { }
     public record Result(UUID detectionEventId, UUID incidentId, boolean duplicate) { }
     private final DeviceResourceScopePolicy scope;
     private final RobotRepository robots;
@@ -68,20 +78,37 @@ public class RobotFallEventService {
     private final Clock clock;
     @org.springframework.beans.factory.annotation.Autowired private FallObservationService observations;
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
-    public Result record(Request request, DevicePrincipal device, RequestMetadata metadata) {
+    private Robot lockRobot(DevicePrincipal device) {
         var authenticated = scope.requireCurrentDevice(device);
         var robot = robots.findByIdForUpdate(authenticated.getRobotId())
                 .orElseThrow(() -> new AccessDeniedException("Robot is unavailable"));
         if (robot.getDeviceSecretHash() == null || robot.getDeviceTokenVersion() != device.tokenVersion()
                 || !robot.getRobotCode().equals(device.robotCode()))
             throw new AccessDeniedException("Device session is no longer valid");
+        return robot;
+    }
+
+    private void requireLiveMonitor(Robot robot) {
+        var link = links.findById(robot.getRobotId()).orElse(null);
+        if (robot.getStatus() == RobotStatus.RETIRED || link == null || link.isClosed()
+                || link.getHelloJson() == null || link.getHelloJson().path("simulation").asBoolean()
+                || !registry.observationFresh(link) || !continuousCapable(link))
+            throw new BusinessRuleException("Continuous fall observation requires a live opted-in Pi");
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Result record(Request request, DevicePrincipal device, RequestMetadata metadata) {
+        var robot = lockRobot(device);
         var payload = wire.object().put("source", "CONTINUOUS_VISION_AI")
                 .put("event_id", request.eventId().toString())
                 .put("monitoring_session_id", request.monitoringSessionId().toString())
                 .put("detected_at", request.detectedAt().toString()).put("confidence", request.confidence())
                 .put("algorithm", request.algorithm()).put("detection_kind", request.detectionKind().name());
         if (request.visualReview()) payload.put("visual_review", true);
+        if ((request.trackId() == null) != (request.trackingRevision() == null))
+            throw new BusinessRuleException("Fall track and tracking revision must be provided together");
+        if (request.trackId() != null) payload.put("track_id", request.trackId())
+                .put("tracking_revision", request.trackingRevision().toString());
         if (request.observationId() != null) payload.put("observation_id",request.observationId().toString());
         if (request.patientLocation() != null) payload.set("patient_location_candidate", PatrolFallEventService.patientPayload(request.patientLocation(), wire));
         if (request.patientLocationEstimate() != null)
@@ -95,11 +122,7 @@ public class RobotFallEventService {
         var now = Instant.now(clock);
         if (request.detectedAt().isBefore(now.minusSeconds(15)) || request.detectedAt().isAfter(now.plusSeconds(2)))
             throw new BusinessRuleException("Fall observation timestamp must be fresh");
-        var link = links.findById(robot.getRobotId()).orElse(null);
-        if (robot.getStatus() == RobotStatus.RETIRED || link == null || link.isClosed()
-                || link.getHelloJson() == null || link.getHelloJson().path("simulation").asBoolean()
-                || !registry.observationFresh(link) || !continuousCapable(link))
-            throw new BusinessRuleException("Continuous fall observation requires a live opted-in Pi");
+        requireLiveMonitor(robot);
         var map = robot.getCurrentMap();
         if (map == null) throw new BusinessRuleException("Fall observation requires an assigned robot map");
 
@@ -143,6 +166,16 @@ public class RobotFallEventService {
         }
         if (detections.existsById(request.eventId())) throw new ConflictException("Detection event ID already exists");
         var data = payload.deepCopy().put("staff_review_required", true);
+        // Bind any later sample to the navigation revision at original ingestion.
+        // Never let a map reload or a new tracking session rewrite this incident.
+        if (request.trackId() != null && session != null && session.open(now) && session.getMap() != null
+                && session.getSessionId() != null && session.getInitializationRevision() > 0
+                && map.getMapId().equals(session.getMap().getMapId())
+                && (session.getCreatedAt() == null || !request.detectedAt().isBefore(session.getCreatedAt()))) {
+            data.putObject("location_context").put("navigation_session_id", session.getSessionId().toString())
+                    .put("initialization_revision", session.getInitializationRevision())
+                    .put("map_asset_hash", session.getMapAssetHash());
+        }
         data.remove(List.of("patient_location_candidate", "patient_location_estimate_candidate"));
         if (personOnFloor) data.put("floor_evidence", cameraOnly ? "CAMERA_ONLY" : "RGBD_VERIFIED");
         data.put("patient_location_status", patient != null ? "AVAILABLE"
@@ -153,14 +186,7 @@ public class RobotFallEventService {
         if (patient != null) {
             x = patient.xM().setScale(4, RoundingMode.HALF_UP);
             y = patient.yM().setScale(4, RoundingMode.HALF_UP);
-            var position = data.putObject("patient_location").put("basis", "PATIENT_RGBD")
-                    .put("x_m", x).put("y_m", y).put("range_m", patient.rangeM())
-                    .put("captured_at", patient.capturedAt().toString()).put("map_id", map.getMapId().toString())
-                    .put("map_asset_hash", patient.mapAssetHash())
-                    .put("navigation_session_id", patient.navigationSessionId().toString())
-                    .put("initialization_revision", patient.initializationRevision())
-                    .put("depth_skew_ms", patient.depthSkewMs());
-            if (patient.floorHeightM() != null) position.put("floor_height_m", patient.floorHeightM());
+            writePosition(data, patient, x, y);
         }
         if (estimate != null) {
             data.putObject("patient_location_estimate").put("basis", "PATIENT_RGBD_ESTIMATE")
@@ -187,6 +213,87 @@ public class RobotFallEventService {
         remember(request, robot, payload, result);
         if(request.observationId()!=null)observations.incidentCommitted(request.observationId(),robot.getRobotId(),request.monitoringSessionId(),request.detectedAt(),incident.incident());
         return result;
+    }
+
+    private static void writePosition(ObjectNode data, PatientLocation patient, BigDecimal x, BigDecimal y) {
+        var position = data.putObject("patient_location").put("basis", "PATIENT_RGBD")
+                .put("x_m", x).put("y_m", y).put("range_m", patient.rangeM())
+                .put("captured_at", patient.capturedAt().toString()).put("map_id", patient.mapId().toString())
+                .put("map_asset_hash", patient.mapAssetHash())
+                .put("navigation_session_id", patient.navigationSessionId().toString())
+                .put("initialization_revision", patient.initializationRevision())
+                .put("depth_skew_ms", patient.depthSkewMs());
+        if (patient.floorHeightM() != null) position.put("floor_height_m", patient.floorHeightM());
+    }
+
+    /** One-shot enrichment. The original event, its receipt, alert, and incident lifecycle stay intact. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Result updateLocation(UUID eventId, LocationUpdate input, DevicePrincipal device) {
+        var robot = lockRobot(device);
+        var incident = incidents.lockByRobotAndDetection(robot.getRobotId(), eventId)
+                .orElseThrow(() -> new AccessDeniedException("Fall event is outside this device scope"));
+        var detection = incident.getDetectionEvent();
+        if (!incident.isSuspectedFall() || detection == null || !eventId.equals(detection.getDetectionEventId())
+                || detection.getEventType() != DetectionEventType.SUSPECTED_FALL
+                || !robot.getRobotId().equals(detection.getRobot().getRobotId())
+                || !(detection.getEventPayloadJson() instanceof ObjectNode original)
+                || !"CONTINUOUS_VISION_AI".equals(original.path("source").asText())
+                || !input.monitoringSessionId().toString().equals(original.path("monitoring_session_id").asText())
+                || !input.trackingRevision().toString().equals(original.path("tracking_revision").asText())
+                || input.trackId() != original.path("track_id").asLong(-1))
+            throw new AccessDeniedException("Location does not belong to this fall track");
+
+        var candidate = input.patientLocation();
+        var captured = candidate.capturedAt();
+        String hash = wire.canonicalHash(PatrolFallEventService.patientPayload(candidate, wire));
+        if (hash.equals(original.path("location_refinement").path("payload_hash").asText()))
+            return new Result(eventId, incident.getIncidentId(), true);
+        if (incident.getArchivedAt() != null || incident.getClosedAt() != null || incident.getResolvedAt() != null
+                || !List.of(EmergencyIncidentStatus.OPEN, EmergencyIncidentStatus.ACKNOWLEDGED,
+                            EmergencyIncidentStatus.IN_PROGRESS).contains(incident.getStatus()))
+            throw new BusinessRuleException("Fall incident is no longer active");
+        if (incident.getXM() != null || incident.getYM() != null || detection.getXM() != null || detection.getYM() != null
+                || detection.getLocationBasis() != DetectionLocationBasis.UNKNOWN || original.has("patient_location"))
+            throw new ConflictException("Fall incident already has a verified location");
+
+        var now = clock.instant();
+        if (captured == null || !captured.isAfter(detection.getDetectedAt())
+                || captured.isAfter(detection.getDetectedAt().plusSeconds(LOCATION_WINDOW_SECONDS))
+                || captured.isBefore(now.minusSeconds(5)) || captured.isAfter(now.plusSeconds(2)))
+            throw new BusinessRuleException("Fall depth sample is outside the refinement window");
+        requireLiveMonitor(robot);
+        var map = robot.getCurrentMap();
+        var session = sessions.findById(robot.getRobotId()).orElse(null);
+        var context = original.path("location_context");
+        if (map == null || map.getStatus() != MapStatus.ACTIVE || incident.getMap() == null
+                || !map.getMapId().equals(incident.getMap().getMapId())
+                || !map.getMapId().equals(detection.getMap().getMapId())
+                || session == null || !session.open(now) || !map.getMapId().equals(session.getMap().getMapId())
+                || !session.getSessionId().toString().equals(context.path("navigation_session_id").asText())
+                || session.getInitializationRevision() != context.path("initialization_revision").asLong(-1)
+                || !context.path("map_asset_hash").asText().equals(map.getAssetHash()))
+            throw new BusinessRuleException("Fall navigation context changed");
+        navigation.requireReadyContext(robot.getRobotId(), session.getSessionId(), map.getMapId());
+        var viewpoint = locationEvidence.viewpoint(session, captured);
+        var patient = PatrolFallEventService.verifiedPatientLocation(captured, candidate, session, map, viewpoint);
+        PatrolFallEventService.requireFloorEvidence(DetectionKind.PERSON_ON_FLOOR, patient);
+        var x = patient.xM().setScale(4, RoundingMode.HALF_UP);
+        var y = patient.yM().setScale(4, RoundingMode.HALF_UP);
+        var data = original.deepCopy();
+        var refinement = data.putObject("location_refinement").put("payload_hash", hash)
+                .put("received_at", now.toString()).put("captured_at", captured.toString())
+                .put("original_status", original.path("patient_location_status").asText());
+        refinement.putObject("robot_viewpoint").put("x_m", viewpoint.x()).put("y_m", viewpoint.y())
+                .put("captured_at", viewpoint.capturedAt().toString()).put("map_asset_hash", session.getMapAssetHash());
+        writePosition(data, patient, x, y);
+        data.put("location_basis", DetectionLocationBasis.OBJECT.name()).put("patient_location_status", "AVAILABLE");
+        detection.setEventPayloadJson(data);
+        detection.setLocationBasis(DetectionLocationBasis.OBJECT);
+        detection.setXM(x);
+        detection.setYM(y);
+        incident.setXM(x);
+        incident.setYM(y);
+        return new Result(eventId, incident.getIncidentId(), false);
     }
 
     private static boolean belowFloorEstimate(PatientLocation location) {

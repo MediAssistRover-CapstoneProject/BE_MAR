@@ -8,6 +8,7 @@ let manualCatalogEpoch=0,manualCatalogLoading=false,manualIncidents=[];
 let connectionGeneration=0;
 let patrolAlertsPending=false,fallAlertsPending=false;
 let fallIncident=null,reviewPending=false,fallPatientLocated=null;
+let reviewMap=null,routeLoading=null,routeReady=false,checkingIncident=false,fastCheckUntil=0;
 let aiOverlay=null,overlaySequence=0,overlayAt=0;
 // Sender and viewer clocks need not agree. Expire optional drawing only by
 // elapsed time since this browser received the latest authenticated packet.
@@ -63,6 +64,21 @@ function receiveOverlay(payload,participant,topic,session){
     aiOverlay=value;drawOverlay();
   }catch{/* A malformed optional display packet never interrupts the call. */}
 }
+function depthLabel(d){
+  const parts=[];
+  if(Number.isFinite(d.depth_m)&&d.depth_m>=.2&&d.depth_m<=4&&['MEASURED','ESTIMATED'].includes(d.range_quality)){
+    const amount=d.depth_m.toFixed(2).replace('.',',')+' m';
+    parts.push((d.range_quality==='MEASURED'?'Độ sâu ':'Độ sâu ước tính ')+amount);
+  }else if(d.range_quality!==undefined||d.depth_m!==undefined){
+    parts.push('Chưa đo được độ sâu');
+  }else if(Number.isFinite(d.distance_m)){
+    parts.push(d.distance_m.toFixed(1).replace('.',',')+' m');
+  }
+  if(d.map_quality==='VERIFIED')parts.push('Đã định vị');
+  if(d.map_quality==='ESTIMATED')parts.push('Vị trí ước tính');
+  if(d.map_quality==='UNAVAILABLE')parts.push('Chưa định vị');
+  return parts.join(' · ');
+}
 function drawOverlay(){
   const canvas=$('aiOverlay'),video=$('video'),ctx=canvas.getContext('2d');
   const w=video.clientWidth,h=video.clientHeight,scale=Math.min(window.devicePixelRatio||1,2);
@@ -94,12 +110,16 @@ function drawOverlay(){
     ctx.strokeRect(left,top,bw*vw,bh*vh);
     const title=d.subject==='DOLL'?(d.state==='PERSON'?'Ken':'Ken · '+labels[d.state]):labels[d.state];
     const text=title+(d.track_id===null?'':` #${d.track_id}`)
-      +(['PERSON','OBSERVING'].includes(d.state)?` · ${Math.round(d.confidence*100)}%`:'')
-      +(joints?` · ${joints}/17 khớp`:'')
-      +(d.distance_m===undefined?'':` · ${d.distance_m.toFixed(1)} m`);
-    const tw=ctx.measureText(text).width+10,tx=Math.max(0,Math.min(left,w-tw)),ty=Math.max(0,top-23);
-    ctx.fillStyle='rgba(0,0,0,.8)';ctx.fillRect(tx,ty,Math.min(tw,w),23);
-    ctx.fillStyle=ctx.strokeStyle;ctx.fillText(text,tx+5,ty+17);
+      +` · ${Math.round(d.confidence*100)}%`+(joints?` · ${joints}/17 khớp`:'');
+    const lines=[text,depthLabel(d)].filter(Boolean),height=lines.length*21+2;
+    const tw=Math.min(w,Math.max(...lines.map(line=>ctx.measureText(line).width))+10);
+    const tx=Math.max(0,Math.min(left,w-tw)),bottom=top+bh*vh;
+    const ty=top>=height?top-height:bottom+height<=h?bottom:0;
+    ctx.fillStyle='rgba(0,0,0,.82)';ctx.fillRect(tx,ty,tw,height);
+    lines.forEach((line,i)=>{
+      ctx.fillStyle=i?'#fff':ctx.strokeStyle;
+      ctx.fillText(line,tx+5,ty+17+21*i,Math.max(1,tw-10));
+    });
   }
 }
 $('overlayEnabled').addEventListener('change',drawOverlay);
@@ -194,13 +214,18 @@ function reviewButtons(){
 }
 function clearReview(){
   fallIncident=null;fallPatientLocated=null;
+  fastCheckUntil=0;routeReady=false;routeLoading=null;
+  reviewMap?.bitmap.close();reviewMap=null;
   $('fallReview').hidden=true;
   $('responseMap').hidden=true;
   $('fallResolutionNote').value='';
   $('routeStatus').textContent='';
 }
 function selectFall(incident){
-  if(fallIncident?.incidentId!==incident.incidentId)clearReview();
+  if(fallIncident?.incidentId!==incident.incidentId){
+    clearReview();
+    fastCheckUntil=performance.now()+15000;
+  }
   fallIncident=incident;
   $('fallReview').hidden=false;
   $('fallReviewStatus').textContent=incident.status==='IN_PROGRESS'
@@ -211,11 +236,46 @@ function selectFall(incident){
 async function loadReview(session){
   if(session.mode!=='MONITOR'||!session.incidentId)return;
   const incident=await api('/api/v1/emergency-incidents/'+session.incidentId);
-  if(current?.sessionId!==session.sessionId||incident.robotId!==session.robotId||incident.incidentType!=='AI_SUSPECTED_FALL')return;
+  if(current?.sessionId!==session.sessionId||incident.robotId!==session.robotId||incident.incidentType!=='AI_SUSPECTED_FALL'
+      ||!['OPEN','ACKNOWLEDGED','IN_PROGRESS'].includes(incident.status))return;
   selectFall(incident);
   await drawResponseRoute(incident);
 }
+// The alert may arrive before the RGB-D fix. Reuse the incident list and
+// briefly check the selected incident itself, never poll the route or PNG.
+async function syncFallReview(latest){
+  const previous=fallIncident;
+  if(!accessToken||!previous||reviewPending||checkingIncident||routeLoading||document.hidden)return;
+  checkingIncident=true;
+  try{
+    if(!latest)latest=await api('/api/v1/emergency-incidents/'+previous.incidentId);
+    if(previous!==fallIncident||reviewPending||routeLoading||latest.incidentId!==previous.incidentId
+       ||latest.robotId!==previous.robotId||latest.rowVersion<previous.rowVersion)return;
+    if(!['OPEN','ACKNOWLEDGED','IN_PROGRESS'].includes(latest.status)){clearReview();return;}
+    const changed=latest.status!==previous.status||latest.xM!==previous.xM||latest.yM!==previous.yM
+      ||latest.mapId!==previous.mapId||(!fallPatientLocated&&latest.rowVersion!==previous.rowVersion);
+    if(routeReady&&!changed)return;
+    selectFall(latest);
+    await drawResponseRoute(latest);
+  }catch(error){
+    if(fallIncident===previous||fallIncident===latest){
+      if([401,403,404].includes(error.status))clearReview();
+      else if(!routeReady)$('routeStatus').textContent='Chưa cập nhật được vị trí. '+error.message;
+    }
+  }finally{checkingIncident=false;}
+}
+setInterval(()=>{
+  if(fallIncident&&routeReady&&!fallPatientLocated&&performance.now()<fastCheckUntil)syncFallReview();
+},1500);
 async function drawResponseRoute(incident){
+  if(routeLoading===incident)return;
+  routeLoading=incident;routeReady=false;
+  try{
+    await renderResponseRoute(incident);
+    if(fallIncident===incident)routeReady=true;
+  }finally{if(routeLoading===incident)routeLoading=null;}
+}
+async function renderResponseRoute(incident){
   const kind=incident.status==='IN_PROGRESS'?'response-route':'location';
   const route=await api('/api/v1/emergency-incidents/'+incident.incidentId+'/'+kind);
   if(fallIncident!==incident)return;
@@ -227,23 +287,31 @@ async function drawResponseRoute(incident){
     :route.reason==='PATIENT_LOCATION_UNAVAILABLE'?'Chưa xác định được vị trí người bằng camera chiều sâu.'
     :route.reason==='FALL_VIEWPOINT_UNAVAILABLE'?'Chưa có tọa độ RGB-D hoặc pose hợp lệ tại lúc phát hiện.'
     :route.reason||'';
-  if(route.status!=='FOUND'&&(!route.mapId||!route.patientLocation&&!route.robotObservationLocation)){
+  if(route.status!=='FOUND'&&(!route.mapId||!route.patientLocation&&!route.robotObservationLocation&&!estimated)){
     $('responseMap').hidden=true;
     $('routeStatus').textContent=routeIssue||'Chưa có vị trí trên bản đồ.';
     return;
   }
-  const mapUrl='/api/v1/maps/'+route.mapId;
-  const [meta,imageResponse]=await Promise.all([api(mapUrl+'/image-metadata'),fetch(mapUrl+'/image.png',{
-    headers:{Authorization:'Bearer '+accessToken,Accept:'image/png'},cache:'no-store',signal:AbortSignal.timeout(8000)
-  })]);
   const assetHash=route.mapAssetHash?.toLowerCase();
-  if(!imageResponse.ok||!assetHash||meta.map_id!==route.mapId||meta.asset_hash?.toLowerCase()!==assetHash||
-      imageResponse.headers.get('X-Map-Asset-Hash')?.toLowerCase()!==assetHash)throw Error('Ảnh bản đồ không khớp đường đi đã tính.');
-  const mapGeometry=window.SavedMapNavigation.geometry(meta);
-  const bitmap=await createImageBitmap(await imageResponse.blob());
-  try{
+  if(!reviewMap||reviewMap.mapId!==route.mapId||reviewMap.assetHash!==assetHash){
+    const mapUrl='/api/v1/maps/'+route.mapId;
+    const [meta,imageResponse]=await Promise.all([api(mapUrl+'/image-metadata'),fetch(mapUrl+'/image.png',{
+      headers:{Authorization:'Bearer '+accessToken,Accept:'image/png'},cache:'no-store',signal:AbortSignal.timeout(8000)
+    })]);
     if(fallIncident!==incident)return;
-    if(bitmap.width!==meta.width_px||bitmap.height!==meta.height_px)throw Error('Kích thước ảnh không khớp bản đồ.');
+    if(!imageResponse.ok||!assetHash||meta.map_id!==route.mapId||meta.asset_hash?.toLowerCase()!==assetHash||
+        imageResponse.headers.get('X-Map-Asset-Hash')?.toLowerCase()!==assetHash)throw Error('Ảnh bản đồ không khớp đường đi đã tính.');
+    const geometry=window.SavedMapNavigation.geometry(meta);
+    const bitmap=await createImageBitmap(await imageResponse.blob());
+    if(fallIncident!==incident){bitmap.close();return;}
+    if(bitmap.width!==meta.width_px||bitmap.height!==meta.height_px){
+      bitmap.close();throw Error('Kích thước ảnh không khớp bản đồ.');
+    }
+    reviewMap?.bitmap.close();
+    reviewMap={mapId:route.mapId,assetHash,geometry,bitmap};
+  }
+  {
+    const {bitmap,geometry:mapGeometry}=reviewMap;
     const canvas=$('responseMap');canvas.width=bitmap.width;canvas.height=bitmap.height;
     const ctx=canvas.getContext('2d');ctx.drawImage(bitmap,0,0);
     const points=(hasPatientRoute?route.points:[])
@@ -272,16 +340,16 @@ async function drawResponseRoute(incident){
     if(estimated){
       summary='Vị trí người ước lượng (tím). Đối chiếu qua camera. Chưa có đường đi bộ tới điểm này.';
     }else if(observationOnly){
-      summary='Chưa xác định vị trí người. Điểm cam là robot lúc quan sát.';
+      summary='Chưa xác định vị trí người. Bản đồ sẽ cập nhật khi có tọa độ.';
     }
     if(route.patientLocation){
       summary+=' · Vị trí người (đỏ)';
-      if(Number.isFinite(route.cameraRangeM))summary+=' · Khoảng cách depth '+route.cameraRangeM.toFixed(2)+' m';
+      if(Number.isFinite(route.cameraRangeM))summary+=' · Độ sâu '+route.cameraRangeM.toFixed(2).replace('.',',')+' m';
     }
     if(route.robotObservationLocation)summary+=' · Robot lúc quan sát (cam)';
     if(route.destinationCapturedAt)summary+=' · Ghi nhận '+new Date(route.destinationCapturedAt).toLocaleTimeString('vi-VN');
     $('routeStatus').textContent=summary;
-  }finally{bitmap.close();}
+  }
 }
 async function reviewOperation(confirm){
   if(reviewPending||!fallIncident||confirm&&!fallReviewVideo())return;
@@ -524,6 +592,7 @@ async function refreshFallAlerts(){
   try{
     const page=await api('/api/v1/emergency-incidents?type=AI_SUSPECTED_FALL&size=10');
     if(token!==accessToken)return;
+    if(fallIncident)syncFallReview((page.content||[]).find(row=>row.incidentId===fallIncident.incidentId));
     const items=(page.content||[]).filter(incident=>['OPEN','ACKNOWLEDGED','IN_PROGRESS'].includes(incident.status));
     status.textContent=items.length?'':'Không có cảnh báo nghi té ngã đang mở trong phạm vi tài khoản.';
     list.replaceChildren(...items.map(incident=>{
@@ -534,9 +603,11 @@ async function refreshFallAlerts(){
       open.textContent=incident.status==='IN_PROGRESS'?'Xem đường đi':'Xem vị trí';
       open.onclick=()=>{
         if(reviewPending||connecting)return;
-        selectFall(incident);
-        drawResponseRoute(incident).catch(error=>{
-          if(fallIncident===incident)$('routeStatus').textContent=error.message;
+        const selected=fallIncident?.incidentId===incident.incidentId&&fallIncident.rowVersion>incident.rowVersion
+          ?fallIncident:incident;
+        selectFall(selected);
+        drawResponseRoute(selected).catch(error=>{
+          if(fallIncident===selected)$('routeStatus').textContent=error.message;
         });
       };
       item.append([incident.description,time,review,routing[incident.sosRoutingStatus]].filter(Boolean).join(' · ')+' ',open);

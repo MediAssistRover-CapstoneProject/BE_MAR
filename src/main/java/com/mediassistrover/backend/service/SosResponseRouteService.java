@@ -1,6 +1,7 @@
 package com.mediassistrover.backend.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.mediassistrover.backend.ai.RobotFallEventService;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.DetectionEventType;
 import com.mediassistrover.backend.enums.DetectionLocationBasis;
@@ -175,7 +176,7 @@ public class SosResponseRouteService {
         if (!incident.isSuspectedFall()) return point == null ? null : new Destination(point, "INCIDENT_POSITION",
                 incident.getOccurredAt(), null, null, null, null);
 
-        // Both the estimated patient position and robot viewpoint are frozen at detection time.
+        // Camera-only reports keep the original viewpoint. A verified follow-up sample has its own viewpoint.
         DetectionEvent detection = incident.getDetectionEvent();
         if (detection == null || detection.getEventType() != DetectionEventType.SUSPECTED_FALL
                 || detection.getDetectedAt() == null
@@ -214,20 +215,39 @@ public class SosResponseRouteService {
                 || !map.getMapId().toString().equals(patient.path("map_id").asText())
                 || !patient.hasNonNull("map_asset_hash") || !patient.path("range_m").isNumber()
                 || !sameCoordinate(patient.path("x_m"), x) || !sameCoordinate(patient.path("y_m"), y)) return null;
-        Instant captured = capture(patient, detection, map);
+        var refinement = detection.getEventPayloadJson().path("location_refinement");
+        Instant reference = detection.getDetectedAt();
+        if (!refinement.isMissingNode()) {
+            if (!"CONTINUOUS_VISION_AI".equals(detection.getEventPayloadJson().path("source").asText())) return null;
+            Instant later = timestamp(refinement);
+            if (later == null || !later.isAfter(reference)
+                    || later.isAfter(reference.plusSeconds(RobotFallEventService.LOCATION_WINDOW_SECONDS))) return null;
+            reference = later;
+            viewpoint = refinement.path("robot_viewpoint");
+        }
+        Instant captured = capture(patient, reference, map);
         double range = patient.path("range_m").asDouble(Double.NaN);
-        if (!detection.getDetectedAt().equals(captured) || !(range >= .2 && range <= 5.)) return null;
-        var observed = capture(viewpoint, detection, map) == null ? null : storedPoint(viewpoint);
+        if (!reference.equals(captured) || !(range >= .2 && range <= 5.)) return null;
+        var observed = capture(viewpoint, reference, map) == null ? null : storedPoint(viewpoint);
+        if (!refinement.isMissingNode() && observed == null) return null;
         return new Destination(point, "PATIENT_RGBD", captured, point, observed, range, null);
     }
 
     private Instant capture(JsonNode data, DetectionEvent detection, FacilityMap map) {
+        return capture(data, detection.getDetectedAt(), map);
+    }
+
+    private Instant capture(JsonNode data, Instant reference, FacilityMap map) {
         if (data.has("map_asset_hash")
                 && !Objects.equals(map.getAssetHash(), data.path("map_asset_hash").asText())) return null;
+        var captured = timestamp(data);
+        return captured == null || captured.isBefore(reference.minusSeconds(2))
+                || captured.isAfter(reference.plusSeconds(2)) ? null : captured;
+    }
+
+    private Instant timestamp(JsonNode data) {
         try {
-            Instant captured = Instant.parse(data.path("captured_at").asText());
-            return captured.isBefore(detection.getDetectedAt().minusSeconds(2))
-                    || captured.isAfter(detection.getDetectedAt().plusSeconds(2)) ? null : captured;
+            return Instant.parse(data.path("captured_at").asText());
         } catch (DateTimeParseException invalid) {
             return null;
         }

@@ -12,6 +12,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
+import java.util.UUID;
 
 @RestController
 @RequiredArgsConstructor
@@ -21,6 +22,14 @@ import org.springframework.web.bind.annotation.*;
 @SecurityRequirement(name = OpenApiConfig.DEVICE_BEARER_SCHEME)
 public class PiFallController {
     private final RobotFallEventService service;
+
+    @PostMapping("/{eventId}/location")
+    @Operation(summary = "Attach the first verified same-track RGB-D position to an active continuous fall incident")
+    public RobotFallEventService.Result location(@PathVariable UUID eventId,
+                                                @Valid @RequestBody RobotFallEventService.LocationUpdate input,
+                                                @AuthenticationPrincipal DevicePrincipal device) {
+        return service.updateLocation(eventId, input, device);
+    }
 
     @PostMapping
     @Operation(summary = "Report a continuous camera fall suspicion without changing the current robot Job")

@@ -14,6 +14,9 @@ public interface EmergencyIncidentRepository extends JpaRepository<EmergencyInci
     java.util.List<EmergencyIncident> findByRobotRobotIdAndStatusInAndArchivedAtIsNull(UUID robotId, Collection<EmergencyIncidentStatus> statuses);
     Page<EmergencyIncident> findByStatus(EmergencyIncidentStatus status,Pageable pageable);
     Optional<EmergencyIncident> findByDetectionEventDetectionEventId(UUID detectionEventId);
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select i from EmergencyIncident i where i.robot.robotId=:robotId and i.detectionEvent.detectionEventId=:eventId")
+    Optional<EmergencyIncident> lockByRobotAndDetection(@Param("robotId") UUID robotId, @Param("eventId") UUID eventId);
     boolean existsByRobotRobotIdAndIncidentTypeAndStatusInAndArchivedAtIsNull(UUID robotId, String incidentType,
                                                                             Collection<EmergencyIncidentStatus> statuses);
     Optional<EmergencyIncident> findFirstByRobotRobotIdAndIncidentTypeAndArchivedAtIsNullOrderByOccurredAtDesc(

@@ -4,11 +4,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
+import com.mediassistrover.backend.exception.BusinessRuleException;
+import com.mediassistrover.backend.exception.ConflictException;
 import com.mediassistrover.backend.mqtt.MqttProperties;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.service.EmergencyFlowService;
 import org.junit.jupiter.api.*;
+import org.springframework.security.access.AccessDeniedException;
 
+import java.math.BigDecimal;
 import java.time.*;
 import java.util.*;
 
@@ -235,6 +239,98 @@ class VisionDetectionIngestionServiceTest {
                 new java.math.BigDecimal("0.7"));
         assertThrows(com.mediassistrover.backend.exception.BusinessRuleException.class,
                 () -> PatrolFallEventService.requireFloorEvidence(PatrolFallEventService.DetectionKind.PERSON_ON_FLOOR, tooHigh));
+    }
+
+    @Nested
+    class FollowUpLocation {
+        final ContinuousFixture f = new ContinuousFixture(now);
+        final UUID event = UUID.randomUUID(), monitoring = UUID.randomUUID(), tracking = UUID.randomUUID();
+        final RobotNavigationSession session = new RobotNavigationSession();
+        final Instant observed = now.minusSeconds(4);
+        final EmergencyIncident incident = EmergencyIncident.builder().incidentId(UUID.randomUUID())
+                .robot(f.robot).map(f.map).status(EmergencyIncidentStatus.IN_PROGRESS).occurredAt(observed)
+                .incidentType(EmergencyIncident.SUSPECTED_FALL_TYPE).build();
+
+        @BeforeEach void initialReportWithoutDepth() {
+            session.setRobotId(f.robotId);
+            session.setSessionId(UUID.randomUUID());
+            session.setMap(f.map);
+            session.setMapAssetHash(f.map.getAssetHash());
+            session.setInitializationRevision(1);
+            session.setCreatedAt(now.minusSeconds(90));
+            session.setExpiresAt(now.plusSeconds(600));
+            when(f.sessions.findById(f.robotId)).thenReturn(Optional.of(session));
+            when(f.locationEvidence.viewpoint(session, observed)).thenReturn(
+                    new PatrolFallEventService.Viewpoint(BigDecimal.ZERO, BigDecimal.ONE, observed));
+            when(f.locationEvidence.viewpoint(session, now)).thenReturn(
+                    new PatrolFallEventService.Viewpoint(BigDecimal.ONE, BigDecimal.ONE, now));
+            var request = new RobotFallEventService.Request(event, monitoring, observed, BigDecimal.ONE,
+                    "ken", PatrolFallEventService.DetectionKind.FALL_TRANSITION, null, false, null, null, 8L, tracking);
+            f.service.record(request, f.device, null);
+            var saved = org.mockito.ArgumentCaptor.forClass(DetectionEvent.class);
+            verify(f.detections).saveAndFlush(saved.capture());
+            incident.setDetectionEvent(saved.getValue());
+            when(f.incidents.lockByRobotAndDetection(f.robotId, event)).thenReturn(Optional.of(incident));
+        }
+
+        RobotFallEventService.LocationUpdate sample(Instant at, String x, String height, int skew) {
+            var location = new PatrolFallEventService.PatientLocation(new BigDecimal(x), BigDecimal.ONE,
+                    new BigDecimal(".6"), at, session.getSessionId(), f.map.getMapId(), f.map.getAssetHash(),
+                    session.getInitializationRevision(), BigDecimal.valueOf(skew), new BigDecimal(height));
+            return new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, location);
+        }
+
+        @Test void firstVerifiedSampleUpdatesOnlyTheSameIncidentAndCanReplay() {
+            var sample = sample(now, "1.59", ".01", 1);
+            var first = f.service.updateLocation(event, sample, f.device);
+            assertFalse(first.duplicate());
+            assertEquals(event, first.detectionEventId());
+            assertEquals(incident.getIncidentId(), first.incidentId());
+            assertEquals(EmergencyIncidentStatus.IN_PROGRESS, incident.getStatus());
+            assertEquals(observed, incident.getOccurredAt());
+            assertEquals(new BigDecimal("1.5900"), incident.getXM());
+            var detection = incident.getDetectionEvent();
+            assertEquals(incident.getXM(), detection.getXM());
+            assertEquals(incident.getYM(), detection.getYM());
+            assertEquals(DetectionLocationBasis.OBJECT, detection.getLocationBasis());
+            assertEquals(observed, detection.getDetectedAt());
+            var payload = detection.getEventPayloadJson();
+            assertEquals("AVAILABLE", payload.path("patient_location_status").asText());
+            assertEquals(observed.toString(), payload.path("robot_viewpoint").path("captured_at").asText());
+            assertEquals(now.toString(), payload.path("patient_location").path("captured_at").asText());
+            assertEquals(now.toString(), payload.path("location_refinement").path("robot_viewpoint").path("captured_at").asText());
+            assertTrue(f.service.updateLocation(event, sample, f.device).duplicate());
+            assertThrows(ConflictException.class, () -> f.service.updateLocation(event, sample(now, "1.6", ".01", 1), f.device));
+            verify(f.emergencies, times(1)).createForStaffReview(any());
+            verify(f.detections, times(1)).saveAndFlush(any());
+        }
+
+        @Test void noWrongDeviceOrTrackCanProvideTheFollowUp() {
+            var good = sample(now, "1.59", ".01", 1);
+            assertThrows(AccessDeniedException.class, () -> f.service.updateLocation(UUID.randomUUID(), good, f.device));
+            for (var input : List.of(
+                    new RobotFallEventService.LocationUpdate(monitoring, 9L, tracking, good.patientLocation()),
+                    new RobotFallEventService.LocationUpdate(monitoring, 8L, UUID.randomUUID(), good.patientLocation()),
+                    new RobotFallEventService.LocationUpdate(UUID.randomUUID(), 8L, tracking, good.patientLocation()))) {
+                assertThrows(AccessDeniedException.class, () -> f.service.updateLocation(event, input, f.device));
+            }
+            assertNull(incident.getXM());
+        }
+
+        @Test void rejectsBadDepthMissingPoseChangedNavigationContextAndClosedReviews() {
+            for (var input : List.of(sample(now, "1.59", ".01", 41), sample(observed, "1.59", ".01", 1),
+                    sample(now, "1.59", ".51", 1), sample(now, "30", ".01", 1),
+                    sample(now.plusSeconds(9), "1.59", ".01", 1), sample(now.minusSeconds(1), "1.59", ".01", 1))) {
+                assertThrows(BusinessRuleException.class, () -> f.service.updateLocation(event, input, f.device));
+            }
+            session.setInitializationRevision(2);
+            assertThrows(BusinessRuleException.class, () -> f.service.updateLocation(event, sample(now, "1.59", ".01", 1), f.device));
+            session.setInitializationRevision(1);
+            incident.setStatus(EmergencyIncidentStatus.FALSE_ALARM);
+            assertThrows(BusinessRuleException.class, () -> f.service.updateLocation(event, sample(now, "1.59", ".01", 1), f.device));
+            assertNull(incident.getXM());
+            assertEquals(DetectionLocationBasis.UNKNOWN, incident.getDetectionEvent().getLocationBasis());
+        }
     }
 
     private static class ContinuousFixture {

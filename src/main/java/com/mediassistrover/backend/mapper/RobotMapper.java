@@ -18,5 +18,7 @@ public interface RobotMapper {
     void update(RobotUpdateRequest request,@MappingTarget Robot robot);
     @Mapping(target="robotId",source="robot.robotId") @Mapping(target="jobId",source="job.jobId") RobotStatusHistoryResponse toResponse(RobotStatusHistory history);
     @Mapping(target="robotId",source="robot.robotId") @Mapping(target="mapId",source="map.mapId") @Mapping(target="jobId",source="job.jobId")
+    @Mapping(target="xM",expression="java(history.getXM())")
+    @Mapping(target="yM",expression="java(history.getYM())")
     RobotLocationResponse toResponse(RobotLocationHistory history);
 }
