@@ -241,7 +241,7 @@ public class RobotFallEventService {
         return result;
     }
 
-    private static void writePosition(ObjectNode data, PatientLocation patient, BigDecimal x, BigDecimal y) {
+    static void writePosition(ObjectNode data, PatientLocation patient, BigDecimal x, BigDecimal y) {
         var position = data.putObject("patient_location").put("basis", "PATIENT_RGBD")
                 .put("x_m", x).put("y_m", y).put("range_m", patient.rangeM())
                 .put("captured_at", patient.capturedAt().toString()).put("map_id", patient.mapId().toString())
@@ -252,14 +252,18 @@ public class RobotFallEventService {
         if (patient.floorHeightM() != null) position.put("floor_height_m", patient.floorHeightM());
     }
 
-    private static boolean kenEstimate(String model, PatientLocation estimate) {
-        if (!(KEN_MODEL.equals(model) || (KEN_MODEL + "-base-fallback").equals(model))
+    static boolean kenModel(String model) {
+        return KEN_MODEL.equals(model) || (KEN_MODEL + "-base-fallback").equals(model);
+    }
+
+    static boolean kenEstimate(String model, PatientLocation estimate) {
+        if (!kenModel(model)
                 || estimate == null || estimate.floorHeightM() == null || estimate.rangeM() == null) return false;
         double height = estimate.floorHeightM().doubleValue();
         return height >= -.06 && height <= .12 && estimate.rangeM().doubleValue() <= 4.;
     }
 
-    private static void writeEstimate(ObjectNode data, PatientLocation estimate, EstimateMethod method) {
+    static void writeEstimate(ObjectNode data, PatientLocation estimate, EstimateMethod method) {
         var position = data.putObject("patient_location_estimate").put("basis", "PATIENT_RGBD_ESTIMATE")
                 .put("x_m", estimate.xM()).put("y_m", estimate.yM()).put("range_m", estimate.rangeM())
                 .put("captured_at", estimate.capturedAt().toString()).put("map_id", estimate.mapId().toString())

@@ -36,7 +36,12 @@ import java.util.UUID;
 public class PatrolFallEventService {
     public record Request(@NotNull UUID eventId, @NotNull UUID jobStepId, @NotNull Instant detectedAt,
                           @NotNull @DecimalMin("0") @DecimalMax("1") BigDecimal confidence,
-                          @NotBlank @Size(max = 100) String algorithm, PatientLocation patientLocation, DetectionKind detectionKind) {
+                          @NotBlank @Size(max = 100) String algorithm, PatientLocation patientLocation, DetectionKind detectionKind,
+                          boolean visualReview, PatientLocation patientLocationEstimate, RobotFallEventService.EstimateMethod estimateMethod) {
+        public Request(UUID eventId, UUID jobStepId, Instant detectedAt, BigDecimal confidence,
+                       String algorithm, PatientLocation patientLocation, DetectionKind detectionKind) {
+            this(eventId, jobStepId, detectedAt, confidence, algorithm, patientLocation, detectionKind, false, null, null);
+        }
         public Request(UUID eventId, UUID jobStepId, Instant detectedAt, BigDecimal confidence,
                        String algorithm, PatientLocation patientLocation) {
             this(eventId, jobStepId, detectedAt, confidence, algorithm, patientLocation, null);
@@ -91,6 +96,10 @@ public class PatrolFallEventService {
                 .put("detected_at", request.detectedAt().toString()).put("confidence", request.confidence())
                 .put("algorithm", request.algorithm());
         if (request.detectionKind() != null) payload.put("detection_kind", request.kind().name());
+        if (request.visualReview()) payload.put("visual_review", true);
+        if (request.patientLocationEstimate() != null)
+            payload.set("patient_location_estimate_candidate", patientPayload(request.patientLocationEstimate(), wire));
+        if (request.estimateMethod() != null) payload.put("estimate_method_candidate", request.estimateMethod().name());
         if (request.patientLocation() != null) {
             var candidate = patientPayload(request.patientLocation(), wire);
             if (request.patientLocation().floorHeightM() == null) candidate.remove("floorHeightM");
@@ -130,33 +139,37 @@ public class PatrolFallEventService {
         if (detections.existsById(request.eventId())) throw new ConflictException("Detection event ID already exists");
         var viewpoint = viewpoint(session, request.detectedAt());
         var patient = verifiedPatientLocation(request, session, map, viewpoint);
-        requireFloorEvidence(request.kind(), patient);
+        boolean ken = RobotFallEventService.kenModel(request.algorithm());
+        boolean visualOnly = ken && request.visualReview() && request.kind() == DetectionKind.PERSON_ON_FLOOR
+                && !hasFloorEvidence(patient);
+        if (visualOnly) patient = null;
+        else requireFloorEvidence(request.kind(), patient);
+        // This endpoint is bound to one active sensing step. Never let an estimate
+        // become a route destination, even if the robot pose itself is verified.
+        PatientLocation estimate = null;
+        if (request.patientLocation() == null && request.estimateMethod() != null
+                && RobotFallEventService.kenEstimate(request.algorithm(), request.patientLocationEstimate()))
+            estimate = verifiedPatientLocation(request.detectedAt(), request.patientLocationEstimate(), session, map, viewpoint);
         var basis = patient != null ? DetectionLocationBasis.OBJECT
-                : viewpoint == null ? DetectionLocationBasis.UNKNOWN : DetectionLocationBasis.ROBOT;
+                : viewpoint == null || ken ? DetectionLocationBasis.UNKNOWN : DetectionLocationBasis.ROBOT;
         var data = payload.deepCopy().put("location_basis", basis.name()).put("staff_review_required", true)
                 .put("detection_kind", request.kind().name());
-        data.remove("patient_location_candidate");
+        data.remove(java.util.List.of("patient_location_candidate", "patient_location_estimate_candidate", "estimate_method_candidate"));
+        if (request.kind() == DetectionKind.PERSON_ON_FLOOR)
+            data.put("floor_evidence", visualOnly ? "CAMERA_ONLY" : "RGBD_VERIFIED");
         data.put("patient_location_status", patient != null ? "AVAILABLE"
-                : request.patientLocation() == null ? "UNAVAILABLE" : "REJECTED");
-        BigDecimal x = viewpoint == null ? null : viewpoint.x();
-        BigDecimal y = viewpoint == null ? null : viewpoint.y();
+                : estimate != null ? "ESTIMATED" : request.patientLocation() == null ? "UNAVAILABLE" : "REJECTED");
+        BigDecimal x = basis == DetectionLocationBasis.ROBOT ? viewpoint.x() : null;
+        BigDecimal y = basis == DetectionLocationBasis.ROBOT ? viewpoint.y() : null;
         if (viewpoint != null) data.putObject("robot_viewpoint").put("x_m", viewpoint.x()).put("y_m", viewpoint.y())
                 .put("captured_at", viewpoint.capturedAt().toString())
                 .put("map_asset_hash", session.getMapAssetHash());
         if (patient != null) {
             x = patient.xM().setScale(4, RoundingMode.HALF_UP);
             y = patient.yM().setScale(4, RoundingMode.HALF_UP);
-            data.putObject("patient_location").put("basis", "PATIENT_RGBD")
-                    .put("x_m", x).put("y_m", y).put("range_m", patient.rangeM())
-                    .put("captured_at", patient.capturedAt().toString()).put("map_id", map.getMapId().toString())
-                    .put("map_asset_hash", patient.mapAssetHash())
-                    .put("navigation_session_id", patient.navigationSessionId().toString())
-                    .put("initialization_revision", patient.initializationRevision())
-                    .put("depth_skew_ms", patient.depthSkewMs());
-            if (patient.floorHeightM() != null)
-                ((com.fasterxml.jackson.databind.node.ObjectNode) data.path("patient_location"))
-                        .put("floor_height_m", patient.floorHeightM());
+            RobotFallEventService.writePosition(data, patient, x, y);
         }
+        if (estimate != null) RobotFallEventService.writeEstimate(data, estimate, request.estimateMethod());
         var detection = detections.saveAndFlush(DetectionEvent.builder().detectionEventId(request.eventId())
                 .robot(robot).map(map).eventType(DetectionEventType.SUSPECTED_FALL)
                 .confidenceScore(request.confidence().setScale(4, RoundingMode.HALF_UP))
@@ -168,6 +181,7 @@ public class PatrolFallEventService {
                 ? "Robot phát hiện người có tư thế nằm gần sàn. Vui lòng xác minh qua camera."
                 : "Robot tuần tra phát hiện người nghi té ngã. Vui lòng xác minh qua camera.";
         if (patient != null) description += " Vị trí người được ước tính từ camera độ sâu tại thời điểm quan sát.";
+        else if (estimate != null) description += " Điểm ước lượng từ camera độ sâu cần được xác minh.";
         else if (viewpoint != null) description += " Điểm trên bản đồ là vị trí robot lúc quan sát.";
         var result = emergencies.createForStaffReview(new EmergencyFlowService.Command(operationKey,
                 robot, map, null, detection, EmergencyIncident.SUSPECTED_FALL_TYPE, EmergencyIncidentSeverity.WARNING,
@@ -222,10 +236,13 @@ public class PatrolFallEventService {
         return data;
     }
 
+    private static boolean hasFloorEvidence(PatientLocation location) {
+        double height = location == null ? Double.NaN : number(location.floorHeightM());
+        return height >= -.15 && height <= .45;
+    }
+
     static void requireFloorEvidence(DetectionKind kind, PatientLocation location) {
-        if (kind == DetectionKind.PERSON_ON_FLOOR && (location == null || location.floorHeightM() == null
-                || number(location.floorHeightM()) < -.15 || number(location.floorHeightM()) > .45
-                || !Double.isFinite(number(location.floorHeightM()))))
+        if (kind == DetectionKind.PERSON_ON_FLOOR && !hasFloorEvidence(location))
             throw new BusinessRuleException("Person-on-floor suspicion requires synchronized registered depth and a low hip position");
     }
 

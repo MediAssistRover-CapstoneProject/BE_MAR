@@ -243,6 +243,95 @@ class VisionDetectionIngestionServiceTest {
     }
 
     @Nested
+    class CheckpointLocation {
+        final ContinuousFixture f = new ContinuousFixture(now);
+        final JobStep step = JobStep.builder().jobStepId(UUID.randomUUID()).status(JobStepStatus.RUNNING)
+                .stepTypeSnapshot("EXECUTE_SENSING").startedAt(now.minusSeconds(1))
+                .resolvedInputsJson(json.createObjectNode().put("fall_detection", true)).build();
+        final Job job = Job.builder().jobId(UUID.randomUUID()).robot(f.robot).map(f.map).status(JobStatus.RUNNING)
+                .workflow(Workflow.builder().serviceType("PATROL").workflowCode("WF_PATROL_CHECK").build())
+                .selectedJobStep(step).build();
+        final UUID sessionId = UUID.randomUUID();
+        final String model = "yolov8n-pose-ken-fall-v2-base-fallback";
+        PatrolFallEventService checkpoint;
+
+        @BeforeEach void enabledCheckpoint() {
+            var steps = mock(JobStepRepository.class);
+            var jobs = mock(JobRepository.class);
+            var poses = mock(com.mediassistrover.backend.mqtt.NavigationLivePoseService.class);
+            when(steps.findJobId(step.getJobStepId())).thenReturn(Optional.of(job.getJobId()));
+            when(jobs.lockById(job.getJobId())).thenReturn(Optional.of(job));
+            var link = new RobotMqttSession();
+            link.setHelloJson(json.createObjectNode().set("capabilities", json.createArrayNode().add("PATROL_FALL")));
+            when(f.links.findById(f.robotId)).thenReturn(Optional.of(link));
+            when(f.registry.fresh(link)).thenReturn(true);
+            var session = new RobotNavigationSession();
+            session.setSessionId(sessionId);
+            session.setRobotId(f.robotId);
+            session.setMap(f.map);
+            session.setMapAssetHash(f.map.getAssetHash());
+            session.setInitializationRevision(1);
+            when(f.sessions.findById(f.robotId)).thenReturn(Optional.of(session));
+            var pose = json.createObjectNode().put("navigationSessionId", sessionId.toString())
+                    .put("mapId", f.map.getMapId().toString()).put("mapAssetHash", f.map.getAssetHash())
+                    .put("initializationRevision", 1L).put("capturedAt", now.toString());
+            pose.putObject("pose").put("xM", 1.).put("yM", 1.);
+            when(poses.nearest(f.robotId, now, Duration.ofSeconds(2))).thenReturn(pose);
+            checkpoint = new PatrolFallEventService(f.scope, steps, jobs, f.robots, f.links, f.registry, f.sessions,
+                    f.navigation, poses, f.detections, f.incidents, mock(ServiceRequestRepository.class),
+                    f.receipts, f.emergencies, new com.mediassistrover.backend.mqtt.MqttWire(), Clock.fixed(now, ZoneOffset.UTC));
+        }
+
+        PatrolFallEventService.Request report(String algorithm, boolean review, EstimateMethod method, int skew) {
+            var sample = new PatrolFallEventService.PatientLocation(new BigDecimal("1.55"), BigDecimal.ONE,
+                    new BigDecimal(".6"), now, sessionId, f.map.getMapId(), f.map.getAssetHash(),
+                    1L, BigDecimal.valueOf(skew), new BigDecimal(".02"));
+            return new PatrolFallEventService.Request(UUID.randomUUID(), step.getJobStepId(), now, BigDecimal.ONE,
+                    algorithm, null, PatrolFallEventService.DetectionKind.PERSON_ON_FLOOR, review, sample, method);
+        }
+
+        @Test void acceptsBothKenEstimatesOnTheActiveStepWithoutRoutingToTheRobot() {
+            for (var method : EstimateMethod.values()) {
+                var report = report(model, true, method, 2);
+                var result = checkpoint.record(report, f.device, null);
+                assertEquals(report.eventId(), result.detectionEventId());
+                var cmd = org.mockito.ArgumentCaptor.forClass(EmergencyFlowService.Command.class);
+                verify(f.emergencies, atLeastOnce()).createForStaffReview(cmd.capture());
+                var command = cmd.getValue();
+                assertNull(command.xM());
+                assertNull(command.yM());
+                assertEquals(DetectionLocationBasis.UNKNOWN, command.detectionEvent().getLocationBasis());
+                assertEquals("ESTIMATED", command.data().path("patient_location_status").asText());
+                assertEquals(1., command.data().path("robot_viewpoint").path("x_m").asDouble());
+                var point = command.data().path("patient_location_estimate");
+                assertEquals(method.name(), point.path("method").asText());
+                assertEquals(1.55, point.path("x_m").asDouble());
+                assertFalse(command.data().has("patient_location"));
+            }
+        }
+
+        @Test void rejectedOptionalEstimateKeepsTheKenVisualReview() {
+            checkpoint.record(report(model, true, EstimateMethod.KEN_BOX_CLUSTER, 41), f.device, null);
+            var saved = org.mockito.ArgumentCaptor.forClass(DetectionEvent.class);
+            verify(f.detections).saveAndFlush(saved.capture());
+            var data = saved.getValue().getEventPayloadJson();
+            assertFalse(data.has("patient_location_estimate"));
+            assertFalse(data.has("patient_location_estimate_candidate"));
+            assertEquals("CAMERA_ONLY", data.path("floor_evidence").asText());
+            verify(f.emergencies).createForStaffReview(any());
+        }
+
+        @Test void checkpointRequiresKenVisualAuthorizationAndAnActivePatrol() {
+            var box = EstimateMethod.KEN_BOX_CLUSTER;
+            assertThrows(BusinessRuleException.class, () -> checkpoint.record(report("other", true, box, 1), f.device, null));
+            assertThrows(BusinessRuleException.class, () -> checkpoint.record(report(model, false, box, 1), f.device, null));
+            step.setStatus(JobStepStatus.SUCCEEDED);
+            assertThrows(BusinessRuleException.class, () -> checkpoint.record(report(model, true, box, 1), f.device, null));
+            verifyNoInteractions(f.emergencies);
+        }
+    }
+
+    @Nested
     class FollowUpLocation {
         final ContinuousFixture f = new ContinuousFixture(now);
         final UUID event = UUID.randomUUID(), monitoring = UUID.randomUUID(), tracking = UUID.randomUUID();
