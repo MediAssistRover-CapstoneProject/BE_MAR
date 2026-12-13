@@ -61,7 +61,11 @@ public class RobotFallEventService {
     }
     public record LocationUpdate(@NotNull UUID monitoringSessionId, @NotNull @PositiveOrZero Long trackId,
                                  @NotNull UUID trackingRevision, @NotNull PatientLocation patientLocation) { }
-    public record Result(UUID detectionEventId, UUID incidentId, boolean duplicate) { }
+    public record Result(UUID detectionEventId, UUID incidentId, boolean duplicate, boolean locationPending) {
+        public Result(UUID event, UUID incident, boolean duplicate) {
+            this(event, incident, duplicate, false);
+        }
+    }
     private final DeviceResourceScopePolicy scope;
     private final RobotRepository robots;
     private final RobotMqttSessionRepository links;
@@ -117,7 +121,7 @@ public class RobotFallEventService {
         if (replay.isPresent()) {
             var value = replay.get();
             return new Result(UUID.fromString(value.path("detection_event_id").asText()),
-                    UUID.fromString(value.path("incident_id").asText()), true);
+                    UUID.fromString(value.path("incident_id").asText()), true, value.path("location_pending").asBoolean());
         }
         var now = Instant.now(clock);
         if (request.detectedAt().isBefore(now.minusSeconds(15)) || request.detectedAt().isAfter(now.plusSeconds(2)))
@@ -209,7 +213,10 @@ public class RobotFallEventService {
                 "CONTINUOUS_FALL:" + request.eventId(), robot, map, null, detection,
                 EmergencyIncident.SUSPECTED_FALL_TYPE, EmergencyIncidentSeverity.WARNING, description,
                 x, y, request.detectedAt(), RequestSourceType.DETECTOR, data, "CONTINUOUS_FALL_REVIEW_REQUESTED", metadata));
-        var result = new Result(request.eventId(), incident.incident().getIncidentId(), false);
+        // The submitted pose can race the last navigation heartbeat. Acknowledge
+        // the alert immediately and tell this track if a subsequent fix is useful.
+        var result = new Result(request.eventId(), incident.incident().getIncidentId(), false,
+                patient == null && data.has("location_context"));
         remember(request, robot, payload, result);
         if(request.observationId()!=null)observations.incidentCommitted(request.observationId(),robot.getRobotId(),request.monitoringSessionId(),request.detectedAt(),incident.incident());
         return result;
@@ -320,7 +327,8 @@ public class RobotFallEventService {
     private void remember(Request request, Robot robot, ObjectNode payload, Result result) {
         receipts.recordContinuousFall(request.eventId(), robot, payload, wire.object().put("transport", "HTTPS")
                 .put("detection_event_id", result.detectionEventId().toString())
-                .put("incident_id", result.incidentId().toString()));
+                .put("incident_id", result.incidentId().toString())
+                .put("location_pending", result.locationPending()));
     }
 
     private static boolean continuousCapable(RobotMqttSession link) {

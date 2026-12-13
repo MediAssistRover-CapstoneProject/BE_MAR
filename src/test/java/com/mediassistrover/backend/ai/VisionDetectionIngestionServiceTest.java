@@ -266,7 +266,7 @@ class VisionDetectionIngestionServiceTest {
                     new PatrolFallEventService.Viewpoint(BigDecimal.ONE, BigDecimal.ONE, now));
             var request = new RobotFallEventService.Request(event, monitoring, observed, BigDecimal.ONE,
                     "ken", PatrolFallEventService.DetectionKind.FALL_TRANSITION, null, false, null, null, 8L, tracking);
-            f.service.record(request, f.device, null);
+            assertTrue(f.service.record(request, f.device, null).locationPending());
             var saved = org.mockito.ArgumentCaptor.forClass(DetectionEvent.class);
             verify(f.detections).saveAndFlush(saved.capture());
             incident.setDetectionEvent(saved.getValue());
@@ -278,6 +278,15 @@ class VisionDetectionIngestionServiceTest {
                     new BigDecimal(".6"), at, session.getSessionId(), f.map.getMapId(), f.map.getAssetHash(),
                     session.getInitializationRevision(), BigDecimal.valueOf(skew), new BigDecimal(height));
             return new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, location);
+        }
+
+        @Test void firstAlertIncludesValidLocationOrRequestsAnotherFixWhenRejected() {
+            for (int skew : new int[]{1, 41}) {
+                var candidate = sample(now, "1.55", ".01", skew).patientLocation();
+                var request = new RobotFallEventService.Request(UUID.randomUUID(), monitoring, now, BigDecimal.ONE,
+                        "ken", PatrolFallEventService.DetectionKind.FALL_TRANSITION, candidate, false, null, null, 8L, tracking);
+                assertEquals(skew > 40, f.service.record(request, f.device, null).locationPending());
+            }
         }
 
         @Test void firstVerifiedSampleUpdatesOnlyTheSameIncidentAndCanReplay() {
