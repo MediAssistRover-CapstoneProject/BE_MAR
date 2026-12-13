@@ -17,6 +17,9 @@ public interface EmergencyIncidentRepository extends JpaRepository<EmergencyInci
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select i from EmergencyIncident i where i.robot.robotId=:robotId and i.detectionEvent.detectionEventId=:eventId")
     Optional<EmergencyIncident> lockByRobotAndDetection(@Param("robotId") UUID robotId, @Param("eventId") UUID eventId);
+    @Modifying(flushAutomatically = true)
+    @Query("update EmergencyIncident i set i.rowVersion=i.rowVersion+1 where i.incidentId=:id")
+    void advanceLocationVersion(@Param("id") UUID id);
     boolean existsByRobotRobotIdAndIncidentTypeAndStatusInAndArchivedAtIsNull(UUID robotId, String incidentType,
                                                                             Collection<EmergencyIncidentStatus> statuses);
     Optional<EmergencyIncident> findFirstByRobotRobotIdAndIncidentTypeAndArchivedAtIsNullOrderByOccurredAtDesc(

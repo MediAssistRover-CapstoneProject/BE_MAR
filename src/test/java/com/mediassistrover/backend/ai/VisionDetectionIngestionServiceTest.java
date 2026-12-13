@@ -2,6 +2,7 @@ package com.mediassistrover.backend.ai;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.mediassistrover.backend.ai.RobotFallEventService.EstimateMethod;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
@@ -265,7 +266,8 @@ class VisionDetectionIngestionServiceTest {
             when(f.locationEvidence.viewpoint(session, now)).thenReturn(
                     new PatrolFallEventService.Viewpoint(BigDecimal.ONE, BigDecimal.ONE, now));
             var request = new RobotFallEventService.Request(event, monitoring, observed, BigDecimal.ONE,
-                    "ken", PatrolFallEventService.DetectionKind.FALL_TRANSITION, null, false, null, null, 8L, tracking);
+                    "yolov8n-pose-ken-fall-v2-base-fallback", PatrolFallEventService.DetectionKind.FALL_TRANSITION,
+                    null, false, null, null, 8L, tracking);
             assertTrue(f.service.record(request, f.device, null).locationPending());
             var saved = org.mockito.ArgumentCaptor.forClass(DetectionEvent.class);
             verify(f.detections).saveAndFlush(saved.capture());
@@ -278,6 +280,82 @@ class VisionDetectionIngestionServiceTest {
                     new BigDecimal(".6"), at, session.getSessionId(), f.map.getMapId(), f.map.getAssetHash(),
                     session.getInitializationRevision(), BigDecimal.valueOf(skew), new BigDecimal(height));
             return new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, location);
+        }
+
+        @Test void kenEstimateIsOptionalOnTheFirstVisualAlertAndNeverBecomesAVerifiedPoint() {
+            for (var method : EstimateMethod.values()) {
+                for (int skew : new int[]{1, 41}) {
+                    var candidate = sample(now, "1.55", ".01", skew).patientLocation();
+                    var request = new RobotFallEventService.Request(UUID.randomUUID(), monitoring, now, BigDecimal.ONE,
+                            "yolov8n-pose-ken-fall-v2", PatrolFallEventService.DetectionKind.PERSON_ON_FLOOR,
+                            null, true, null, candidate, 8L, tracking, method);
+                    var receipt = f.service.record(request, f.device, null);
+                    assertTrue(receipt.locationPending());
+                    assertEquals(skew > 40 ? null : method, receipt.estimateMethod());
+                    var saved = org.mockito.ArgumentCaptor.forClass(DetectionEvent.class);
+                    verify(f.detections, atLeastOnce()).saveAndFlush(saved.capture());
+                    var detection = saved.getValue();
+                    assertNull(detection.getXM());
+                    assertNull(detection.getYM());
+                    assertEquals(DetectionLocationBasis.UNKNOWN, detection.getLocationBasis());
+                    var payload = detection.getEventPayloadJson();
+                    assertFalse(payload.has("patient_location"));
+                    assertFalse(payload.has("patient_location_estimate_candidate"));
+                    assertEquals(skew > 40 ? "UNAVAILABLE" : "ESTIMATED", payload.path("patient_location_status").asText());
+                    assertEquals(skew > 40 ? null : method.name(), payload.path("patient_location_estimate").path("method").asText(null));
+                }
+            }
+            verify(f.emergencies, times(5)).createForStaffReview(any());
+        }
+
+        @Test void delayedKenBoxThenJointThenVerifiedUpgradeOneIncidentInOrder() {
+            for (int delay : new int[]{2, 1}) {
+                var at = now.minusSeconds(delay);
+                when(f.locationEvidence.viewpoint(session, at)).thenReturn(
+                        new PatrolFallEventService.Viewpoint(BigDecimal.ONE, BigDecimal.ONE, at));
+                var method = delay == 2 ? EstimateMethod.KEN_BOX_CLUSTER : EstimateMethod.KEN_JOINT_CLUSTER;
+                var update = new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, null,
+                        sample(at, "1.55", ".02", 2).patientLocation(), method);
+                var receipt = f.service.updateLocation(event, update, f.device);
+                assertTrue(receipt.locationPending());
+                assertEquals(method, receipt.estimateMethod());
+                assertTrue(f.service.updateLocation(event, update, f.device).duplicate());
+                assertNull(incident.getXM());
+                assertNull(incident.getYM());
+                var detection = incident.getDetectionEvent();
+                assertNull(detection.getXM());
+                assertEquals(DetectionLocationBasis.UNKNOWN, detection.getLocationBasis());
+                assertEquals(method.name(), detection.getEventPayloadJson().path("patient_location_estimate").path("method").asText());
+                var repeat = new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, null,
+                        sample(now, "1.59", ".02", 2).patientLocation(), EstimateMethod.KEN_BOX_CLUSTER);
+                assertThrows(ConflictException.class, () -> f.service.updateLocation(event, repeat, f.device));
+            }
+            verify(f.incidents, times(2)).advanceLocationVersion(incident.getIncidentId());
+            var verified = f.service.updateLocation(event, sample(now, "1.57", ".01", 1), f.device);
+            assertFalse(verified.locationPending());
+            assertNull(verified.estimateMethod());
+            assertEquals(new BigDecimal("1.5700"), incident.getXM());
+            assertEquals(DetectionLocationBasis.OBJECT, incident.getDetectionEvent().getLocationBasis());
+            verify(f.emergencies, times(1)).createForStaffReview(any());
+        }
+
+        @Test void rejectsEstimatedPositionWithoutKenEvidenceAndMixedOrOutOfBoundsUpdates() {
+            var good = sample(now, "1.55", ".02", 2).patientLocation();
+            var box = EstimateMethod.KEN_BOX_CLUSTER;
+            for (var bad : List.of(sample(now, "1.55", ".13", 1), sample(now, "1.55", "-.07", 1),
+                    sample(now, "1.55", ".01", 41), sample(now, "30", ".02", 1))) {
+                var estimate = new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, null, bad.patientLocation(), box);
+                assertThrows(BusinessRuleException.class, () -> f.service.updateLocation(event, estimate, f.device));
+            }
+            incident.getDetectionEvent().setModelVersion("other");
+            for (var bad : List.of(new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, null, good, box),
+                    new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, good, good, box),
+                    new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, null, good, null),
+                    new RobotFallEventService.LocationUpdate(monitoring, 8L, tracking, null, null, null))) {
+                assertThrows(BusinessRuleException.class, () -> f.service.updateLocation(event, bad, f.device));
+            }
+            verify(f.incidents, never()).advanceLocationVersion(any());
+            assertFalse(incident.getDetectionEvent().getEventPayloadJson().has("patient_location_estimate"));
         }
 
         @Test void firstAlertIncludesValidLocationOrRequestsAnotherFixWhenRejected() {

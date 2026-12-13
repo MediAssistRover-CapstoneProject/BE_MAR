@@ -64,10 +64,16 @@ function receiveOverlay(payload,participant,topic,session){
     aiOverlay=value;drawOverlay();
   }catch{/* A malformed optional display packet never interrupts the call. */}
 }
+function estimateSource(method){
+  if(method==='KEN_JOINT_CLUSTER')return 'Mức 2 · Đo quanh một khớp';
+  if(method==='KEN_BOX_CLUSTER')return 'Mức 3 · Đo trong khung nhận diện';
+  return '';
+}
+const metres=n=>n.toFixed(2).replace('.',',')+' m';
 function depthLabel(d){
   const parts=[];
   if(Number.isFinite(d.depth_m)&&d.depth_m>=.2&&d.depth_m<=4&&['MEASURED','ESTIMATED'].includes(d.range_quality)){
-    const amount=d.depth_m.toFixed(2).replace('.',',')+' m';
+    const amount=metres(d.depth_m);
     parts.push((d.range_quality==='MEASURED'?'Độ sâu ':'Độ sâu ước tính ')+amount);
   }else if(d.range_quality!==undefined||d.depth_m!==undefined){
     parts.push('Chưa đo được độ sâu');
@@ -111,13 +117,14 @@ function drawOverlay(){
     const title=d.subject==='DOLL'?(d.state==='PERSON'?'Ken':'Ken · '+labels[d.state]):labels[d.state];
     const text=title+(d.track_id===null?'':` #${d.track_id}`)
       +` · ${Math.round(d.confidence*100)}%`+(joints?` · ${joints}/17 khớp`:'');
-    const lines=[text,depthLabel(d)].filter(Boolean),height=lines.length*21+2;
+    const estimate=d.map_quality==='ESTIMATED'?estimateSource(d.estimate_method):'';
+    const lines=[text,depthLabel(d),estimate].filter(Boolean),height=lines.length*21+2;
     const tw=Math.min(w,Math.max(...lines.map(line=>ctx.measureText(line).width))+10);
     const tx=Math.max(0,Math.min(left,w-tw)),bottom=top+bh*vh;
     const ty=top>=height?top-height:bottom+height<=h?bottom:0;
     ctx.fillStyle='rgba(0,0,0,.82)';ctx.fillRect(tx,ty,tw,height);
     lines.forEach((line,i)=>{
-      ctx.fillStyle=i?'#fff':ctx.strokeStyle;
+      ctx.fillStyle=i===2?'#dac8ff':i?'#fff':ctx.strokeStyle;
       ctx.fillText(line,tx+5,ty+17+21*i,Math.max(1,tw-10));
     });
   }
@@ -204,7 +211,7 @@ function reviewButtons(){
   const handling=fallIncident?.status==='IN_PROGRESS';
   $('confirmFall').disabled=reviewPending||connecting||!fallReviewVideo();
   $('confirmFall').hidden=!pending;
-  $('showResponseRoute').hidden=!handling||fallPatientLocated===false;
+  $('showResponseRoute').hidden=!handling||fallPatientLocated!==true;
   $('showResponseRoute').disabled=reviewPending;
   $('showResponseRoute').textContent='Tải đường tới vị trí người';
   $('fallResolution').hidden=!pending&&!handling;
@@ -265,7 +272,7 @@ async function syncFallReview(latest){
   }finally{checkingIncident=false;}
 }
 setInterval(()=>{
-  if(fallIncident&&routeReady&&!fallPatientLocated&&performance.now()<fastCheckUntil)syncFallReview();
+  if(fallIncident&&!fallPatientLocated&&performance.now()<fastCheckUntil)syncFallReview();
 },1500);
 async function drawResponseRoute(incident){
   if(routeLoading===incident)return;
@@ -279,21 +286,26 @@ async function renderResponseRoute(incident){
   const kind=incident.status==='IN_PROGRESS'?'response-route':'location';
   const route=await api('/api/v1/emergency-incidents/'+incident.incidentId+'/'+kind);
   if(fallIncident!==incident)return;
-  fallPatientLocated=!!route.patientLocation;reviewButtons();
+  const validPoint=p=>Number.isFinite(p?.xCm)&&Number.isFinite(p?.yCm);
+  const patient=validPoint(route.patientLocation)?route.patientLocation:null;
+  // A subsequent verified measurement supersedes the estimate, even when
+  // the response still contains both fields for audit purposes.
+  const estimated=!patient&&validPoint(route.estimatedPatientLocation)?route.estimatedPatientLocation:null;
+  const observation=validPoint(route.robotObservationLocation)?route.robotObservationLocation:null;
+  fallPatientLocated=!!patient;reviewButtons();
   const hasPatientRoute=fallPatientLocated&&route.status==='FOUND'&&['PATIENT_RGBD','PATIENT_RGBD_NEARBY_WALKABLE'].includes(route.destinationBasis);
-  const estimated=route.estimatedPatientLocation;
-  const observationOnly=!fallPatientLocated&&!!route.robotObservationLocation;
   const routeIssue=route.reason==='ORIGIN_ENDPOINT_MISSING_ON_MAP'?'Phòng SOS cần một điểm xuất phát trên bản đồ này.'
     :route.reason==='PATIENT_LOCATION_UNAVAILABLE'?'Chưa xác định được vị trí người bằng camera chiều sâu.'
     :route.reason==='FALL_VIEWPOINT_UNAVAILABLE'?'Chưa có tọa độ RGB-D hoặc pose hợp lệ tại lúc phát hiện.'
     :route.reason||'';
-  if(route.status!=='FOUND'&&(!route.mapId||!route.patientLocation&&!route.robotObservationLocation&&!estimated)){
+  if(!route.mapId||!patient&&!observation&&!estimated){
     $('responseMap').hidden=true;
     $('routeStatus').textContent=routeIssue||'Chưa có vị trí trên bản đồ.';
     return;
   }
   const assetHash=route.mapAssetHash?.toLowerCase();
   if(!reviewMap||reviewMap.mapId!==route.mapId||reviewMap.assetHash!==assetHash){
+    $('responseMap').hidden=true;
     const mapUrl='/api/v1/maps/'+route.mapId;
     const [meta,imageResponse]=await Promise.all([api(mapUrl+'/image-metadata'),fetch(mapUrl+'/image.png',{
       headers:{Authorization:'Bearer '+accessToken,Accept:'image/png'},cache:'no-store',signal:AbortSignal.timeout(8000)
@@ -314,7 +326,7 @@ async function renderResponseRoute(incident){
     const {bitmap,geometry:mapGeometry}=reviewMap;
     const canvas=$('responseMap');canvas.width=bitmap.width;canvas.height=bitmap.height;
     const ctx=canvas.getContext('2d');ctx.drawImage(bitmap,0,0);
-    const points=(hasPatientRoute?route.points:[])
+    const points=(hasPatientRoute&&Array.isArray(route.points)?route.points:[])
       .map(p=>window.SavedMapNavigation.mapToPixel(mapGeometry,p.xCm/100,p.yCm/100));
     if(points.length>1){
       ctx.lineWidth=2;ctx.strokeStyle='#065fd4';ctx.lineJoin='round';ctx.beginPath();
@@ -322,32 +334,38 @@ async function renderResponseRoute(incident){
     }
     const nearby=route.destinationBasis==='PATIENT_RGBD_NEARBY_WALKABLE';
     const markers=[[hasPatientRoute?route.origin:null,'#065fd4'],[hasPatientRoute&&nearby?route.destination:null,'#065fd4'],
-      [route.robotObservationLocation,'#d87800'],[route.patientLocation,'#af1717'],[estimated,'#7c3aed']];
+      [observation,'#d87800'],[patient,'#af1717'],[estimated,'#7c3aed']];
     for(const [position,color] of markers){
-      if(!position)continue;
-      const point=window.SavedMapNavigation.mapToPixel(mapGeometry,position.xCm/100,position.yCm/100);
-      ctx.fillStyle=color;ctx.beginPath();ctx.arc(point.u,point.v,3,0,Math.PI*2);ctx.fill();
+      if(!validPoint(position))continue;
+      const {u,v}=window.SavedMapNavigation.mapToPixel(mapGeometry,position.xCm/100,position.yCm/100);
+      ctx.fillStyle=color;ctx.strokeStyle='#fff';ctx.lineWidth=.7;ctx.beginPath();
+      if(position===estimated){
+        ctx.moveTo(u,v-4);ctx.lineTo(u+4,v);ctx.lineTo(u,v+4);ctx.lineTo(u-4,v);ctx.closePath();
+      }else ctx.arc(u,v,3,0,Math.PI*2);
+      ctx.fill();ctx.stroke();
     }
     canvas.hidden=false;
-    canvas.setAttribute('aria-label',estimated?'Vị trí ước lượng của người và vị trí robot lúc quan sát':observationOnly
-      ?'Vị trí robot lúc quan sát'
-      :'Vị trí người từ RGB-D và đường đi từ phòng SOS');
-    const target=nearby?'ô đi bộ gần người (xanh dương)'
-      :'người nghi té ngã (đỏ)';
-    let summary=hasPatientRoute?'Phòng SOS (xanh dương) → '+target+' · '+(route.distanceCm/100).toFixed(1)+' m'
-      :route.status==='PREVIEW'?'Vị trí đã ghi nhận · Xác nhận qua camera để vẽ đường đi bộ.'
-      :'Đã đánh dấu vị trí. Chưa có đường đi · '+routeIssue;
+    let summary;
     if(estimated){
-      summary='Vị trí người ước lượng (tím). Đối chiếu qua camera. Chưa có đường đi bộ tới điểm này.';
-    }else if(observationOnly){
+      const source=estimateSource(route.estimateMethod);
+      const range=route.estimatedRangeM;
+      const details=[source?'Vị trí Ken ước tính (hình thoi tím)':'Vị trí ước tính (hình thoi tím)',source];
+      if(Number.isFinite(range)&&range>=.2&&range<=5)details.push('Độ sâu ước tính '+metres(range));
+      summary=details.filter(Boolean).join(' · ')+'. Hãy kiểm tra qua camera. Chỉ dẫn đường khi đã xác minh tọa độ.';
+    }else if(!patient){
       summary='Chưa xác định vị trí người. Bản đồ sẽ cập nhật khi có tọa độ.';
+    }else{
+      const target=nearby?'ô đi bộ gần người (xanh dương)':'vị trí người (đỏ)';
+      summary=hasPatientRoute?'Phòng SOS (xanh dương) → '+target+' · '+(route.distanceCm/100).toFixed(1)+' m'
+        :route.status==='PREVIEW'?'Vị trí đã ghi nhận · Xác nhận qua camera để vẽ đường đi bộ.'
+        :'Đã đánh dấu vị trí. Chưa có đường đi · '+routeIssue;
+      if(!hasPatientRoute||nearby)summary+=' · Vị trí người (đỏ)';
+      if(Number.isFinite(route.cameraRangeM))summary+=' · Độ sâu '+metres(route.cameraRangeM);
     }
-    if(route.patientLocation){
-      summary+=' · Vị trí người (đỏ)';
-      if(Number.isFinite(route.cameraRangeM))summary+=' · Độ sâu '+route.cameraRangeM.toFixed(2).replace('.',',')+' m';
-    }
-    if(route.robotObservationLocation)summary+=' · Robot lúc quan sát (cam)';
-    if(route.destinationCapturedAt)summary+=' · Ghi nhận '+new Date(route.destinationCapturedAt).toLocaleTimeString('vi-VN');
+    if(observation)summary+=' · Robot lúc quan sát (cam)';
+    const captured=estimated?route.estimatedCapturedAt:route.destinationCapturedAt;
+    if(captured&&Number.isFinite(Date.parse(captured)))summary+=' · Ghi nhận '+new Date(captured).toLocaleTimeString('vi-VN');
+    canvas.setAttribute('aria-label',summary);
     $('routeStatus').textContent=summary;
   }
 }
@@ -600,7 +618,8 @@ async function refreshFallAlerts(){
       const time=new Date(incident.occurredAt).toLocaleString('vi-VN');
       const review=incident.status==='IN_PROGRESS'?'Đang xử lý':'Chờ xác minh';
       const open=document.createElement('button');
-      open.textContent=incident.status==='IN_PROGRESS'?'Xem đường đi':'Xem vị trí';
+      const located=Number.isFinite(incident.xM)&&Number.isFinite(incident.yM);
+      open.textContent=incident.status==='IN_PROGRESS'&&located?'Xem đường đi':'Xem vị trí';
       open.onclick=()=>{
         if(reviewPending||connecting)return;
         const selected=fallIncident?.incidentId===incident.incidentId&&fallIncident.rowVersion>incident.rowVersion

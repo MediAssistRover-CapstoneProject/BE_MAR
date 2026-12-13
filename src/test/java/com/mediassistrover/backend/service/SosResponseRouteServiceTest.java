@@ -15,6 +15,57 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class SosResponseRouteServiceTest {
+    @Test void kenEstimateIsVisibleOnPreviewAndRouteButNeverUsedForDirections() {
+        var incidents = mock(EmergencyIncidentRepository.class);
+        var settings = mock(RuntimeSettingService.class);
+        var maps = mock(MapBundleService.class);
+        var service = new SosResponseRouteService(incidents, mock(StaffOperationalScopePolicy.class),
+                settings, mock(RoomRepository.class), mock(EndpointRepository.class), maps);
+        var map = FacilityMap.builder().mapId(UUID.randomUUID()).status(MapStatus.ACTIVE).assetHash("test-hash").build();
+        var robot = Robot.builder().robotId(UUID.randomUUID()).build();
+        var observed = Instant.parse("2026-11-15T15:00:00Z");
+        var evidence = new ObjectMapper().createObjectNode().put("source", "CONTINUOUS_VISION_AI");
+        var viewpoint = evidence.putObject("robot_viewpoint").put("x_m", .15).put("y_m", .10)
+                .put("captured_at", observed.toString()).put("map_asset_hash", map.getAssetHash());
+        var estimate = evidence.putObject("patient_location_estimate").put("basis", "PATIENT_RGBD_ESTIMATE")
+                .put("x_m", .85).put("y_m", .10).put("range_m", .7).put("method", "KEN_BOX_CLUSTER")
+                .put("captured_at", observed.toString()).put("map_id", map.getMapId().toString())
+                .put("map_asset_hash", map.getAssetHash());
+        var detection = DetectionEvent.builder().robot(robot).map(map).detectedAt(observed)
+                .eventType(DetectionEventType.SUSPECTED_FALL).locationBasis(DetectionLocationBasis.UNKNOWN)
+                .eventPayloadJson(evidence).build();
+        var id = UUID.randomUUID();
+        var incident = EmergencyIncident.builder().incidentId(id).incidentType(EmergencyIncident.SUSPECTED_FALL_TYPE)
+                .status(EmergencyIncidentStatus.OPEN).map(map).robot(robot).detectionEvent(detection).build();
+        when(incidents.findById(id)).thenReturn(Optional.of(incident));
+        var preview = service.preview(id, null);
+        assertEquals("KEN_BOX_CLUSTER", preview.estimateMethod());
+        assertEquals(.7, preview.estimatedRangeM());
+        assertEquals(observed, preview.estimatedCapturedAt());
+        assertEquals(85., preview.estimatedPatientLocation().xCm(), 1e-9);
+        assertNull(preview.patientLocation());
+        assertNull(preview.cameraRangeM());
+        incident.setStatus(EmergencyIncidentStatus.IN_PROGRESS);
+        var later = observed.plusSeconds(6);
+        evidence.remove("robot_viewpoint");
+        evidence.putObject("estimate_refinement").put("captured_at", later.toString())
+                .set("robot_viewpoint", viewpoint.put("captured_at", later.toString()));
+        estimate.put("captured_at", later.toString()).put("method", "KEN_JOINT_CLUSTER");
+        var route = service.route(id, null);
+        assertEquals("KEN_JOINT_CLUSTER", route.estimateMethod());
+        assertEquals(later, route.estimatedCapturedAt());
+        assertEquals("UNAVAILABLE", route.status());
+        assertNull(route.patientLocation());
+        assertNull(route.robotApproach());
+        assertNull(route.destination());
+        assertTrue(route.points().isEmpty());
+        estimate.put("captured_at", observed.toString());
+        assertNull(service.route(id, null).estimatedPatientLocation());
+        estimate.put("captured_at", later.toString()).put("map_asset_hash", "different-map");
+        assertNull(service.route(id, null).estimatedPatientLocation());
+        verifyNoInteractions(settings, maps);
+    }
+
     @Test void responseUsesCentimetresAndReportsMissingCoordinates() {
         var incidents = mock(EmergencyIncidentRepository.class);
         var scope = mock(StaffOperationalScopePolicy.class);

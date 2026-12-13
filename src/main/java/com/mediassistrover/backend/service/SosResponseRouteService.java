@@ -41,14 +41,17 @@ public class SosResponseRouteService {
                            String unit, Point origin, Point destination, List<Point> points, Double distanceCm,
                            String destinationBasis, Instant destinationCapturedAt, Point patientLocation,
                            Point robotObservationLocation, Double cameraRangeM, RobotApproach robotApproach,
-                           Point estimatedPatientLocation) { }
+                           Point estimatedPatientLocation, String estimateMethod, Double estimatedRangeM,
+                           Instant estimatedCapturedAt) { }
 
     public record RobotApproach(UUID endpointId, String endpointCode, String endpointName,
                                 Point position, double distanceToPatientCm) { }
 
     private record Destination(SosRouteGrid.Point point, String basis, Instant capturedAt,
                                SosRouteGrid.Point patient, SosRouteGrid.Point observation, Double cameraRangeM,
-                               SosRouteGrid.Point estimatedPatient) { }
+                               Estimate estimate) { }
+
+    private record Estimate(Point position, String method, double rangeM, Instant capturedAt) { }
 
     private record Candidate(Endpoint endpoint, SosRouteGrid.Point point, double metres) {
         RobotApproach proposal() {
@@ -190,6 +193,17 @@ public class SosResponseRouteService {
         if (detection.getLocationBasis() == DetectionLocationBasis.OBJECT) {
             return point == null ? null : patientDestination(point, x, y, detection, map, data.path("patient_location"), viewpoint);
         }
+        Instant reference = detection.getDetectedAt();
+        var refinement = data.path("estimate_refinement");
+        if (!refinement.isMissingNode()) {
+            Instant later = timestamp(refinement);
+            if (detection.getLocationBasis() != DetectionLocationBasis.UNKNOWN
+                    || !"CONTINUOUS_VISION_AI".equals(data.path("source").asText())
+                    || later == null || !later.isAfter(reference)
+                    || later.isAfter(reference.plusSeconds(RobotFallEventService.LOCATION_WINDOW_SECONDS))) return null;
+            reference = later;
+            viewpoint = refinement.path("robot_viewpoint");
+        }
         if (detection.getLocationBasis() == DetectionLocationBasis.ROBOT) {
             if (point == null || !sameCoordinate(viewpoint.path("x_m"), x) || !sameCoordinate(viewpoint.path("y_m"), y))
                 return null;
@@ -197,16 +211,23 @@ public class SosResponseRouteService {
                 || !viewpoint.hasNonNull("map_asset_hash")) {
             return null;
         }
-        Instant captured = capture(viewpoint, detection, map);
+        Instant captured = capture(viewpoint, reference, map);
         var observed = storedPoint(viewpoint);
         if (captured == null || observed == null) return null;
-        JsonNode estimate = data.path("patient_location_estimate");
-        SosRouteGrid.Point estimated = "PATIENT_RGBD_ESTIMATE".equals(estimate.path("basis").asText())
-                && map.getMapId().toString().equals(estimate.path("map_id").asText())
-                && estimate.hasNonNull("map_asset_hash")
-                && detection.getDetectedAt().equals(capture(estimate, detection, map))
-                ? storedPoint(estimate) : null;
-        return new Destination(observed, "ROBOT_VIEWPOINT", captured, null, observed, null, estimated);
+        return new Destination(observed, "ROBOT_VIEWPOINT", captured, null, observed, null,
+                estimate(data.path("patient_location_estimate"), map, reference));
+    }
+
+    private Estimate estimate(JsonNode estimate, FacilityMap map, Instant reference) {
+        if (!"PATIENT_RGBD_ESTIMATE".equals(estimate.path("basis").asText())
+                || !map.getMapId().toString().equals(estimate.path("map_id").asText())
+                || !estimate.hasNonNull("map_asset_hash") || !estimate.path("range_m").isNumber()
+                || !reference.equals(capture(estimate, reference, map))) return null;
+        var point = storedPoint(estimate);
+        double range = estimate.path("range_m").asDouble();
+        if (point == null || !(range >= .20 && range <= 4.)) return null;
+        // Legacy below-floor estimates have no method. They remain display-only.
+        return new Estimate(Point.centimetres(point), estimate.path("method").asText(null), range, reference);
     }
 
     private Destination patientDestination(SosRouteGrid.Point point, BigDecimal x, BigDecimal y,
@@ -231,10 +252,6 @@ public class SosResponseRouteService {
         var observed = capture(viewpoint, reference, map) == null ? null : storedPoint(viewpoint);
         if (!refinement.isMissingNode() && observed == null) return null;
         return new Destination(point, "PATIENT_RGBD", captured, point, observed, range, null);
-    }
-
-    private Instant capture(JsonNode data, DetectionEvent detection, FacilityMap map) {
-        return capture(data, detection.getDetectedAt(), map);
     }
 
     private Instant capture(JsonNode data, Instant reference, FacilityMap map) {
@@ -265,14 +282,15 @@ public class SosResponseRouteService {
     private Response response(String status, String reason, FacilityMap map, Point origin, Point target,
                               List<Point> points, Double distance, String basis, Destination destination,
                               Candidate approach) {
+        var estimate = destination == null ? null : destination.estimate();
         return new Response(status, reason, map == null ? null : map.getMapId(),
                 map == null ? null : map.getAssetHash(), "cm", origin, target, points, distance, basis,
                 destination == null ? null : destination.capturedAt(),
                 destination == null || destination.patient() == null ? null : Point.centimetres(destination.patient()),
                 destination == null || destination.observation() == null ? null : Point.centimetres(destination.observation()),
                 destination == null ? null : destination.cameraRangeM(), approach == null ? null : approach.proposal(),
-                destination == null || destination.estimatedPatient() == null
-                        ? null : Point.centimetres(destination.estimatedPatient()));
+                estimate == null ? null : estimate.position(), estimate == null ? null : estimate.method(),
+                estimate == null ? null : estimate.rangeM(), estimate == null ? null : estimate.capturedAt());
     }
 
     private static SosRouteGrid.Point storedPoint(JsonNode data) {

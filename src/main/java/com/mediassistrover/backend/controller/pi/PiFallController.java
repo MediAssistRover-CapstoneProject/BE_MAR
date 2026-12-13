@@ -24,7 +24,7 @@ public class PiFallController {
     private final RobotFallEventService service;
 
     @PostMapping("/{eventId}/location")
-    @Operation(summary = "Attach the first verified same-track RGB-D position to an active continuous fall incident")
+    @Operation(summary = "Add or improve a same-track Ken estimate or attach the first verified RGB-D fall position")
     public RobotFallEventService.Result location(@PathVariable UUID eventId,
                                                 @Valid @RequestBody RobotFallEventService.LocationUpdate input,
                                                 @AuthenticationPrincipal DevicePrincipal device) {

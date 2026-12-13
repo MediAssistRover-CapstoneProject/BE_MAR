@@ -9,13 +9,15 @@ const source=fs.readFileSync(path.resolve(__dirname,'../../main/resources/static
 const incident={incidentId:'a',robotId:'r',mapId:'m',status:'OPEN',rowVersion:1,xM:null,yM:null};
 const located={...incident,xM:0,yM:-1.2,rowVersion:2};
 function viewer(){
-  const elements={},intervals={},calls=[],labels=[];
+  const elements={},intervals={},calls=[],labels=[],markers=[],strokes=[];
   let closed=0,now=1000;
-  const ctx={clearRect(){},drawImage(){},beginPath(){},arc(){},fill(){},moveTo(){},lineTo(){},stroke(){},
+  const ctx={clearRect(){},drawImage(){markers.length=0;strokes.length=0;},beginPath(){this.shape='path'},
+    arc(){this.shape='circle'},closePath(){this.shape='diamond'},fill(){markers.push([this.shape,this.fillStyle])},
+    moveTo(){},lineTo(){},stroke(){strokes.push(this.strokeStyle)},
     save(){},restore(){},setTransform(){},strokeRect(){},fillRect(){},measureText(s){return {width:s.length*7}},
     fillText(text){labels.push(text)}};
   const el=id=>elements[id]??={value:'',checked:true,clientWidth:640,clientHeight:480,videoWidth:640,videoHeight:480,
-    addEventListener(){},setAttribute(){},getContext:()=>ctx};
+    addEventListener(){},setAttribute(k,v){this[k]=v;},getContext:()=>ctx};
   const env={
     RobotDataCatalog:{create:()=>({})},location:{search:''},URLSearchParams,AbortSignal,TextDecoder,
     performance:{now:()=>now},ResizeObserver:class{observe(){}},setInterval:(fn,ms)=>intervals[ms]=fn,
@@ -31,7 +33,8 @@ function viewer(){
       else value={mapId:'m',mapAssetHash:'hash',robotObservationLocation:{xCm:20,yCm:10},
         status:'PREVIEW',...(env.latest.xM===null?{}:{patientLocation:{xCm:0,yCm:-120},cameraRangeM:.592}),
         ...(url.endsWith('/response-route')&&env.latest.xM!==null?
-          {status:'FOUND',points:[{xCm:0,yCm:0},{xCm:0,yCm:-120}],distanceCm:120,destinationBasis:'PATIENT_RGBD'}:{})};
+          {status:'FOUND',points:[{xCm:0,yCm:0},{xCm:0,yCm:-120}],distanceCm:120,destinationBasis:'PATIENT_RGBD'}:{}),
+        ...env.route};
       return {ok:true,json:async()=>value};
     }
   };
@@ -40,7 +43,7 @@ function viewer(){
     accessToken='offline';room={};lastFrame=performance.now();
     window.api={selectFall,drawResponseRoute,syncFallReview,clearReview,receiveOverlay,drawOverlay};
   })();`),env);
-  return {...env.window.api,el,labels,intervals,calls,env,closed:()=>closed,advance:t=>{now+=t}};
+  return {...env.window.api,el,labels,markers,strokes,intervals,calls,env,closed:()=>closed,advance:t=>{now+=t}};
 }
 
 test('authenticated overlays display range and map quality independently, and expire',()=>{
@@ -63,11 +66,52 @@ test('authenticated overlays display range and map quality independently, and ex
   assert.equal(v.labels.at(-1),'Chưa đo được độ sâu');
   receive(4,{});
   assert.match(v.labels.at(-1),/Ken.*khớp/);
+  for(const [seq,method,joints,title] of [[5,'KEN_JOINT_CLUSTER',[[5,.3,.4]],/Mức 2.*một khớp/],
+      [6,'KEN_BOX_CLUSTER',[],/Mức 3.*khung nhận diện/]]){
+    receive(seq,{joints,depth_m:.71,range_quality:'ESTIMATED',map_quality:'ESTIMATED',estimate_method:method});
+    assert.match(v.labels.at(-3),/Ken.*Nghi nằm trên sàn/);
+    assert.match(v.labels.at(-2),/Độ sâu ước tính 0,71 m · Vị trí ước tính/);
+    assert.match(v.labels.at(-1),title);
+  }
+  receive(7,{depth_m:.74,map_quality:'VERIFIED',range_quality:'MEASURED',estimate_method:'KEN_BOX_CLUSTER'});
+  assert.match(v.labels.at(-1),/Độ sâu 0,74 m · Đã định vị/);
   v.advance(3100);v.drawOverlay();
   assert.match(v.el('overlayStatus').textContent,/Đang chờ/);
 });
 
 for(const status of ['OPEN','ACKNOWLEDGED','IN_PROGRESS']){
+  test(status+' camera only → estimated from depth → verified, with no route to the estimate',async()=>{
+    const v=viewer(),first={...incident,status};
+    v.env.latest=first;v.selectFall(first);await v.drawResponseRoute(first);
+    assert.deepEqual(v.markers,[['circle','#d87800']]);
+    const stamp='2026-12-13T12:42:33Z';
+    v.env.route={estimatedPatientLocation:{xCm:0,yCm:-78},estimatedCapturedAt:stamp,estimatedRangeM:.785,
+      estimateMethod:'KEN_BOX_CLUSTER',status:'UNAVAILABLE',reason:'PATIENT_LOCATION_UNAVAILABLE'};
+    v.env.latest={...first,rowVersion:2};
+    await v.syncFallReview(v.env.latest);
+    assert.deepEqual(v.markers,[['circle','#d87800'],['diamond','#7c3aed']]);
+    assert.match(v.el('routeStatus').textContent,/Ken ước tính .*hình thoi tím.*Mức 3.*khung nhận diện.*0,79 m/);
+    assert.equal(v.el('responseMap')['aria-label'],v.el('routeStatus').textContent);
+    assert.ok(v.el('routeStatus').textContent.endsWith(new Date(stamp).toLocaleTimeString('vi-VN')));
+    assert.equal(v.el('showResponseRoute').hidden,true);
+    // Even an inconsistent upstream FOUND cannot draw a route to an estimate.
+    v.env.route={...v.env.route,estimateMethod:'KEN_JOINT_CLUSTER',estimatedRangeM:.712,status:'FOUND',
+      destinationBasis:'PATIENT_RGBD',points:[{xCm:0,yCm:0},{xCm:0,yCm:-78}]};
+    v.env.latest={...first,rowVersion:3};
+    await v.syncFallReview(v.env.latest);
+    assert.match(v.el('routeStatus').textContent,/Mức 2.*một khớp.*0,71 m/);
+    assert.doesNotMatch(v.el('routeStatus').textContent,/Phòng SOS|người \(đỏ\)/);
+    assert.ok(!v.strokes.includes('#065fd4'));
+    // Keep stale estimate fields to ensure verified patient locations win.
+    v.env.route={estimatedPatientLocation:v.env.route.estimatedPatientLocation,estimateMethod:'KEN_BOX_CLUSTER',estimatedRangeM:.777};
+    v.env.latest={...located,status,rowVersion:4};
+    await v.syncFallReview(v.env.latest);
+    assert.deepEqual(v.markers,[['circle','#d87800'],['circle','#af1717']]);
+    assert.equal(v.strokes.includes('#065fd4'),status==='IN_PROGRESS');
+    assert.equal(v.el('showResponseRoute').hidden,status!=='IN_PROGRESS');
+    assert.doesNotMatch(v.el('routeStatus').textContent,/ước tính|tím|0,78 m/);
+    assert.equal(v.calls.filter(url=>url.endsWith('/image.png')).length,1);
+  });
   test(status+' updates the selected incident after a depth fix, reusing one verified image',async()=>{
     const v=viewer();
     const first={...incident,status},fixed={...located,status};
@@ -91,6 +135,19 @@ for(const status of ['OPEN','ACKNOWLEDGED','IN_PROGRESS']){
     assert.equal(v.closed(),1);
   });
 }
+
+test('legacy estimate and malformed coordinates never create a verified destination',async()=>{
+  const v=viewer();
+  v.env.latest=incident;v.env.route={estimatedPatientLocation:{xCm:-5,yCm:10},patientLocation:{xCm:null,yCm:10}};
+  v.selectFall(incident);await v.drawResponseRoute(incident);
+  assert.deepEqual(v.markers,[['circle','#d87800'],['diamond','#7c3aed']]);
+  assert.match(v.el('routeStatus').textContent,/Vị trí ước tính/);
+  assert.doesNotMatch(v.el('routeStatus').textContent,/Mức|Ken|người \(đỏ\)/);
+  v.env.route={estimatedPatientLocation:{xCm:55,yCm:undefined}};
+  await v.syncFallReview({...incident,rowVersion:2});
+  assert.deepEqual(v.markers,[['circle','#d87800']]);
+  assert.match(v.el('routeStatus').textContent,/Chưa xác định/);
+});
 
 test('late responses cannot revive a dismissed review, and rapid checks are bounded',async()=>{
   const v=viewer();v.env.latest=incident;v.selectFall(incident);await v.drawResponseRoute(incident);

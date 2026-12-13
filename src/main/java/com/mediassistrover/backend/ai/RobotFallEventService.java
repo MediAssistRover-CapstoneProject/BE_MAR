@@ -32,12 +32,22 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class RobotFallEventService {
     public static final long LOCATION_WINDOW_SECONDS = 12;
+    private static final String KEN_MODEL = "yolov8n-pose-ken-fall-v2";
+    public enum EstimateMethod { KEN_JOINT_CLUSTER, KEN_BOX_CLUSTER }
 
     public record Request(@NotNull UUID eventId, @NotNull UUID monitoringSessionId, @NotNull Instant detectedAt,
                           @NotNull @DecimalMin("0") @DecimalMax("1") BigDecimal confidence,
                           @NotBlank @Size(max = 100) String algorithm, @NotNull DetectionKind detectionKind,
                           PatientLocation patientLocation, boolean visualReview, UUID observationId,
-                          PatientLocation patientLocationEstimate, @PositiveOrZero Long trackId, UUID trackingRevision) {
+                          PatientLocation patientLocationEstimate, @PositiveOrZero Long trackId, UUID trackingRevision,
+                          EstimateMethod estimateMethod) {
+        public Request(UUID eventId, UUID monitoringSessionId, Instant detectedAt, BigDecimal confidence,
+                       String algorithm, DetectionKind detectionKind, PatientLocation patientLocation,
+                       boolean visualReview, UUID observationId, PatientLocation patientLocationEstimate,
+                       Long trackId, UUID trackingRevision) {
+            this(eventId, monitoringSessionId, detectedAt, confidence, algorithm, detectionKind, patientLocation,
+                    visualReview, observationId, patientLocationEstimate, trackId, trackingRevision, null);
+        }
         public Request(UUID eventId, UUID monitoringSessionId, Instant detectedAt, BigDecimal confidence,
                        String algorithm, DetectionKind detectionKind, PatientLocation patientLocation,
                        boolean visualReview, UUID observationId, PatientLocation patientLocationEstimate) {
@@ -60,10 +70,16 @@ public class RobotFallEventService {
         }
     }
     public record LocationUpdate(@NotNull UUID monitoringSessionId, @NotNull @PositiveOrZero Long trackId,
-                                 @NotNull UUID trackingRevision, @NotNull PatientLocation patientLocation) { }
-    public record Result(UUID detectionEventId, UUID incidentId, boolean duplicate, boolean locationPending) {
+                                 @NotNull UUID trackingRevision, PatientLocation patientLocation,
+                                 PatientLocation patientLocationEstimate, EstimateMethod estimateMethod) {
+        public LocationUpdate(UUID monitoringSessionId, Long trackId, UUID trackingRevision, PatientLocation patientLocation) {
+            this(monitoringSessionId, trackId, trackingRevision, patientLocation, null, null);
+        }
+    }
+    public record Result(UUID detectionEventId, UUID incidentId, boolean duplicate, boolean locationPending,
+                         EstimateMethod estimateMethod) {
         public Result(UUID event, UUID incident, boolean duplicate) {
-            this(event, incident, duplicate, false);
+            this(event, incident, duplicate, false, null);
         }
     }
     private final DeviceResourceScopePolicy scope;
@@ -117,11 +133,13 @@ public class RobotFallEventService {
         if (request.patientLocation() != null) payload.set("patient_location_candidate", PatrolFallEventService.patientPayload(request.patientLocation(), wire));
         if (request.patientLocationEstimate() != null)
             payload.set("patient_location_estimate_candidate", PatrolFallEventService.patientPayload(request.patientLocationEstimate(), wire));
+        if (request.estimateMethod() != null) payload.put("estimate_method_candidate", request.estimateMethod().name());
         var replay = receipts.duplicateContinuousFall(request.eventId(), robot, payload);
         if (replay.isPresent()) {
             var value = replay.get();
             return new Result(UUID.fromString(value.path("detection_event_id").asText()),
-                    UUID.fromString(value.path("incident_id").asText()), true, value.path("location_pending").asBoolean());
+                    UUID.fromString(value.path("incident_id").asText()), true, value.path("location_pending").asBoolean(),
+                    value.hasNonNull("estimate_method") ? EstimateMethod.valueOf(value.path("estimate_method").asText()) : null);
         }
         var now = Instant.now(clock);
         if (request.detectedAt().isBefore(now.minusSeconds(15)) || request.detectedAt().isAfter(now.plusSeconds(2)))
@@ -145,7 +163,12 @@ public class RobotFallEventService {
                 if (request.patientLocation() != null)
                     patient = PatrolFallEventService.verifiedPatientLocation(request.detectedAt(), request.patientLocation(),
                             session, map, viewpoint);
-                if (allowCameraReview && patient == null && belowFloorEstimate(request.patientLocationEstimate()))
+                // Optional estimate failures cannot suppress an otherwise valid visual SOS.
+                boolean estimateAllowed = request.estimateMethod() == null
+                        ? allowCameraReview && belowFloorEstimate(request.patientLocationEstimate())
+                        : request.trackId() != null && request.patientLocation() == null
+                          && kenEstimate(request.algorithm(), request.patientLocationEstimate());
+                if (patient == null && estimateAllowed)
                     estimate = PatrolFallEventService.verifiedPatientLocation(request.detectedAt(), request.patientLocationEstimate(),
                             session, map, viewpoint);
             } catch (BusinessRuleException unavailable) {
@@ -180,7 +203,8 @@ public class RobotFallEventService {
                     .put("initialization_revision", session.getInitializationRevision())
                     .put("map_asset_hash", session.getMapAssetHash());
         }
-        data.remove(List.of("patient_location_candidate", "patient_location_estimate_candidate"));
+        data.remove(List.of("patient_location_candidate", "patient_location_estimate_candidate", "estimate_method_candidate"));
+        if (request.estimateMethod() != null && !data.has("location_context")) estimate = null;
         if (personOnFloor) data.put("floor_evidence", cameraOnly ? "CAMERA_ONLY" : "RGBD_VERIFIED");
         data.put("patient_location_status", patient != null ? "AVAILABLE"
                 : estimate != null ? "ESTIMATED" : request.patientLocation() == null ? "UNAVAILABLE" : "REJECTED");
@@ -192,12 +216,7 @@ public class RobotFallEventService {
             y = patient.yM().setScale(4, RoundingMode.HALF_UP);
             writePosition(data, patient, x, y);
         }
-        if (estimate != null) {
-            data.putObject("patient_location_estimate").put("basis", "PATIENT_RGBD_ESTIMATE")
-                    .put("x_m", estimate.xM()).put("y_m", estimate.yM()).put("range_m", estimate.rangeM())
-                    .put("captured_at", estimate.capturedAt().toString()).put("map_id", map.getMapId().toString())
-                    .put("map_asset_hash", estimate.mapAssetHash()).put("floor_height_m", estimate.floorHeightM());
-        }
+        if (estimate != null) writeEstimate(data, estimate, request.estimateMethod());
         var basis = patient == null ? DetectionLocationBasis.UNKNOWN : DetectionLocationBasis.OBJECT;
         data.put("location_basis", basis.name());
         var detection = detections.saveAndFlush(DetectionEvent.builder().detectionEventId(request.eventId())
@@ -216,7 +235,7 @@ public class RobotFallEventService {
         // The submitted pose can race the last navigation heartbeat. Acknowledge
         // the alert immediately and tell this track if a subsequent fix is useful.
         var result = new Result(request.eventId(), incident.incident().getIncidentId(), false,
-                patient == null && data.has("location_context"));
+                patient == null && data.has("location_context"), estimate == null ? null : request.estimateMethod());
         remember(request, robot, payload, result);
         if(request.observationId()!=null)observations.incidentCommitted(request.observationId(),robot.getRobotId(),request.monitoringSessionId(),request.detectedAt(),incident.incident());
         return result;
@@ -233,7 +252,24 @@ public class RobotFallEventService {
         if (patient.floorHeightM() != null) position.put("floor_height_m", patient.floorHeightM());
     }
 
-    /** One-shot enrichment. The original event, its receipt, alert, and incident lifecycle stay intact. */
+    private static boolean kenEstimate(String model, PatientLocation estimate) {
+        if (!(KEN_MODEL.equals(model) || (KEN_MODEL + "-base-fallback").equals(model))
+                || estimate == null || estimate.floorHeightM() == null || estimate.rangeM() == null) return false;
+        double height = estimate.floorHeightM().doubleValue();
+        return height >= -.06 && height <= .12 && estimate.rangeM().doubleValue() <= 4.;
+    }
+
+    private static void writeEstimate(ObjectNode data, PatientLocation estimate, EstimateMethod method) {
+        var position = data.putObject("patient_location_estimate").put("basis", "PATIENT_RGBD_ESTIMATE")
+                .put("x_m", estimate.xM()).put("y_m", estimate.yM()).put("range_m", estimate.rangeM())
+                .put("captured_at", estimate.capturedAt().toString()).put("map_id", estimate.mapId().toString())
+                .put("map_asset_hash", estimate.mapAssetHash()).put("floor_height_m", estimate.floorHeightM());
+        if (method != null) position.put("method", method.name()).put("depth_skew_ms", estimate.depthSkewMs())
+                .put("navigation_session_id", estimate.navigationSessionId().toString())
+                .put("initialization_revision", estimate.initializationRevision());
+    }
+
+    /** Only upgrade evidence on the same incident. Estimates never populate routing coordinates. */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result updateLocation(UUID eventId, LocationUpdate input, DevicePrincipal device) {
         var robot = lockRobot(device);
@@ -250,11 +286,19 @@ public class RobotFallEventService {
                 || input.trackId() != original.path("track_id").asLong(-1))
             throw new AccessDeniedException("Location does not belong to this fall track");
 
-        var candidate = input.patientLocation();
+        boolean estimated = input.estimateMethod() != null;
+        if (estimated != (input.patientLocationEstimate() != null) || estimated == (input.patientLocation() != null))
+            throw new BusinessRuleException("Submit one verified location or one estimate with its method");
+        var candidate = estimated ? input.patientLocationEstimate() : input.patientLocation();
         var captured = candidate.capturedAt();
-        String hash = wire.canonicalHash(PatrolFallEventService.patientPayload(candidate, wire));
-        if (hash.equals(original.path("location_refinement").path("payload_hash").asText()))
-            return new Result(eventId, incident.getIncidentId(), true);
+        var payload = PatrolFallEventService.patientPayload(candidate, wire);
+        if (estimated) payload.put("estimateMethod", input.estimateMethod().name());
+        String hash = wire.canonicalHash(payload);
+        String record = estimated ? "estimate_refinement" : "location_refinement";
+        if (hash.equals(original.path(record).path("payload_hash").asText())) {
+            boolean pending = estimated && !original.has("patient_location");
+            return new Result(eventId, incident.getIncidentId(), true, pending, pending ? input.estimateMethod() : null);
+        }
         if (incident.getArchivedAt() != null || incident.getClosedAt() != null || incident.getResolvedAt() != null
                 || !List.of(EmergencyIncidentStatus.OPEN, EmergencyIncidentStatus.ACKNOWLEDGED,
                             EmergencyIncidentStatus.IN_PROGRESS).contains(incident.getStatus()))
@@ -272,10 +316,10 @@ public class RobotFallEventService {
         var map = robot.getCurrentMap();
         var session = sessions.findById(robot.getRobotId()).orElse(null);
         var context = original.path("location_context");
-        if (map == null || map.getStatus() != MapStatus.ACTIVE || incident.getMap() == null
+        if (map == null || map.getStatus() != MapStatus.ACTIVE || incident.getMap() == null || detection.getMap() == null
                 || !map.getMapId().equals(incident.getMap().getMapId())
                 || !map.getMapId().equals(detection.getMap().getMapId())
-                || session == null || !session.open(now) || !map.getMapId().equals(session.getMap().getMapId())
+                || session == null || !session.open(now) || session.getMap() == null || !map.getMapId().equals(session.getMap().getMapId())
                 || !session.getSessionId().toString().equals(context.path("navigation_session_id").asText())
                 || session.getInitializationRevision() != context.path("initialization_revision").asLong(-1)
                 || !context.path("map_asset_hash").asText().equals(map.getAssetHash()))
@@ -284,14 +328,33 @@ public class RobotFallEventService {
         var viewpoint = locationEvidence.viewpoint(session, captured);
         var patient = PatrolFallEventService.verifiedPatientLocation(captured, candidate, session, map, viewpoint);
         PatrolFallEventService.requireFloorEvidence(DetectionKind.PERSON_ON_FLOOR, patient);
-        var x = patient.xM().setScale(4, RoundingMode.HALF_UP);
-        var y = patient.yM().setScale(4, RoundingMode.HALF_UP);
+        var existing = original.path("patient_location_estimate");
+        if (estimated) {
+            if (!kenEstimate(detection.getModelVersion(), patient))
+                throw new BusinessRuleException("Invalid Ken depth estimate");
+            if (!existing.isMissingNode() && (input.estimateMethod() != EstimateMethod.KEN_JOINT_CLUSTER
+                    || !EstimateMethod.KEN_BOX_CLUSTER.name().equals(existing.path("method").asText())))
+                throw new ConflictException("Incident already has an estimate of equal or higher quality");
+        }
+        if (existing.hasNonNull("captured_at") && !captured.isAfter(Instant.parse(existing.path("captured_at").asText())))
+            throw new BusinessRuleException("Fall evidence must be newer than the previous estimate");
         var data = original.deepCopy();
-        var refinement = data.putObject("location_refinement").put("payload_hash", hash)
+        var refinement = data.putObject(record).put("payload_hash", hash)
                 .put("received_at", now.toString()).put("captured_at", captured.toString())
                 .put("original_status", original.path("patient_location_status").asText());
         refinement.putObject("robot_viewpoint").put("x_m", viewpoint.x()).put("y_m", viewpoint.y())
                 .put("captured_at", viewpoint.capturedAt().toString()).put("map_asset_hash", session.getMapAssetHash());
+        if (estimated) {
+            writeEstimate(data, patient, input.estimateMethod());
+            data.put("patient_location_status", "ESTIMATED");
+            detection.setEventPayloadJson(data);
+            // No incident fields change on an estimate. Refresh the staff poller's version
+            // in this transaction, under the same incident row lock, exactly once.
+            incidents.advanceLocationVersion(incident.getIncidentId());
+            return new Result(eventId, incident.getIncidentId(), false, true, input.estimateMethod());
+        }
+        var x = patient.xM().setScale(4, RoundingMode.HALF_UP);
+        var y = patient.yM().setScale(4, RoundingMode.HALF_UP);
         writePosition(data, patient, x, y);
         data.put("location_basis", DetectionLocationBasis.OBJECT.name()).put("patient_location_status", "AVAILABLE");
         detection.setEventPayloadJson(data);
@@ -325,10 +388,12 @@ public class RobotFallEventService {
     }
 
     private void remember(Request request, Robot robot, ObjectNode payload, Result result) {
-        receipts.recordContinuousFall(request.eventId(), robot, payload, wire.object().put("transport", "HTTPS")
+        var receipt = wire.object().put("transport", "HTTPS")
                 .put("detection_event_id", result.detectionEventId().toString())
                 .put("incident_id", result.incidentId().toString())
-                .put("location_pending", result.locationPending()));
+                .put("location_pending", result.locationPending());
+        if (result.estimateMethod() != null) receipt.put("estimate_method", result.estimateMethod().name());
+        receipts.recordContinuousFall(request.eventId(), robot, payload, receipt);
     }
 
     private static boolean continuousCapable(RobotMqttSession link) {
