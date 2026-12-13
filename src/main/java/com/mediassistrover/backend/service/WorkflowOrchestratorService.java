@@ -165,6 +165,30 @@ public class WorkflowOrchestratorService {
         else if (Set.of(JobStepStatus.SUCCEEDED,JobStepStatus.FAILED,JobStepStatus.TIMED_OUT).contains(selected.getStatus())
                 || selected.getStatus()==JobStepStatus.CANCELLED && "STEP_TIMEOUT".equals(selected.getInterruptionReason())) {
             StepTransition route=transitions.resolve(selected);
+            if (PatrolDeferredCheckpoint.enabled(job)) {
+                if (route.getToStep()!=null && route.getToStep().getStepCode().startsWith("DEFER_")) {
+                    if (!mqttControl.confirmedPatrolStop(job,selected)) {
+                        job.setErrorCode("PATROL_STOP_UNCONFIRMED");
+                        finish(job,TerminalStatus.RECOVERY_REQUIRED);return;
+                    }
+                    if (patrolHeld(job)) return;
+                    if (!PatrolDeferredCheckpoint.canDefer(job,selected,route.getToStep().getStepCode())) {
+                        finish(job,TerminalStatus.FAILED);return;
+                    }
+                }
+                if (selected.getStepCodeSnapshot().startsWith("DEFER_") && selected.getStatus()==JobStepStatus.SUCCEEDED) {
+                    String source="MOVE_"+selected.getStepCodeSnapshot().substring("DEFER_".length());
+                    if (route.getTerminalStatus()==TerminalStatus.FAILED) {
+                        job.setErrorCode("PATH_UNAVAILABLE");
+                        job.setFailureReason("Step "+source+" failed: no remaining checkpoint before retry");
+                    } else event(job,selected,"BE_PATROL_CHECKPOINT_DEFERRED",json.createObjectNode()
+                            .put("round",job.getPatrolRound()).put("step",source).put("reason","PATH_UNAVAILABLE"));
+                }
+                if (route.getTerminalStatus()==TerminalStatus.SUCCEEDED && !PatrolDeferredCheckpoint.allRevisited(job,visits)) {
+                    job.setErrorCode("PATROL_CHECKPOINT_NOT_REACHED");
+                    finish(job,TerminalStatus.FAILED);return;
+                }
+            }
             if (route.getToStep()==null) {
                 if(route.getTerminalStatus()==TerminalStatus.SUCCEEDED && suspension.isPatrol(job)
                         && (job.getPatrolRepeatCount()==0 || job.getPatrolRound()<job.getPatrolRepeatCount())) {
@@ -227,7 +251,12 @@ public class WorkflowOrchestratorService {
         updates.publishEvent(new RuntimeChanged(jobId));
     }
 
+    private boolean patrolHeld(Job job) {
+        return suspension.hasHolds(job) || arbitration.patrolPublicationBlocked(job);
+    }
+
     private void dispatchPi(Job job,JobStep step,Instant now) {
+        if (PatrolDeferredCheckpoint.enabled(job) && patrolHeld(job)) return;
         if (DeliverySosHandoverService.MOVE.equals(step.getStepCodeSnapshot())) {
             if (arbitration.robotEventHeld(job.getRobot().getRobotId())) return;
             if (mqttDispatch.waitingForSosReturnPose(step)) {
@@ -321,7 +350,10 @@ public class WorkflowOrchestratorService {
             if (selected.isEmpty()) task.setStatus(JobTaskStatus.NOT_VISITED);
             else if (terminal!=TerminalStatus.RECOVERY_REQUIRED) {
                 var executed=selected.stream().filter(s->!JobSuspensionService.suspendedExecution(s)).toList();
-                boolean succeeded=!executed.isEmpty() && executed.stream().allMatch(s->s.getStatus()==JobStepStatus.SUCCEEDED);
+                // Every completed V6 round passed allRevisited. Keep the original failed MOVE in the audit.
+                boolean retried=terminal==TerminalStatus.SUCCEEDED && PatrolDeferredCheckpoint.enabled(job);
+                boolean succeeded=!executed.isEmpty() && executed.stream().allMatch(s->s.getStatus()==JobStepStatus.SUCCEEDED
+                        || retried && PatrolDeferredCheckpoint.blocked(s));
                 task.setStatus(succeeded?JobTaskStatus.SUCCEEDED:terminal==TerminalStatus.CANCELLED?JobTaskStatus.CANCELLED:JobTaskStatus.FAILED);
                 task.setEndedAt(now);
             }

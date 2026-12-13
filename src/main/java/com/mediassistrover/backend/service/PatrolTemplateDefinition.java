@@ -13,10 +13,13 @@ import java.util.List;
 /** A bounded, route-independent patrol round. All destination authority comes from frozen Job inputs. */
 final class PatrolTemplateDefinition {
     static final int VERSION = 5;
+    // V5 remains the default for saved routes and callers that do not opt in.
+    static final int DEFERRED_VERSION = 6;
     static final int MIN_CHECKPOINTS = 3;
     static final int MAX_CHECKPOINTS = 11;
     static final String V4_CODE = "WF_PATROL_TEMPLATE_V4";
     static final String CODE = "WF_PATROL_TEMPLATE_V5";
+    static final String V6_CODE = "WF_PATROL_TEMPLATE_V6";
     static final String SHORT_OBSERVATION_CAPABILITY = "patrol-fall-short-v1";
     static final String CONTINUOUS_FALL_CAPABILITY = "continuous-fall-v1";
     private PatrolTemplateDefinition() { }
@@ -26,6 +29,7 @@ final class PatrolTemplateDefinition {
         return switch (version) {
             case 4 -> V4_CODE;
             case 5 -> CODE;
+            case 6 -> V6_CODE;
             default -> "WF_PATROL_TEMPLATE_V" + version + "_" + count;
         };
     }
@@ -40,10 +44,11 @@ final class PatrolTemplateDefinition {
 
     static GraphCreateRequest graph(ObjectMapper json, int count, String code, int version) {
         requireCount(count);
-        if (version < 1 || version > VERSION || version >= 4 && count != MAX_CHECKPOINTS)
+        if (version < 1 || version > DEFERRED_VERSION || version >= 4 && count != MAX_CHECKPOINTS)
             throw new BusinessRuleException("Unsupported patrol template version or checkpoint limit");
         boolean dynamic = version >= 4;
         boolean observeAtCheckpoint = version < 5;
+        boolean deferBlocked = version == DEFERRED_VERSION;
         List<GraphStepRequest> actions = new ArrayList<>();
         List<GraphTransitionRequest> routes = new ArrayList<>();
         for (int index = 0; index < count; index++) {
@@ -53,6 +58,7 @@ final class PatrolTemplateDefinition {
             String sense = "SENSE_" + number;
             String path = "/inputs/checkpoints/" + index;
             String next = number == count ? null : checkpointEntry(number + 1, dynamic);
+            if (deferBlocked && next == null) next = "DUE_" + (count - 1);
             String afterArrival = observeAtCheckpoint ? sense : next;
             if (!branch.equals(choose)) {
                 var present = json.createObjectNode();
@@ -60,7 +66,8 @@ final class PatrolTemplateDefinition {
                 add(json, actions, StepType.CHECK_CONDITION, branch, 30, present, json.createObjectNode());
                 var hasCheckpoint = json.createObjectNode().put("path", "/result/value").put("operator", "EQ").put("value", true);
                 routes.add(new GraphTransitionRequest(branch, choose, TransitionOutcome.SUCCESS, hasCheckpoint, 1, false, null));
-                routes.add(new GraphTransitionRequest(branch, null, TransitionOutcome.SUCCESS, null, 2, true, TerminalStatus.SUCCEEDED));
+                routes.add(new GraphTransitionRequest(branch, deferBlocked ? "DUE_" + (number - 2) : null,
+                        TransitionOutcome.SUCCESS, null, 2, true, deferBlocked ? null : TerminalStatus.SUCCEEDED));
                 failures(routes, branch);
             }
             var condition = json.createObjectNode();
@@ -77,7 +84,21 @@ final class PatrolTemplateDefinition {
             directInputs.set("max_speed_mps", ref(json, "/inputs/max_speed_mps"));
             int moveTimeout=version>=3 ? 120 : 60;
             add(json, actions, StepType.MOVE, direct, moveTimeout, json.createObjectNode().put("mode", "PATROL"), directInputs);
-            success(routes, direct, afterArrival); failures(routes, direct);
+            success(routes, direct, afterArrival);
+            if (deferBlocked && number < count) {
+                // A DEFER result exists only for this checkpoint and this round. A blocked
+                // final destination has no intervening work and must not immediately loop.
+                String marker = "DEFER_" + number;
+                routes.add(new GraphTransitionRequest(direct, null, TransitionOutcome.FAILURE,
+                        json.createObjectNode().put("path", "/error/errorCode").put("operator", "NE").put("value", "PATH_UNAVAILABLE"),
+                        1, false, TerminalStatus.FAILED));
+                routes.add(new GraphTransitionRequest(direct, marker, TransitionOutcome.FAILURE,
+                        json.createObjectNode().put("path", "/error/physicalStopConfirmed").put("operator", "EQ").put("value", true),
+                        2, false, null));
+                routes.add(new GraphTransitionRequest(direct, null, TransitionOutcome.FAILURE, null, 3, true, TerminalStatus.RECOVERY_REQUIRED));
+                routes.add(new GraphTransitionRequest(direct, null, TransitionOutcome.TIMEOUT, null, 1, true, TerminalStatus.FAILED));
+                check(json, actions, routes, marker, "/inputs/checkpoints/" + number, next, null, TerminalStatus.FAILED);
+            } else failures(routes, direct);
             EndpointGroupWorkflowSupport.append(json, actions, routes, "PATROL", group,
                     ref(json, path + "/endpoint_group_id"), ref(json, "/inputs/map_id"), "PATROL", .25,
                     moveTimeout, 2, afterArrival, TerminalStatus.FAILED, version>=2,
@@ -101,6 +122,20 @@ final class PatrolTemplateDefinition {
                 success(routes, sense, next); failures(routes, sense);
             }
         }
+        // Only traverse the slots preceding the final destination. The same-round
+        // /outputs scope prevents pending retries leaking into a subsequent round.
+        if (deferBlocked) for (int number = count - 1; number >= 1; number--) {
+            String next = number == 1 ? null : "DUE_" + (number - 1);
+            String retry = "MOVE_" + number + "_RETRY";
+            check(json, actions, routes, "DUE_" + number, "/outputs/DEFER_" + number + "/value",
+                    retry, next, next == null ? TerminalStatus.SUCCEEDED : null);
+            String direct = "MOVE_" + number;
+            var original = actions.stream().filter(action -> direct.equals(action.stepCode())).findFirst().orElseThrow();
+            add(json, actions, StepType.MOVE, retry, original.timeoutSec(), original.paramsJson().deepCopy(),
+                    original.inputMappingJson().deepCopy());
+            success(routes, retry, next);
+            failures(routes, retry);
+        }
         var schema = json.createObjectNode().put("type", "object").put("additionalProperties", false);
         schema.putArray("required").add("map_id").add("checkpoints");
         var properties = schema.putObject("properties");
@@ -121,7 +156,8 @@ final class PatrolTemplateDefinition {
         var defaults = json.createObjectNode().put("patrol_repeat_count", 1).put("max_speed_mps", .25);
         int duration = actions.stream().mapToInt(action -> action.timeoutSec() * action.maxVisits()).sum() + 300;
         var workflow = new WorkflowUpsertRequest(code, 1, dynamic ? "Tuần tra linh hoạt" : "Tuần tra " + count + " điểm", "PATROL",
-                !observeAtCheckpoint ? "Patrol with 3..11 destinations and continuous fall monitoring"
+                deferBlocked ? "Continuous patrol with one round-end retry for blocked direct checkpoints"
+                        : !observeAtCheckpoint ? "Patrol with 3..11 destinations and continuous fall monitoring"
                         : dynamic ? "Patrol with 3..11 destinations selected per job or schedule and 1.5-second checkpoint observation"
                         : "Reusable patrol with destinations selected per job or schedule and a 3-second checkpoint observation",
                 schema, ui, defaults, json.createObjectNode(), json.createArrayNode(), duration,
@@ -132,6 +168,19 @@ final class PatrolTemplateDefinition {
 
     private static String checkpointEntry(int number, boolean dynamic) {
         return dynamic && number > MIN_CHECKPOINTS ? "HAS_CHECKPOINT_" + number : "CHECKPOINT_" + number;
+    }
+
+    private static void check(ObjectMapper json, List<GraphStepRequest> actions, List<GraphTransitionRequest> routes,
+                              String code, String path, String onTrue, String onFalse, TerminalStatus terminal) {
+        var params = json.createObjectNode();
+        var expression = params.putObject("expression").put("path", path);
+        if (path.startsWith("/outputs/")) expression.put("operator", "EQ").put("value", true);
+        else expression.put("operator", "EXISTS");
+        add(json, actions, StepType.CHECK_CONDITION, code, 30, params, json.createObjectNode());
+        routes.add(new GraphTransitionRequest(code, onTrue, TransitionOutcome.SUCCESS,
+                json.createObjectNode().put("path", "/result/value").put("operator", "EQ").put("value", true), 1, false, null));
+        routes.add(new GraphTransitionRequest(code, onFalse, TransitionOutcome.SUCCESS, null, 2, true, terminal));
+        failures(routes, code);
     }
 
     private static ObjectNode ref(ObjectMapper json, String path) { return EndpointGroupWorkflowSupport.reference(json, path); }

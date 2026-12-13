@@ -34,6 +34,17 @@ public class MqttOperationControlService {
     private final JobRepository jobs;
     private final DeliveryReleasePolicy deliveryRelease;
     private static final Set<JobStepStatus> TERMINAL=EnumSet.of(JobStepStatus.SUCCEEDED,JobStepStatus.FAILED,JobStepStatus.TIMED_OUT,JobStepStatus.CANCELLED);
+    /** Never infer a stop from a PATH_UNAVAILABLE error, or from absence of an outbox row. */
+    public boolean confirmedPatrolStop(Job job, JobStep step) {
+        if (job.getRobot()==null || step.getOperationKey()==null || step.getJobStepId()==null) return false;
+        var command=commands.findByJobStepId(step.getJobStepId()).orElse(null);
+        return command!=null && command.getSendAttempts()>0 && "COMPLETED".equals(command.getState())
+                && Boolean.TRUE.equals(command.getPhysicalStopConfirmed()) && command.getInterruptionReason()==null
+                && step.getOperationKey().equals(command.getOperationKey())
+                && job.getJobId().equals(command.getJobId()) && job.getRobot().getRobotId().equals(command.getRobotId())
+                && !commands.existsUnreconciledByJobId(job.getJobId());
+    }
+
     public boolean hasUnresolvedPiWork(List<JobStep> visits) {
         for(JobStep step:visits)if(!executionPolicy.isServer(step,step.getResolvedInputsJson())) {
             var command=commands.findByJobStepId(step.getJobStepId()).orElse(null);

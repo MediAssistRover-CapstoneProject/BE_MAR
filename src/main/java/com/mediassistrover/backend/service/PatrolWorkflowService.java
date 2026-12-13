@@ -98,25 +98,28 @@ public class PatrolWorkflowService {
 
     public record Result(UUID workflowId, UUID mapId, int checkpointCount) { }
 
-    public record PrepareTemplate(@Min(3) @Max(11) int checkpointCount) { }
-    public record TemplateResult(UUID workflowId, int checkpointCount, boolean available) {
-        public String getWorkflowCode() { return PatrolTemplateDefinition.CODE; }
+    public record PrepareTemplate(@Min(3) @Max(11) int checkpointCount, @Min(5) @Max(6) Integer templateVersion) {
+        public PrepareTemplate(int checkpointCount) { this(checkpointCount, null); }
+    }
+    public record TemplateResult(UUID workflowId, int checkpointCount, boolean available, String workflowCode) {
+        public String getWorkflowCode() { return workflowCode; }
     }
 
     @Transactional(readOnly = true)
     public List<TemplateResult> templates(AccountPrincipal actor) {
         requireAdmin(actor);
-        var existing = publishedDynamicTemplate();
+        var existing = publishedDynamicTemplate(PatrolTemplateDefinition.CODE);
         List<TemplateResult> result = new ArrayList<>();
         for (int count = PatrolTemplateDefinition.MIN_CHECKPOINTS; count <= PatrolTemplateDefinition.MAX_CHECKPOINTS; count++) {
-            result.add(new TemplateResult(existing == null ? null : existing.getWorkflowId(), count, existing != null));
+            result.add(new TemplateResult(existing == null ? null : existing.getWorkflowId(), count, existing != null,
+                    PatrolTemplateDefinition.CODE));
         }
         return result;
     }
 
-    private Workflow publishedDynamicTemplate() {
+    private Workflow publishedDynamicTemplate(String code) {
         return definitions.findFirstByWorkflowCodeIgnoreCaseAndStatusAndAcceptsNewJobsTrueOrderByVersionNoDesc(
-                PatrolTemplateDefinition.CODE, WorkflowStatus.PUBLISHED).orElse(null);
+                code, WorkflowStatus.PUBLISHED).orElse(null);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -125,19 +128,23 @@ public class PatrolWorkflowService {
         PatrolTemplateDefinition.requireCount(request.checkpointCount());
         // The runtime policy row serializes concurrent preparation before checking the unique code/version.
         rollout.lockForWorkflowMaintenance();
-        return new TemplateResult(prepareLockedTemplate(actor, metadata), request.checkpointCount(), true);
+        int version = request.templateVersion() == null ? PatrolTemplateDefinition.VERSION : request.templateVersion();
+        if (version != PatrolTemplateDefinition.VERSION && version != PatrolTemplateDefinition.DEFERRED_VERSION)
+            throw new BusinessRuleException("Unsupported patrol template version");
+        return new TemplateResult(prepareLockedTemplate(actor, metadata, version), request.checkpointCount(), true,
+                PatrolTemplateDefinition.code(PatrolTemplateDefinition.MAX_CHECKPOINTS, version));
     }
 
-    private UUID prepareLockedTemplate(AccountPrincipal actor, RequestMetadata metadata) {
-        String code = PatrolTemplateDefinition.CODE;
-        var existing = publishedDynamicTemplate();
+    private UUID prepareLockedTemplate(AccountPrincipal actor, RequestMetadata metadata, int version) {
+        String code = PatrolTemplateDefinition.code(PatrolTemplateDefinition.MAX_CHECKPOINTS, version);
+        var existing = publishedDynamicTemplate(code);
         if (existing != null) {
             requireTemplateDefinition(existing);
             return existing.getWorkflowId();
         }
         if (definitions.existsByWorkflowCodeIgnoreCaseAndVersionNo(code, 1))
             throw new BusinessRuleException("This patrol template definition is unavailable; restore its published version");
-        var graph = PatrolTemplateDefinition.graph(json, PatrolTemplateDefinition.MAX_CHECKPOINTS, code);
+        var graph = PatrolTemplateDefinition.graph(json, PatrolTemplateDefinition.MAX_CHECKPOINTS, code, version);
         UUID id = workflows.createGraph(graph, actor.accountId(), metadata).workflow().workflowId();
         workflows.validate(id, actor.accountId(), metadata);
         workflows.publish(id, actor.accountId(), metadata);
@@ -148,7 +155,7 @@ public class PatrolWorkflowService {
     Workflow prepareRouteTemplate(ObjectNode inputs, AccountPrincipal actor, RequestMetadata metadata) {
         requireAdmin(actor);
         PatrolTemplateDefinition.requireCount(inputs.path("checkpoints").size());
-        Workflow template = definitions.getReferenceById(prepareLockedTemplate(actor, metadata));
+        Workflow template = definitions.getReferenceById(prepareLockedTemplate(actor, metadata, PatrolTemplateDefinition.VERSION));
         validateSavedRouteInputs(template, inputs);
         return template;
     }
@@ -419,7 +426,8 @@ public class PatrolWorkflowService {
     }
 
     public FacilityMap readyMap(Workflow workflow, Robot robot, int priority, UUID candidateJobId, JsonNode inputs) {
-        boolean continuous = PatrolTemplateDefinition.CODE.equals(workflow.getWorkflowCode());
+        boolean continuous = PatrolTemplateDefinition.CODE.equals(workflow.getWorkflowCode())
+                || PatrolTemplateDefinition.V6_CODE.equals(workflow.getWorkflowCode());
         if (robot == null || robot.getStatus() != RobotStatus.IDLE || !mqtt.dispatches(StepType.MOVE)
                 || (!continuous && !mqtt.dispatches(StepType.EXECUTE_SENSING)) || !mqtt.manages(robot.getRobotId())) return null;
         UUID robotId = robot.getRobotId();
@@ -539,7 +547,7 @@ public class PatrolWorkflowService {
         var metadata = workflow.getInputUiJson() == null ? json.missingNode() : workflow.getInputUiJson().path("patrol_template");
         int version = metadata.path("version").asInt();
         if (!isTemplate(workflow) || metadata.size() != 2 || !metadata.path("version").isIntegralNumber()
-                || version < 1 || version > PatrolTemplateDefinition.VERSION
+                || version < 1 || version > PatrolTemplateDefinition.DEFERRED_VERSION
                 || !metadata.path("checkpointCount").isIntegralNumber())
             throw new BusinessRuleException("Patrol template metadata is invalid");
         int count = metadata.path("checkpointCount").asInt();
