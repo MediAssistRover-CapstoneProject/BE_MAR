@@ -16,7 +16,7 @@ public final class JobResponses {
     public record JobStepResponse(UUID jobStepId,UUID jobTaskId,UUID stepId,int visitNo,long executionSequenceNo,
         String stepCodeSnapshot,String stepTypeSnapshot,JsonNode resolvedInputsJson,JsonNode resultJson,JobStepStatus status,
         int attemptNo,String operationKey,int timeoutSecSnapshot,Instant startedAt,Instant endedAt,String errorCode,JsonNode errorDetailsJson,long rowVersion,Instant selectedAt,
-        String interruptionReason,Instant interruptionRequestedAt) {}
+        String interruptionReason,Instant interruptionRequestedAt,int patrolRound) {}
     public record JobEventResponse(UUID jobEventId,UUID jobId,UUID robotId,UUID jobTaskId,UUID jobStepId,UUID actorAccountId,
         JobEventProducerType producerType,UUID producerSessionId,long sequenceNo,String eventType,String correlationKey,
         Integer attemptNo,String previousStatus,String newStatus,String statusScope,JsonNode eventDataJson,

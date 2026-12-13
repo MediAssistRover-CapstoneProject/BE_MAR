@@ -48,6 +48,59 @@ class SosIncidentRoutingTest {
         when(routing.resolve(null, now, null)).thenReturn(new SosResponderRouting.Assignment(ASSIGNED, responder, roomId, "SOS", "READY"));
     }
 
+    private final AlertService notifications = mock(AlertService.class);
+    private final SosEscalationService escalation = new SosEscalationService(incidents, alerts, notifications, mapper,
+            Clock.fixed(now, ZoneOffset.UTC));
+
+    @Test void missingStaffEscalatesImmediatelyAndOnlyOnce() {
+        var id = incident.getIncidentId();
+        var original = Alert.builder().notificationType("SOS").expiresAt(now.plusSeconds(300)).build();
+        when(alerts.findByIncidentIncidentId(id)).thenReturn(List.of(original));
+        escalation.escalate(id);
+        escalation.escalate(id);
+        assertEquals(now, incident.getSosEscalatedAt());
+        assertEquals(EmergencyIncidentStatus.OPEN, incident.getStatus());
+        assertNull(incident.getAcknowledgedByAccount());
+        verify(notifications).createSystemAlert(eq("SOS:ESCALATE:" + id), eq("SOS_ESCALATED"), eq(AlertSeverity.CRITICAL),
+                anyString(), any(), eq(incident), isNull(), isNull(), isNull(), eq(false), eq(AlertAckPolicy.ANY), isNull());
+    }
+
+    @Test void assignedStaffGetTheirFullWindowAndAnAcknowledgedSosNeverEscalates() {
+        var id = incident.getIncidentId();
+        incident.setSosResponder(responder);
+        incident.setSosRoutingStatus(ASSIGNED);
+        var original = Alert.builder().notificationType("SOS").expiresAt(now.plusSeconds(1)).build();
+        when(alerts.findByIncidentIncidentId(id)).thenReturn(List.of(original));
+        escalation.escalate(id);
+        original.setExpiresAt(now);
+        incident.setAcknowledgedByAccount(responder);
+        escalation.escalate(id);
+        verifyNoInteractions(notifications);
+        incident.setAcknowledgedByAccount(null);
+        escalation.escalate(id);
+        assertEquals(now, incident.getSosEscalatedAt());
+        assertSame(responder, incident.getSosResponder());
+    }
+
+    @Test void escalationNotifiesOnlyActiveAdminsEvenWhenAnOriginalResponderExists() {
+        incident.setSosResponder(responder);
+        incident.setSosRoutingStatus(ASSIGNED);
+        var accounts = mock(AccountRepository.class);
+        var clock = Clock.fixed(now, ZoneOffset.UTC);
+        var delivery = new com.mediassistrover.backend.service.impl.AlertServiceImpl(alerts, recipients, accounts,
+                audit, mapper, clock, null, jobs, null, scope, null);
+        var id = incident.getIncidentId();
+        var original = Alert.builder().notificationType("SOS").expiresAt(now).build();
+        when(alerts.findByIncidentIncidentId(id)).thenReturn(List.of(original));
+        when(accounts.findByStatusAndRoleInOrderByAccountCodeAsc(AccountStatus.ACTIVE,List.of(Role.ADMIN)))
+                .thenReturn(List.of(admin));
+        when(alerts.saveAndFlush(any())).thenAnswer(call -> call.getArgument(0));
+        new SosEscalationService(incidents, alerts, delivery, mapper, clock).escalate(id);
+        verify(recipients).save(argThat(r -> r.getAccount() == admin && r.getAlert().getIncident() == incident
+                && "SOS_ESCALATED".equals(r.getAlert().getNotificationType())));
+        verifyNoMoreInteractions(recipients);
+    }
+
     @Test void inspectionExplainsCurrentEligibilityWithoutAssigningAnyone() {
         var result = service.inspect(incident.getIncidentId(), actor);
         assertEquals("READY", result.eligibility().reason());

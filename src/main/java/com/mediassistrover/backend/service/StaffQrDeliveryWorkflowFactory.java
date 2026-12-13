@@ -85,7 +85,7 @@ public class StaffQrDeliveryWorkflowFactory {
         String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase(java.util.Locale.ROOT);
         var workflow = new WorkflowUpsertRequest((method==DeliveryAuthenticationMethod.QR_CODE?"WF_STAFF_QR_DELIVERY_":"WF_STAFF_FACE_DELIVERY_") + suffix, 1, method==DeliveryAuthenticationMethod.QR_CODE?"Giao hàng A → B bằng QR staff":"Giao hàng quan trọng: gửi QR, nhận khuôn mặt",
                 "DELIVERY", "Robot xác thực người giao và người nhận, sau đó xác nhận hàng và khóa ngăn.",
-                schema, json.createObjectNode().put("deliverySosHandover", true), defaults, json.createObjectNode(),
+                schema, json.createObjectNode().put("deliverySosHandover", true).put("receiverMayDecline", true), defaults, json.createObjectNode(),
                 json.createArrayNode().add("NAVIGATION").add("HARDWARE_CONTROL"), 2400,
                 steps.stream().mapToInt(GraphStepRequest::maxVisits).sum(), 3, 3);
         var tasks = List.of(new TaskRequest("SENDER", "Nhận hàng", 1, null, json.createObjectNode()),
@@ -100,15 +100,19 @@ public class StaffQrDeliveryWorkflowFactory {
         add(branch, "SOS", "PREPARE", StepType.DATA_SERVICE, "Xác định điểm bàn giao SOS", 15,
                 json.createObjectNode().put("service_key", DeliverySosHandoverService.KEY), json.createObjectNode());
         var speech = json.createObjectNode().put("action", "SPEAK").put("prompt_key", "DELIVERY_RETURN_SOS");
-        speech.putObject("data").put("text", "Đã hết thời gian xác thực. Robot sẽ mang hàng về phòng SOS.")
+        speech.putObject("data").put("text", "Chưa bàn giao được hàng. Robot sẽ mang hàng về phòng SOS.")
                 .put("language_code", "vi");
-        add(branch, "SOS", "ANNOUNCE_RETURN", StepType.INTERACT, "Báo hết thời gian xác thực", 12, speech, json.createObjectNode());
+        add(branch, "SOS", "ANNOUNCE_RETURN", StepType.INTERACT, "Thông báo mang hàng về SOS", 12, speech, json.createObjectNode());
         var target = inputs(Map.of("map_id", "map_id"));
         target.putObject("endpoint_id").put("$ref", "/outputs/PREPARE_SOS/data/endpoint_id");
         add(branch, "SOS", "MOVE", StepType.MOVE, "Mang hàng về phòng SOS", 180,
                 json.createObjectNode().put("mode", "NORMAL").put("max_speed_mps", .25), target);
         add(branch, "SOS", "ARRIVAL", StepType.DATA_SERVICE, "Thông báo hàng đã tới phòng SOS", 15,
                 json.createObjectNode().put("service_key", DeliverySosHandoverService.KEY), json.createObjectNode());
+        var arrivalSpeech = json.createObjectNode().put("action", "SPEAK").put("prompt_key", "DELIVERY_AT_SOS");
+        arrivalSpeech.putObject("data").put("language_code", "vi")
+                .put("text", "Robot đã tới phòng SOS. Mời nhân viên trực mở mã QR trên ứng dụng để nhận hàng.");
+        add(branch, "SOS", "SPEAK_ARRIVAL", StepType.INTERACT, "Mời nhân viên SOS nhận hàng", 12, arrivalSpeech, json.createObjectNode());
         add(branch, "SOS", "AUTH", StepType.AUTHENTICATE, "Xác thực QR nhân viên trực SOS", 300,
                 json.createObjectNode().put("method", "QR_CODE").put("purpose", purpose),
                 inputs(Map.of("service_request_id", "service_request_id")));
@@ -135,6 +139,11 @@ public class StaffQrDeliveryWorkflowFactory {
         }
         routes.replaceAll(r -> "AUTH_RECEIVER".equals(r.fromStepCode()) && r.outcome() == TransitionOutcome.TIMEOUT
                 ? new GraphTransitionRequest(r.fromStepCode(), "PREPARE_SOS", r.outcome(), null, 1, true, null) : r);
+        routes.replaceAll(r -> "AUTH_RECEIVER".equals(r.fromStepCode()) && r.outcome() == TransitionOutcome.FAILURE
+                ? new GraphTransitionRequest(r.fromStepCode(), null, r.outcome(), null, 2, true, r.terminalStatus()) : r);
+        var declined = json.createObjectNode().put("path", "/error/errorCode").put("operator", "EQ")
+                .put("value", DeliveryReceiverDecision.DECLINED);
+        routes.add(new GraphTransitionRequest("AUTH_RECEIVER", "PREPARE_SOS", TransitionOutcome.FAILURE, declined, 1, false, null));
         for (var route : transitions(branch)) {
             var terminal = route.terminalStatus();
             if (terminal != null) terminal = terminal == TerminalStatus.SUCCEEDED ? TerminalStatus.FAILED : TerminalStatus.RECOVERY_REQUIRED;

@@ -116,7 +116,7 @@ public class DeliveryHandoverService {
                 || !compartment.equals(output.path("compartment_id").asText()) || !params.equals(expected)
                 || !("LOCK_COMPARTMENT".equals(action)?"LOCK":"UNLOCK").equals(output.path("commanded_state").asText()))
             fail("Delivery requires committed, stopped hardware execution with matching compartment/action");
-        // Current Pi reports COMMISSIONING_ONLY for UNLOCK; that can never prove staff authorization.
+        // Commissioning receipts cannot prove staff authorization.
         if("UNLOCK_COMPARTMENT".equals(action)) {
             if(!"STAFF_VERIFIED".equals(output.path("authorization_mode").asText())) fail("Commissioning UNLOCK cannot authorize a delivery handover");
             Instant validUntil;

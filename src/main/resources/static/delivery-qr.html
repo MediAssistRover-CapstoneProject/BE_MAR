@@ -18,7 +18,7 @@
     [hidden]{display:none!important}#message{min-height:1.5em;color:#4f2430}#stage{font-weight:650}
   </style>
   <script src="/robot-data-selectors.js?v=20261122-catalog" defer></script>
-  <script src="/delivery-qr.js?v=20261122-catalog" defer></script>
+  <script src="/delivery-qr.js?v=20261213-handover" defer></script>
 </head>
 <body><main>
   <h1>Giao nhận hàng với MAR</h1>
@@ -86,6 +86,11 @@
     </form>
     <button id="copyJobLink" class="secondary" hidden>Sao chép liên kết job cho staff nhận</button>
     <p id="stage" role="status"></p>
+    <ol id="custody" aria-label="Lịch sử bàn giao"></ol>
+    <form id="decline" hidden>
+      <label>Lý do từ chối nhận<input id="declineReason" required maxlength="500"></label>
+      <button class="secondary">Từ chối nhận và gửi hàng về SOS</button>
+    </form>
     <button id="showQr" hidden>Hiện QR để robot quét</button>
     <div id="qrPanel" hidden>
       <div class="qr-frame">

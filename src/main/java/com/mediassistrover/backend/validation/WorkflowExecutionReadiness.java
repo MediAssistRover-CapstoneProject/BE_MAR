@@ -17,6 +17,8 @@ public class WorkflowExecutionReadiness {
     private final StepExecutionPolicy executionPolicy;
     private final org.springframework.beans.factory.ObjectProvider<com.mediassistrover.backend.service.FaceAuthService> face;
     public boolean acceptsRobot(Workflow workflow, Robot robot) {
+        if (workflow.getInputUiJson() != null && workflow.getInputUiJson().path("deliverySosHandover").asBoolean()
+                && !mqttDispatch.supportsDeliverySos(robot.getRobotId())) return false;
         boolean faceWorkflow=steps.findByWorkflowWorkflowIdOrderBySequenceNoAsc(workflow.getWorkflowId()).stream().filter(Step::isEnabled).anyMatch(s->s.getStepType()==StepType.AUTHENTICATE && "FACE_VERIFICATION".equals(s.getParamsJson().path("method").asText()));
         if(faceWorkflow && !face.getObject().supportsRobot(robot.getRobotId()))return false;
         if (workflow.getSchemaVersion()==2) return !mqttProperties.manages(robot.getRobotId());

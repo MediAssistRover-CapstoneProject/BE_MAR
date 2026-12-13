@@ -32,6 +32,7 @@ public interface JobStepRepository extends JpaRepository<JobStep,UUID> {
     // unrelated schema-3 MOVE steps before applying the legacy-job predicate.
     @Query("select s.jobStepId from JobStep s where s.status='RUNNING' and s.jobTask.job.beOrchestrated=false and s.startedAt is not null and s.startedAt <= :threshold")
     List<UUID> findPotentialTimeoutIds(@Param("threshold") Instant threshold);
+    Optional<JobStep> findFirstByJobTaskJobJobIdAndStepCodeSnapshotAndSelectedAtIsNotNullOrderByExecutionSequenceNoDesc(UUID jobId, String stepCode);
     Optional<JobStep> findByOperationKey(String operationKey);
     long countByJobTaskJobJobId(UUID jobId);
     long countByJobTaskJobJobIdAndStepStepId(UUID jobId,UUID stepId);

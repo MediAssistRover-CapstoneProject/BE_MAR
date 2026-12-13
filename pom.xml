@@ -156,6 +156,23 @@
                 <configuration><testIncludes><testInclude>**/knowledge/*Test.java</testInclude></testIncludes></configuration>
             </plugin></plugins></build>
         </profile>
+        <profile>
+            <id>operations-tests</id>
+            <properties><maven.test.skip>false</maven.test.skip></properties>
+            <build><plugins><plugin>
+                <groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId>
+                <configuration><testIncludes>
+                    <testInclude>**/StaffDeliveryRoutingTest.java</testInclude>
+                    <testInclude>**/JobSuspensionServiceTest.java</testInclude>
+                    <testInclude>**/Patrol*Test.java</testInclude>
+                    <testInclude>**/Sos*Test.java</testInclude>
+                    <testInclude>**/FaceAuthServiceTest.java</testInclude>
+                    <testInclude>**/Delivery*Test.java</testInclude>
+                    <testInclude>**/PendingEmergencyDispatchTest.java</testInclude>
+                    <testInclude>**/MappingLiveTest.java</testInclude>
+                </testIncludes></configuration>
+            </plugin></plugins></build>
+        </profile>
     </profiles>
 
     <build>

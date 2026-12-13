@@ -96,7 +96,30 @@ public class EmergencyServiceImpl implements EmergencyService {
         int start=(int)Math.min(p.getOffset(),scoped.size());int end=Math.min(start+p.getPageSize(),scoped.size());
         return new PageImpl<>(scoped.subList(start,end).stream().map(this::response).toList(),p,scoped.size());
     }
-    @Override @Transactional public IncidentResponse acknowledge(UUID id,AccountPrincipal actor,RequestMetadata md){EmergencyIncident i=incidentForUpdate(id);staffScope.requireIncidentAccess(i,actor);Account account=staffScope.requireCurrentStaffOrAdmin(actor);if(i.getStatus()!=EmergencyIncidentStatus.OPEN){if(i.getStatus()==EmergencyIncidentStatus.ACKNOWLEDGED&&i.getAcknowledgedByAccount()!=null&&i.getAcknowledgedByAccount().getAccountId().equals(actor.accountId()))return response(i);throw new BusinessRuleException("Only OPEN incident can be acknowledged");}Instant now=Instant.now(clock);for(Alert alert:alertRepository.findByIncidentIncidentId(id))if(alert.getStatus()==AlertStatus.OPEN&&alert.isRequireAck())alertService.acknowledge(alert.getAlertId(),actor,md);i.setStatus(EmergencyIncidentStatus.ACKNOWLEDGED);i.setAcknowledgedByAccount(account);i.setAcknowledgedAt(now);audit(account,"EMERGENCY_ACKNOWLEDGED",i,md);return response(i);}
+    @Override @Transactional
+    public IncidentResponse acknowledge(UUID id, AccountPrincipal actor, RequestMetadata metadata) {
+        EmergencyIncident incident = incidentForUpdate(id);
+        staffScope.requireIncidentAccess(incident, actor);
+        Account account = staffScope.requireCurrentStaffOrAdmin(actor);
+        if (incident.getStatus() != EmergencyIncidentStatus.OPEN) {
+            if (incident.getStatus() == EmergencyIncidentStatus.ACKNOWLEDGED
+                    && incident.getAcknowledgedByAccount() != null
+                    && incident.getAcknowledgedByAccount().getAccountId().equals(actor.accountId()))
+                return response(incident);
+            throw new BusinessRuleException("Only OPEN incident can be acknowledged");
+        }
+        Instant now = clock.instant();
+        for (Alert alert : alertRepository.findByIncidentIncidentId(id)) {
+            if (alert.getStatus() != AlertStatus.OPEN) continue;
+            if (alert.isRequireAck()) alertService.acknowledge(alert.getAlertId(), actor, metadata);
+            else if ("SOS_ESCALATED".equals(alert.getNotificationType())) alert.setStatus(AlertStatus.CLOSED);
+        }
+        incident.setStatus(EmergencyIncidentStatus.ACKNOWLEDGED);
+        incident.setAcknowledgedByAccount(account);
+        incident.setAcknowledgedAt(now);
+        audit(account, "EMERGENCY_ACKNOWLEDGED", incident, metadata);
+        return response(incident);
+    }
     @Override @Transactional
     public IncidentResponse confirm(UUID id, AccountPrincipal actor, RequestMetadata metadata) {
         EmergencyIncident incident = incidentForUpdate(id);
@@ -149,7 +172,7 @@ public class EmergencyServiceImpl implements EmergencyService {
     private void validateEnvelope(PiEnvelope<?> e,DevicePrincipal actor){if(!"1.0".equals(e.protocolVersion())||!"EMERGENCY_SOS".equals(e.messageType()))throw new BusinessRuleException("Invalid SOS protocol or messageType");if(!actor.robotId().equals(e.robotId()))throw new BusinessRuleException("Envelope robotId does not match device token");if(e.jobId()!=null||e.jobStepId()!=null)throw new BusinessRuleException("SOS request must not specify jobId/jobStepId");if(e.occurredAt().isAfter(Instant.now(clock).plusSeconds(300)))throw new BusinessRuleException("occurredAt is too far in the future");}
     private String operationKey(PiEnvelope<?> e){UUID hash=UUID.nameUUIDFromBytes(e.operationKey().getBytes(StandardCharsets.UTF_8));return "SOS:"+e.robotId()+":"+hash;}
     private IncidentResponse response(EmergencyIncident i){return new IncidentResponse(i.getIncidentId(),i.getRobot()==null?null:i.getRobot().getRobotId(),i.getMap()==null?null:i.getMap().getMapId(),i.getEndpoint()==null?null:i.getEndpoint().getEndpointId(),i.getAcknowledgedByAccount()==null?null:i.getAcknowledgedByAccount().getAccountId(),i.getResolvedByAccount()==null?null:i.getResolvedByAccount().getAccountId(),i.getIncidentType(),i.getSeverity(),i.getStatus(),i.getDescription(),i.getXM(),i.getYM(),i.getOccurredAt(),i.getAcknowledgedAt(),i.getResolvedAt(),i.getClosedAt(),i.getDetectionEvent()==null?null:i.getDetectionEvent().getEvidenceRef(),i.getResolutionNote(),i.getResolutionEvidenceJson(),i.getRowVersion(),
-                i.getSosResponder()==null?null:i.getSosResponder().getAccountId(),i.getSosRoutingStatus());}
+                i.getSosResponder()==null?null:i.getSosResponder().getAccountId(),i.getSosRoutingStatus(),i.getSosEscalatedAt());}
     private void audit(Account account,String action,EmergencyIncident i,RequestMetadata md){auditService.record(account,action,"EmergencyIncident",i.getIncidentId(),null,Map.of("status",i.getStatus().name()),md);}
     private void validateWindow(Instant from,Instant to){if(from!=null&&to!=null&&!from.isBefore(to))throw new BusinessRuleException("from must be before to");}
     private String normalize(String value){return value==null||value.isBlank()?null:value.trim();}

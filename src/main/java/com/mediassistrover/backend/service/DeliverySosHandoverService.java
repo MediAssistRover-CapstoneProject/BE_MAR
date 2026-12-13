@@ -32,7 +32,6 @@ public class DeliverySosHandoverService {
     private final RobotCommandOutboxRepository commands;
     private final EndpointRepository endpoints;
     private final EndpointGroupMemberRepository members;
-    private final AccountRepository accounts;
     private final SosResponderRouting routing;
     private final AlertService alerts;
     private final StaffOperationalScopePolicy scope;
@@ -42,7 +41,50 @@ public class DeliverySosHandoverService {
     public record View(UUID jobId, UUID deliveryRequestId, UUID robotId, UUID endpointId, String endpointName,
                        String status, String jobStatus, UUID currentJobStepId, String currentStepCode,
                        boolean canRequestQr, Instant currentStepExpiresAt, Instant arrivedAt, Instant recoveredAt,
-                       UUID recoveredByAccountId, String errorCode) { }
+                       UUID recoveredByAccountId, String errorCode, boolean canDecline,
+                       List<Milestone> history) { }
+
+    public record Milestone(String kind, Instant at, String actor, String location, String reason) { }
+
+    private List<Milestone> history(Job job, DeliveryRequest d, boolean bound) {
+        var result = new ArrayList<Milestone>();
+        if (d.getPickedUpAt() != null)
+            result.add(new Milestone("PICKED_UP", d.getPickedUpAt(), name(d.getSenderAccount()),
+                    endpointName(d.getPickupEndpoint()), null));
+        var auth = steps.findFirstByJobTaskJobJobIdAndStepCodeSnapshotAndSelectedAtIsNotNullOrderByExecutionSequenceNoDesc(
+                job.getJobId(), "AUTH_RECEIVER").orElse(null);
+        String destination = endpointName(d.getResolvedDeliveryEndpoint() != null ? d.getResolvedDeliveryEndpoint() : d.getDeliveryEndpoint());
+        if (auth != null && DeliveryReceiverDecision.isDeclined(auth) && auth.getErrorDetailsJson() != null) {
+            var details = auth.getErrorDetailsJson();
+            result.add(new Milestone("RECEIVER_DECLINED", auth.getEndedAt(), details.path("actorName").asText(),
+                    destination, details.path("reason").asText()));
+        } else if (auth != null && auth.getStatus() == JobStepStatus.TIMED_OUT)
+            result.add(new Milestone("RECEIVER_TIMEOUT", auth.getEndedAt(), null, destination, null));
+        if (d.getDeliveredAt() != null)
+            result.add(new Milestone("DELIVERED", d.getDeliveredAt(), name(d.getReceiverAccount()), destination, null));
+        if (bound && d.getSosArrivedAt() != null)
+            result.add(new Milestone("SOS_ARRIVED", d.getSosArrivedAt(), null, endpointName(d.getSosHandoverEndpoint()), null));
+        if (bound && d.getSosRecoveredAt() != null)
+            result.add(new Milestone("SOS_RECOVERED", d.getSosRecoveredAt(), name(d.getSosRecoveredBy()),
+                    endpointName(d.getSosHandoverEndpoint()), null));
+        JobStep last = job.getSelectedJobStep();
+        if (last != null && last.getEndedAt() != null && (last.getStatus() == JobStepStatus.FAILED
+                || last.getStatus() == JobStepStatus.TIMED_OUT) && !DeliveryReceiverDecision.isDeclined(last)
+                && !("AUTH_RECEIVER".equals(last.getStepCodeSnapshot()) && last.getStatus() == JobStepStatus.TIMED_OUT)
+                && (job.getStatus() == JobStatus.RECOVERY_REQUIRED || job.getStatus() == JobStatus.FAILED)
+                && d.getSosRecoveredAt() == null) {
+            String kind = last.getStatus() == JobStepStatus.TIMED_OUT ? "STEP_TIMEOUT" : "STEP_FAILED";
+            result.add(new Milestone(kind, last.getEndedAt(), null, null,
+                    last.getStepCodeSnapshot() + (last.getErrorCode() == null ? "" : " · " + last.getErrorCode())));
+        }
+        if (job.getReconciledAt() != null && job.getContextJson() != null
+                && job.getContextJson().path("delivery_recovery").path("cargo_removed").asBoolean())
+            result.add(new Milestone("MANUALLY_RECOVERED", job.getReconciledAt(), name(job.getReconciledByAccount()), null, null));
+        return List.copyOf(result);
+    }
+
+    private static String name(Account account) { return account == null ? null : account.getFullName(); }
+    private static String endpointName(Endpoint endpoint) { return endpoint == null ? null : endpoint.getEndpointName(); }
 
     @Transactional(readOnly = true)
     public View view(UUID id, AccountPrincipal principal) {
@@ -57,14 +99,17 @@ public class DeliverySosHandoverService {
         JobStep current = job.getSelectedJobStep();
         String code = current == null ? null : current.getStepCodeSnapshot();
         boolean preparing = PREPARE.equals(code);
-        String status = !bound && !preparing ? "NOT_STARTED" : delivery.getSosRecoveredAt() != null && bound ? "RECOVERED_AT_SOS"
+        boolean manual = job.getReconciledAt() != null && job.getContextJson() != null
+                && job.getContextJson().path("delivery_recovery").path("cargo_removed").asBoolean();
+        String status = manual ? "MANUALLY_RECOVERED" : delivery.getSosRecoveredAt() != null && bound ? "RECOVERED_AT_SOS"
                 : job.getStatus() == JobStatus.RECOVERY_REQUIRED || job.stopOutstanding() ? "RECOVERY_REQUIRED"
                 : job.getStatus() == JobStatus.CANCELLED ? "CANCELLED"
-                : delivery.getSosArrivedAt() != null ? "AWAITING_SOS_HANDOVER"
+                : !bound && !preparing ? "NOT_STARTED" : delivery.getSosArrivedAt() != null ? "AWAITING_SOS_HANDOVER"
                 : "WAIT_LOCALIZATION".equals(job.getErrorCode()) ? "WAITING_FOR_LOCALIZATION" : "RETURNING_TO_SOS";
         Instant expiry = current != null && current.getStatus() == JobStepStatus.RUNNING && current.getStartedAt() != null
                 ? current.getStartedAt().plusSeconds(current.getTimeoutSecSnapshot()) : null;
-        boolean canQr = bound && job.getStatus() == JobStatus.RUNNING && AUTH.equals(code)
+        boolean canQr = bound && job.getStatus() == JobStatus.RUNNING && !job.stopOutstanding()
+                && job.getCancelRequestedAt() == null && AUTH.equals(code)
                 && expiry != null && expiry.isAfter(clock.instant())
                 && responder(delivery).filter(a -> a.getAccountId().equals(actor.getAccountId())).isPresent();
         return new View(id, delivery.getServiceRequestId(), job.getRobot() == null ? null : job.getRobot().getRobotId(),
@@ -72,7 +117,11 @@ public class DeliverySosHandoverService {
                 status, job.getStatus().name(), current == null ? null : current.getJobStepId(), code, canQr, expiry,
                 bound ? delivery.getSosArrivedAt() : null, bound ? delivery.getSosRecoveredAt() : null,
                 bound && delivery.getSosRecoveredBy() != null ? delivery.getSosRecoveredBy().getAccountId() : null,
-                current != null && current.getErrorCode() != null ? current.getErrorCode() : job.getErrorCode());
+                current != null && current.getErrorCode() != null ? current.getErrorCode() : job.getErrorCode(),
+                actor.getRole() == Role.STAFF && delivery.getExpectedReceiverAccount() != null
+                        && actor.getAccountId().equals(delivery.getExpectedReceiverAccount().getAccountId())
+                        && delivery.getPickedUpAt() != null && delivery.getPickupCompartmentConfirmedAt() != null
+                        && delivery.getDeliveredAt() == null && DeliveryReceiverDecision.available(job, current, clock.instant()), history(job, delivery, bound));
     }
 
     public DeliveryRequest delivery(Job job) {
@@ -109,14 +158,15 @@ public class DeliverySosHandoverService {
     private void prepare(Job job, JobStep step, DeliveryRequest d) {
         var history = steps.findByJobId(job.getJobId()).stream()
                 .filter(p -> p.getSelectedAt() != null && p.getExecutionSequenceNo() < step.getExecutionSequenceNo()).toList();
-        boolean receiverExpired = history.stream().anyMatch(p -> "AUTH_RECEIVER".equals(p.getStepCodeSnapshot())
-                && p.getStatus() == JobStepStatus.TIMED_OUT && p.getStep().getStepType() == StepType.AUTHENTICATE);
+        boolean receiverUnavailable = history.stream().anyMatch(p -> "AUTH_RECEIVER".equals(p.getStepCodeSnapshot())
+                && p.getStep().getStepType() == StepType.AUTHENTICATE
+                && (p.getStatus() == JobStepStatus.TIMED_OUT || DeliveryReceiverDecision.isDeclined(p)));
         boolean sealedPickup = history.stream().anyMatch(p -> "VERIFY_SENDER".equals(p.getStepCodeSnapshot())
                 && p.getStatus() == JobStepStatus.SUCCEEDED && p.getResultJson() != null && p.getResultJson().path("locked").asBoolean());
         boolean receiverUnlock = commands.findByJobIdOrderByCreatedAt(job.getJobId()).stream()
                 .anyMatch(c -> c.getSendAttempts() > 0 && c.getPayloadJson() != null
                         && "UNLOCK_RECEIVER".equals(c.getPayloadJson().path("step").path("stepCode").asText()));
-        if (!receiverExpired || !sealedPickup || receiverUnlock || job.stopOutstanding() || job.getCancelRequestedAt() != null
+        if (!receiverUnavailable || !sealedPickup || receiverUnlock || job.stopOutstanding() || job.getCancelRequestedAt() != null
                 || job.getMap() == null || !d.getMap().getMapId().equals(job.getMap().getMapId())
                 || d.getPickedUpAt() == null || d.getPickupCompartmentConfirmedAt() == null
                 || d.getDeliveredAt() != null || d.getSosHandoverJobId() != null)
@@ -160,8 +210,7 @@ public class DeliverySosHandoverService {
         var recipients = json.createArrayNode();
         var assigned = responder(d);
         assigned.ifPresentOrElse(a -> recipients.add(a.getAccountId().toString()),
-                () -> accounts.findByStatusAndRoleInOrderByAccountCodeAsc(AccountStatus.ACTIVE, Set.of(Role.ADMIN))
-                        .forEach(a -> recipients.add(a.getAccountId().toString())));
+                () -> recipients.add(Role.ADMIN.name()));
         var data = json.createObjectNode().put("job_id", job.getJobId().toString())
                 .put("delivery_request_id", d.getServiceRequestId().toString()).put("robot_id", job.getRobot().getRobotId().toString())
                 .put("endpoint_id", d.getSosHandoverEndpoint().getEndpointId().toString());

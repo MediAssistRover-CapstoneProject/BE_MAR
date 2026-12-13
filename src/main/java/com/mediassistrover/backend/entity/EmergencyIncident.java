@@ -33,6 +33,7 @@ public class EmergencyIncident {
     @Column(name="x_m",precision=12,scale=4) private BigDecimal xM;
     @Column(name="y_m",precision=12,scale=4) private BigDecimal yM;
     @Column(name="occurred_at",nullable=false) private Instant occurredAt;
+    @Column(name="sos_escalated_at") private Instant sosEscalatedAt;
     @Column(name="acknowledged_at") private Instant acknowledgedAt;
     @Column(name="resolved_at") private Instant resolvedAt;
     @Column(name="closed_at") private Instant closedAt;

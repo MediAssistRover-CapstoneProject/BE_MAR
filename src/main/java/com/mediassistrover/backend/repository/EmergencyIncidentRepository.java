@@ -24,6 +24,14 @@ public interface EmergencyIncidentRepository extends JpaRepository<EmergencyInci
                                                                             Collection<EmergencyIncidentStatus> statuses);
     Optional<EmergencyIncident> findFirstByRobotRobotIdAndIncidentTypeAndArchivedAtIsNullOrderByOccurredAtDesc(
             UUID robotId, String incidentType);
+    @Query("""
+        select i.incidentId from EmergencyIncident i where i.incidentType='SOS' and i.sosRoutingStatus is not null
+        and i.status='OPEN' and i.archivedAt is null and i.sosEscalatedAt is null and i.acknowledgedByAccount is null
+        and exists (select a.alertId from Alert a where a.incident=i
+            and a.notificationType='SOS' and (i.sosResponder is null or a.expiresAt <= :now))
+        order by i.occurredAt, i.incidentId
+        """)
+    java.util.List<UUID> findSosNeedingEscalation(@Param("now") Instant now, Pageable page);
     long countByStatusIn(Collection<EmergencyIncidentStatus> statuses);
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select i from EmergencyIncident i where i.incidentId=:id")
