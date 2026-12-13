@@ -46,6 +46,15 @@ public class MqttStepDispatchService {
     @org.springframework.beans.factory.annotation.Autowired
     private JobStepRepository jobSteps;
 
+    public boolean supportsDeliverySos(UUID robotId) {
+        var session = sessions.findById(robotId).orElse(null);
+        return session != null && registry.fresh(session) && session.getHelloJson() != null
+                && "STAFF_VERIFIED".equals(session.getHelloJson().path("unlockPolicy").asText())
+                && hasCapability(session.getHelloJson(), "delivery-sos-handover-v1")
+                && hasCapability(session.getHelloJson(), "secure-unlock-v1")
+                && hasCapability(session.getHelloJson(), "staff-qr-scan-v1");
+    }
+
     public boolean waitingForSosReturnPose(JobStep step) {
         if (!DeliverySosHandoverService.MOVE.equals(step.getStepCodeSnapshot())
                 || commands.findByJobStepId(step.getJobStepId()).isPresent()) return false;

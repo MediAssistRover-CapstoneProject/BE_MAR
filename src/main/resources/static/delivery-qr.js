@@ -203,25 +203,44 @@ function staffAction(step) {
     return {label: input.action === 'LOAD' ? 'Đã đặt đủ hàng vào ngăn' : 'Đã lấy đủ hàng khỏi ngăn',
       responseType: 'PAYLOAD_CONFIRMED', data: {confirmed: true, items: input.items}};
   }
-  if (step?.stepTypeSnapshot === 'INTERACT' && ['CLOSE_SENDER', 'CLOSE_RECEIVER'].includes(input.prompt_key))
+  if (step?.stepTypeSnapshot === 'INTERACT' && ['CLOSE_SENDER', 'CLOSE_RECEIVER', 'CONFIRM_COMPARTMENT_CLOSED'].includes(input.prompt_key))
     return {label: 'Đã đóng nắp và để tay ra khỏi cơ cấu khóa', responseType: 'DOOR_CLOSED', data: {closed: true}};
-  if (step?.stepTypeSnapshot === 'INTERACT' && ['VERIFY_SENDER', 'VERIFY_RECEIVER'].includes(input.prompt_key))
+  if (step?.stepTypeSnapshot === 'INTERACT' && ['VERIFY_SENDER', 'VERIFY_RECEIVER', 'VERIFY_COMPARTMENT_LOCKED'].includes(input.prompt_key))
     return {label: 'Đã kiểm tra ngăn khóa chắc', responseType: 'LOCK_CHECKED', data: {locked: true}};
   return null;
 }
 
-function render(detail) {
+const milestoneLabels = {
+  PICKED_UP: 'Robot đã nhận hàng từ', DELIVERED: 'Đã giao cho người nhận',
+  RECEIVER_TIMEOUT: 'Hết thời gian xác thực người nhận', RECEIVER_DECLINED: 'Người nhận từ chối',
+  SOS_ARRIVED: 'Robot đã dừng ở phòng SOS, chờ bàn giao', SOS_RECOVERED: 'Nhân viên SOS đã thu hồi',
+  STEP_TIMEOUT: 'Quá hạn ở bước', STEP_FAILED: 'Lỗi ở bước',
+  MANUALLY_RECOVERED: 'Đã đối soát và lấy hàng khỏi ngăn'
+};
+
+function render(detail, handover) {
   const job = detail.job;
   const step = job.status === 'RUNNING' && !job.cancelRequestedAt
     ? detail.steps.find(s => s.jobStepId === job.selectedJobStepId && s.status === 'RUNNING') : null;
   if (selectedStep?.jobStepId !== step?.jobStepId) {
     clearQr();
     responseKey = '';
+    $('decline').reset();
   }
   selectedStep = step;
   const phase = step?.stepCodeSnapshot?.match(/_(SENDER|RECEIVER)$/)?.[1]?.toLowerCase();
   const assigned = phase && job.inputJson?.['expected_' + phase + '_account_id'];
-  const myTurn = !assigned || assigned === staff?.accountId;
+  const sos = step?.stepCodeSnapshot?.endsWith('_SOS');
+  const awaitingSos = handover?.status === 'AWAITING_SOS_HANDOVER';
+  const myTurn = sos ? (step.stepCodeSnapshot === 'AUTH_SOS' ? handover?.canRequestQr
+    : job.assignedStaffAccountId === staff?.accountId) : !assigned || assigned === staff?.accountId;
+  $('decline').hidden = !(step && myTurn && handover?.canDecline && step.jobStepId === handover.currentJobStepId);
+  $('custody').replaceChildren(...(handover?.history || []).map(entry => {
+    const row = document.createElement('li');
+    row.textContent = [new Date(entry.at).toLocaleString('vi-VN'), milestoneLabels[entry.kind] || entry.kind,
+      entry.actor, entry.location, entry.reason].filter(Boolean).join(' · ');
+    return row;
+  }));
   action = myTurn ? staffAction(step) : null;
   const qrStep = myTurn && step?.stepTypeSnapshot === 'AUTHENTICATE' && step.resolvedInputsJson?.method === 'QR_CODE';
   const faceStep = myTurn && step?.stepTypeSnapshot === 'AUTHENTICATE' && step.resolvedInputsJson?.method === 'FACE_VERIFICATION';
@@ -231,7 +250,13 @@ function render(detail) {
     : faceStep ? 'Robot đang chờ xác thực khuôn mặt của bạn. Vui lòng nhìn vào camera.'
     : qrStep ? 'Robot đang chờ quét QR của staff được giao.'
     : action?.label || 'Trạng thái nhiệm vụ · ' + job.status;
-  $('stage').textContent += ' · ' + (job.inputJson?.authentication_method === 'FACE_VERIFICATION' ? 'Gửi QR · Nhận khuôn mặt' : 'Gửi QR · Nhận QR');
+  if (handover?.status === 'MANUALLY_RECOVERED') $('stage').textContent = 'Nhân viên đã lấy hàng ra và đối soát thủ công.';
+  else if (handover?.status === 'RECOVERED_AT_SOS') $('stage').textContent = 'Chưa giao cho người nhận. Hàng đã được staff SOS thu hồi.';
+  else if (handover?.status === 'RETURNING_TO_SOS') $('stage').textContent = 'Robot đang mang hàng về điểm SOS.';
+  else if (handover?.status === 'WAITING_FOR_LOCALIZATION') $('stage').textContent = 'Robot giữ hàng và chờ xác định lại vị trí.';
+  else if (awaitingSos && !action && !qrStep) $('stage').textContent = 'Đã tới phòng SOS. Đang chờ nhân viên trực hoàn tất bàn giao.';
+  else if (job.status === 'RECOVERY_REQUIRED') $('stage').textContent = 'Chưa xác nhận xong việc bàn giao. Cần kiểm tra ngăn hàng và đối soát.';
+  if (phase) $('stage').textContent += ' · ' + (job.inputJson?.authentication_method === 'FACE_VERIFICATION' ? 'Gửi QR · Nhận khuôn mặt' : 'Gửi QR · Nhận QR');
   if (qrUntil && qrUntil <= Date.now()) clearQr();
   $('showQr').hidden = !qrStep || !!qrUntil;
   $('showQr').disabled = pending;
@@ -249,13 +274,39 @@ function render(detail) {
 async function refresh(epoch) {
   let finished = false;
   try {
-    const detail = await api('/api/v1/jobs/' + jobId);
+    const path = '/api/v1/jobs/' + jobId;
+    let detail, handover;
+    try {
+      detail = await api(path);
+    } catch (error) {
+      if (epoch !== generation) return;
+      if (error.status !== 403) throw error;
+      // A responder may read the scoped handover before issuing their QR grants job access.
+      handover = await api(path + '/delivery-sos-handover');
+      if (!handover.canRequestQr && handover.status !== 'AWAITING_SOS_HANDOVER') throw error;
+      const id = handover.currentJobStepId;
+      detail = { job: { status: handover.jobStatus, selectedJobStepId: id }, steps: [{
+        jobStepId: id, status: 'RUNNING', stepCodeSnapshot: handover.currentStepCode,
+        stepTypeSnapshot: handover.canRequestQr ? 'AUTHENTICATE' : null, resolvedInputsJson: {method: 'QR_CODE'}
+      }] };
+    }
+    if (epoch !== generation) return;
+    if (!handover && detail.job.inputJson?.expected_receiver_account_id) {
+      handover = await api(path + '/delivery-sos-handover');
+      if (epoch !== generation) return;
+      // A transition between reads invalidates controls from the older snapshot.
+      if (handover.jobStatus !== detail.job.status || (handover.currentJobStepId ?? null) !== (detail.job.selectedJobStepId ?? null)) {
+        render({ job: { ...detail.job, status: handover.jobStatus }, steps: [] }, handover);
+        return;
+      }
+    }
     if (epoch === generation) {
-      render(detail);
+      render(detail, handover);
       finished = ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(detail.job.status);
     }
   } catch (error) {
     if (epoch !== generation) return;
+    $('decline').hidden = true;
     if ([401, 403, 404, 410].includes(error.status)) {
       clearQr();
       $('showQr').hidden = $('confirm').hidden = true;
@@ -299,7 +350,33 @@ $('login').addEventListener('submit', async event => {
   } finally { button.disabled = false; }
 });
 
+$('decline').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (pending || !selectedStep || $('decline').hidden) return;
+  const reason = $('declineReason').value.trim();
+  if (!reason) { message('Nhập lý do từ chối nhận.'); return; }
+  const epoch = generation, step = selectedStep.jobStepId;
+  pending = true;
+  try {
+    await api('/api/v1/jobs/' + jobId + '/receiver-decline', { authJobStepId: step, reason });
+    if (generation === epoch) {
+      clearTimeout(timer);
+      clearQr();
+      selectedStep = action = null;
+      $('showQr').hidden = $('confirm').hidden = $('decline').hidden = true;
+      $('decline').reset();
+      message('Đã ghi nhận từ chối.');
+      refresh(++generation);
+    }
+  } catch (error) {
+    if (generation === epoch) message(error.message);
+  } finally { pending = false; }
+});
+
 function followJob(value) {
+  $('decline').hidden = true;
+  $('decline').reset();
+  $('custody').replaceChildren();
   clearTimeout(timer);
   clearQr();
   selectedStep = action = null;
@@ -413,6 +490,11 @@ async function signOut() {
   resetDeliveryForm();
   selectedStep = action = null;
   clearQr();
+  $('decline').hidden = $('showQr').hidden = $('confirm').hidden = true;
+  $('decline').reset();
+  $('custody').replaceChildren();
+  $('items').replaceChildren();
+  $('stage').textContent = '';
   $('jobSection').hidden = true;
   $('loginSection').hidden = false;
   message('');
@@ -488,7 +570,7 @@ function renderNotices(rows) {
   $('deliveryNotifications').replaceChildren(...rows.map(row => {
     const li=document.createElement('li'), button=document.createElement('button');
     button.type='button';button.textContent=row.message+' · '+new Date(row.createdAt).toLocaleString();
-    button.onclick=()=>{const id=row.dataJson?.jobId;if(uuid.test(id || ''))followJob(id);};li.append(button);return li;
+    button.onclick=()=>{const id=row.dataJson?.jobId ?? row.dataJson?.job_id;if(uuid.test(id || ''))followJob(id);};li.append(button);return li;
   }));
 }
 function stopNotices(){noticeAbort?.abort();clearTimeout(noticeRetry);$('deliveryNotifications').replaceChildren();}

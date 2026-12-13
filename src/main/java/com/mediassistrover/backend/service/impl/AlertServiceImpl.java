@@ -34,8 +34,12 @@ public class AlertServiceImpl implements AlertService {
     @Override @Transactional public Alert createSystemAlert(String key,String type,AlertSeverity severity,String message,JsonNode data,EmergencyIncident incident,ServiceRequest request,JobStep step,Zone zone,boolean requireAck,AlertAckPolicy policy,Instant expiresAt,JsonNode requested){
         Alert found=alertRepository.findByOperationKey(key).orElse(null);if(found!=null)return found;Instant now=Instant.now(clock);
         List<Account> recipients;
-        if (incident != null && incident.isRoutedSos()) {
-            // Every NOTIFY for the same SOS inherits its designated responder.
+        if (incident != null && "SOS_ESCALATED".equals(type) && ("SOS:ESCALATE:" + incident.getIncidentId()).equals(key)) {
+            recipients = accountRepository.findByStatusAndRoleInOrderByAccountCodeAsc(AccountStatus.ACTIVE, List.of(Role.ADMIN))
+                    .stream().filter(account -> !account.isMustChangePassword()).toList();
+            if (recipients.isEmpty()) throw new BusinessRuleException("No eligible admin for SOS escalation");
+        } else if (incident != null && incident.isRoutedSos()) {
+            // Ordinary NOTIFY steps inherit the designated responder.
             var responder = incident.getSosResponder();
             recipients = responder != null && responder.getRole() == Role.STAFF
                     && responder.getStatus() == AccountStatus.ACTIVE && !responder.isMustChangePassword()
@@ -112,7 +116,10 @@ public class AlertServiceImpl implements AlertService {
         boolean restricted = RestrictedIntrusionAlertService.isRestrictedAlert(alert);
         if (restricted) scopePolicy.requireAlertAccess(alert,actor);
         if(!alert.isRequireAck())throw new BusinessRuleException("Alert does not require acknowledgement");
-        if(!unassignedSos && alert.getExpiresAt()!=null && !alert.getExpiresAt().isAfter(now))
+        boolean escalated = incident != null && "SOS".equals(incident.getIncidentType())
+                && incident.getSosEscalatedAt() != null && incident.getStatus() == EmergencyIncidentStatus.OPEN
+                && (actor.role() == Role.ADMIN || incident.isSosResponder(actor.accountId()));
+        if(!unassignedSos && !escalated && alert.getExpiresAt()!=null && !alert.getExpiresAt().isAfter(now))
             throw new BusinessRuleException("Alert acknowledgement window has expired");
         if(alert.getStatus()==AlertStatus.RESOLVED||alert.getStatus()==AlertStatus.CLOSED)
             throw new BusinessRuleException("Resolved or closed Alert cannot be acknowledged");
@@ -125,7 +132,7 @@ public class AlertServiceImpl implements AlertService {
         }
         Optional<AlertRecipient> assigned=recipientRepository.lockRecipient(id,actor.accountId(),AlertChannel.WEB);
         if(assigned.isEmpty() && !restricted){
-            if(actor.role()!=Role.STAFF)throw new org.springframework.security.access.AccessDeniedException(
+            if(actor.role()!=Role.STAFF && !escalated)throw new org.springframework.security.access.AccessDeniedException(
                     "Alert is not assigned to this account or an authorized Staff delegate");
             scopePolicy.requireAlertAccess(alert,actor);
         }
