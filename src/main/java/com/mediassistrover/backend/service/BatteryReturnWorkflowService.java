@@ -63,7 +63,7 @@ public class BatteryReturnWorkflowService {
         Step action=warning?step(workflow,task,StepType.INTERACT,"BATTERY_SPEAK",1,90,
                 json.createObjectNode().put("prompt_key","LOW_BATTERY_RETURN").put("action","SPEAK"),speech)
                 :step(workflow,task,StepType.MOVE,"MOVE_TO_CHARGER",1,300,
-                    json.createObjectNode().put("mode","NORMAL").put("max_speed_mps",0.10),mapping);
+                    json.createObjectNode().put("mode","NORMAL").put("max_speed_mps",0.35),mapping);
         workflow.setStartStep(action);
         for(Step current:new Step[]{action})for(TransitionOutcome outcome:TransitionOutcome.values()) {
             var edge=StepTransition.builder().workflow(workflow).fromStep(current).outcome(outcome).priority(1).defaultTransition(true);

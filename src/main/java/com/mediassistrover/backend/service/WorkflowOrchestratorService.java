@@ -48,6 +48,20 @@ public class WorkflowOrchestratorService {
     @Transactional
     public void advance(UUID jobId) {
         Job job=jobs.lockById(jobId).orElseThrow();
+        advanceLocked(jobId,job);
+    }
+
+    /** A delayed notification must never advance a different visit or a resumed patrol. */
+    @Transactional
+    public void advanceVoiceStop(JobSuspensionService.VoicePatrolStop event) {
+        Job job=jobs.lockById(event.jobId()).orElseThrow();
+        if(job.getStatus()!=JobStatus.SUSPENDING || job.getCancelRequestedAt()!=null
+                || job.getSelectedJobStep()==null || event.stepId()==null
+                || !event.stepId().equals(job.getSelectedJobStep().getJobStepId()))return;
+        advanceLocked(event.jobId(),job);
+    }
+
+    private void advanceLocked(UUID jobId,Job job) {
         if (!job.isBeOrchestrated()) return;
         WorkflowOrchestrationWork row=work.findForUpdate(jobId).orElse(null);
         if (row==null || row.getRequestedGeneration()<=row.getProcessedGeneration()) return;

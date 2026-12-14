@@ -79,7 +79,7 @@ class PatrolRoutePersistenceTest {
         var valid = inputs();
         patrol.validateSavedRouteInputs(workflow, valid);
         assertEquals(1, valid.get("patrol_repeat_count").asInt());
-        assertEquals(.25, valid.get("max_speed_mps").asDouble());
+        assertEquals(.35, valid.get("max_speed_mps").asDouble());
         var continuous = inputs().put("patrol_repeat_count", 0).put("max_speed_mps", .35);
         patrol.validateSavedRouteInputs(workflow, continuous);
         assertEquals(0, continuous.get("patrol_repeat_count").asInt());
@@ -105,7 +105,9 @@ class PatrolRoutePersistenceTest {
         var workflow = workflows.save(Workflow.builder().workflowCode(PatrolTemplateDefinition.CODE).workflowName("Patrol")
                 .versionNo(1).schemaVersion(3).graphVersion(3).maxDurationSec(600).maxTotalVisits(10)
                 .serviceType("PATROL").status(WorkflowStatus.PUBLISHED).acceptsNewJobs(true)
-                .inputSchemaJson(json.createObjectNode()).inputUiJson(json.createObjectNode()).defaultInputsJson(json.createObjectNode())
+                .inputSchemaJson(json.createObjectNode())
+                .inputUiJson(json.createObjectNode().set("patrol_template", json.createObjectNode().put("version",5)))
+                .defaultInputsJson(json.createObjectNode())
                 .outputMappingJson(json.createObjectNode()).requiredCapabilitiesJson(json.createArrayNode())
                 .createdAt(clock.instant()).updatedAt(clock.instant()).build());
         var actor = AccountPrincipal.fromAccount(Account.builder().accountId(UUID.randomUUID()).role(Role.ADMIN).build());
@@ -142,6 +144,22 @@ class PatrolRoutePersistenceTest {
             assertFalse(matchesEdited);
             var changed = new PatrolRouteService.Create(request.name(), inputs().put("patrol_repeat_count", 2));
             assertThrows(ConflictException.class, () -> tx.execute(status -> service.create(changed, key, actor, null)));
+            var patch = new PatrolRouteService.Speed(.60, .30);
+            var saved = tx.execute(status -> service.changeSpeed(id, patch, actor, null));
+            assertEquals(.60, saved.inputs().path("max_speed_mps").asDouble());
+            assertEquals(id, saved.routeId());
+            assertEquals(request.inputs().get("checkpoints"), saved.inputs().get("checkpoints"));
+            verify(patrol).validateSavedRouteInputs(any(Workflow.class), eq((ObjectNode) saved.inputs()));
+            assertThrows(BusinessRuleException.class, () -> tx.execute(status ->
+                    service.changeSpeed(id, new PatrolRouteService.Speed(.61, .60), actor, null)));
+            assertEquals(saved, tx.execute(status -> service.get(id)));
+            assertEquals(saved, tx.execute(status -> service.changeSpeed(id, patch, actor, null)));
+            assertEquals(saved, tx.execute(status -> service.create(request, key, actor, null)));
+            assertThrows(ConflictException.class, () -> tx.execute(status ->
+                    service.changeSpeed(id, new PatrolRouteService.Speed(.20, .30), actor, null)));
+            assertTrue(tx.execute(status -> service.matchesSavedRoute(workflow.getWorkflowId(), saved.inputs())).booleanValue());
+            assertFalse(tx.execute(status -> service.matchesSavedRoute(workflow.getWorkflowId(), stored.inputs())).booleanValue());
+            verify(audit).record(any(), eq("PATROL_ROUTE_SPEED_CHANGED"), eq("PatrolRoute"), eq(id), anyMap(), anyMap(), isNull());
         }
         verify(patrol, times(1)).prepareRouteTemplate(any(), eq(actor), isNull());
         verify(audit, times(1)).record(any(), eq("PATROL_ROUTE_CREATED"), eq("PatrolRoute"), any(), isNull(), anyMap(), isNull());

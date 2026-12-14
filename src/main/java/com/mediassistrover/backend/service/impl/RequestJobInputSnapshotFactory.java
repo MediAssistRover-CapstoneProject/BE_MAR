@@ -57,7 +57,7 @@ public class RequestJobInputSnapshotFactory {
     }
 
     public ObjectNode forWorkflow(Workflow workflow, JsonNode clientData) {
-        ObjectNode result = merged(workflow.getDefaultInputsJson(), clientData);
+        ObjectNode result = merged(com.mediassistrover.backend.service.PatrolWorkflowService.runtimeDefaults(workflow), clientData);
         applyVoiceNavigationDefaults(workflow, result, null);
         return result;
     }

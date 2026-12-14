@@ -163,7 +163,7 @@ public class PatrolWorkflowService {
     void validateSavedRouteInputs(Workflow template, ObjectNode inputs) {
         if (inputs.has("navigation_session_id"))
             throw new BusinessRuleException("A saved patrol route cannot pin a navigation session");
-        template.getDefaultInputsJson().fields().forEachRemaining(field -> {
+        runtimeDefaults(template).fields().forEachRemaining(field -> {
             if (!inputs.has(field.getKey())) inputs.set(field.getKey(), field.getValue().deepCopy());
         });
         validateTemplateInputs(template, inputs);
@@ -287,7 +287,7 @@ public class PatrolWorkflowService {
             throw new BusinessRuleException("Patrol requires 1..5 checkpoints");
         int repeats = request.repeatCount() == null ? 1 : request.repeatCount();
         if (repeats < 0 || repeats > 1000) throw new BusinessRuleException("Patrol repeatCount must be 0 (continuous) or 1..1000");
-        double speed = request.maxSpeedMps() == null ? .25 : request.maxSpeedMps();
+        double speed = request.maxSpeedMps() == null ? PatrolTemplateDefinition.DEFAULT_SPEED_MPS : request.maxSpeedMps();
         int moveTimeout = request.moveTimeoutSec() == null ? 60 : request.moveTimeoutSec();
         int window = request.sensingWindowSec() == null ? 12 : request.sensingWindowSec();
         if (speed < .05 || speed > .60 || !Double.isFinite(speed) || moveTimeout < 15 || moveTimeout > 120 || window < 1 || window > 30)
@@ -402,6 +402,22 @@ public class PatrolWorkflowService {
         JsonNode runtime = schema.deepCopy();
         ((ObjectNode) runtime.at("/properties/max_speed_mps")).put("maximum", .60);
         return runtime;
+    }
+
+    /** Upgrade only the original continuous patrol default. Never mutate the published graph or its hash. */
+    public static JsonNode runtimeDefaults(Workflow workflow) {
+        var defaults = workflow.getDefaultInputsJson();
+        if (!(defaults instanceof ObjectNode object) || !isTemplate(workflow)
+                || workflow.getVersionNo() != 1 || workflow.getSchemaVersion() != 3 || workflow.getGraphVersion() != 3)
+            return defaults;
+        int version = workflow.getInputUiJson().at("/patrol_template/version").asInt();
+        if (!(version == 5 && PatrolTemplateDefinition.CODE.equals(workflow.getWorkflowCode())
+                || version == 6 && PatrolTemplateDefinition.V6_CODE.equals(workflow.getWorkflowCode())))
+            return defaults;
+        JsonNode value = object.path("max_speed_mps");
+        if (!value.isNumber() || value.decimalValue().compareTo(java.math.BigDecimal.valueOf(.25)) != 0)
+            return defaults;
+        return object.deepCopy().put("max_speed_mps", PatrolTemplateDefinition.DEFAULT_SPEED_MPS);
     }
 
     private void validateTemplateInputs(Workflow workflow, JsonNode inputs) {
@@ -577,7 +593,7 @@ public class PatrolWorkflowService {
         var expected = PatrolTemplateDefinition.graph(json, count, workflow.getWorkflowCode(),version);
         if (!sameJson(runtimeInputSchema(workflow), expected.workflow().inputSchemaJson())
                 || !sameJson(workflow.getInputUiJson(), expected.workflow().inputUiJson())
-                || !sameJson(workflow.getDefaultInputsJson(), expected.workflow().defaultInputsJson())
+                || !sameJson(runtimeDefaults(workflow), expected.workflow().defaultInputsJson())
                 || !sameJson(workflow.getOutputMappingJson(), expected.workflow().outputMappingJson())
                 || !sameJson(workflow.getRequiredCapabilitiesJson(), expected.workflow().requiredCapabilitiesJson()))
             throw new BusinessRuleException("Patrol template inputs differ from the generated definition");

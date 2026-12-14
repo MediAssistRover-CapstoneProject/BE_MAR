@@ -54,5 +54,19 @@ class PatrolRouteHttpTest {
         mvc.perform(post(path).header("Idempotency-Key", "invalid").contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(request)))
                 .andExpect(status().isBadRequest());
         verify(service, times(1)).create(any(), any(), any(), any());
+        for (double requested : List.of(.05, .45, .60)) {
+            var speed = new PatrolRouteService.Speed(requested, .25);
+            when(service.changeSpeed(eq(id), eq(speed), any(), any())).thenReturn(new PatrolRouteService.Result(
+                    id, request.name(), workflow, inputs.deepCopy().put("max_speed_mps", requested), response.createdAt()));
+            mvc.perform(patch(path + "/" + id + "/speed").contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsBytes(speed))).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.inputs.max_speed_mps").value(requested));
+        }
+        for (String invalid : List.of("{}", "{\"maxSpeedMps\":0.04}", "{\"maxSpeedMps\":0.61}",
+                "{\"maxSpeedMps\":0.45,\"expectedMaxSpeedMps\":0.61}")) {
+            mvc.perform(patch(path + "/" + id + "/speed").contentType(MediaType.APPLICATION_JSON)
+                    .content(invalid)).andExpect(status().isBadRequest());
+        }
+        verify(service, times(3)).changeSpeed(any(), any(), any(), any());
     }
 }

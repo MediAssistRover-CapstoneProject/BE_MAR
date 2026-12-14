@@ -19,6 +19,7 @@ final class PatrolTemplateDefinition {
     static final int MAX_CHECKPOINTS = 11;
     static final String V4_CODE = "WF_PATROL_TEMPLATE_V4";
     static final String CODE = "WF_PATROL_TEMPLATE_V5";
+    static final double DEFAULT_SPEED_MPS = .35;
     static final String V6_CODE = "WF_PATROL_TEMPLATE_V6";
     static final String SHORT_OBSERVATION_CAPABILITY = "patrol-fall-short-v1";
     static final String CONTINUOUS_FALL_CAPABILITY = "continuous-fall-v1";
@@ -153,7 +154,8 @@ final class PatrolTemplateDefinition {
         choices.addObject().putArray("required").add("endpoint_group_id");
         var ui = json.createObjectNode();
         ui.putObject("patrol_template").put("version", version).put("checkpointCount", count);
-        var defaults = json.createObjectNode().put("patrol_repeat_count", 1).put("max_speed_mps", .25);
+        var defaults = json.createObjectNode().put("patrol_repeat_count", 1)
+                .put("max_speed_mps", version >= 5 ? DEFAULT_SPEED_MPS : .25);
         int duration = actions.stream().mapToInt(action -> action.timeoutSec() * action.maxVisits()).sum() + 300;
         var workflow = new WorkflowUpsertRequest(code, 1, dynamic ? "Tuần tra linh hoạt" : "Tuần tra " + count + " điểm", "PATROL",
                 deferBlocked ? "Continuous patrol with one round-end retry for blocked direct checkpoints"

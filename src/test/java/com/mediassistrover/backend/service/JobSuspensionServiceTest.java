@@ -59,6 +59,33 @@ class JobSuspensionServiceTest {
         when(localization.localized(robot.getRobotId(),link)).thenReturn(true);when(navigation.ready(eq(robot),eq(link),any())).thenReturn("profile");
     }
 
+    @Test void onlyFirstVoiceHoldOnActivePatrolMoveAcceleratesStop(){
+        var publisher=mock(ApplicationEventPublisher.class);
+        ReflectionTestUtils.setField(service,"updates",publisher);
+        var voice=UUID.randomUUID();
+        service.request(job,"VOICE",voice);
+        service.request(job,"VOICE",voice);
+        service.request(job,"INCIDENT",UUID.randomUUID());
+        verify(publisher,times(1)).publishEvent(new JobSuspensionService.VoicePatrolStop(job.getJobId(),move.getJobStepId()));
+        verify(wakeups,times(3)).request(job);
+    }
+
+    @Test void lateStopCannotAdvanceResumedPatrolOrConsumeWorkForAnotherStep(){
+        var orchestrator=mock(WorkflowOrchestratorService.class,CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(orchestrator,"jobs",jobs);
+        var work=mock(WorkflowOrchestrationWorkRepository.class);
+        ReflectionTestUtils.setField(orchestrator,"work",work);
+        when(jobs.lockById(job.getJobId())).thenReturn(Optional.of(job));
+        var requested=new JobSuspensionService.VoicePatrolStop(job.getJobId(),move.getJobStepId());
+        orchestrator.advanceVoiceStop(requested);
+        job.setStatus(JobStatus.SUSPENDING);
+        orchestrator.advanceVoiceStop(new JobSuspensionService.VoicePatrolStop(job.getJobId(),UUID.randomUUID()));
+        verifyNoInteractions(work);
+        when(work.findForUpdate(job.getJobId())).thenReturn(Optional.empty());
+        orchestrator.advanceVoiceStop(requested);
+        verify(work).findForUpdate(job.getJobId());
+    }
+
     @Test void independentReasonsKeepSameJobSuspendedUntilAllClear(){
         UUID original=job.getJobId(),voice=UUID.randomUUID(),incident=UUID.randomUUID();
         service.request(job,"VOICE",voice);service.request(job,"INCIDENT",incident);

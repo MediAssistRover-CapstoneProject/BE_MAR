@@ -10,6 +10,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionalEventListener;
+import java.util.concurrent.*;
 
 @Component @RequiredArgsConstructor @Slf4j
 @ConditionalOnProperty(name="app.operations.scheduler-enabled",havingValue="true",matchIfMissing=true)
@@ -21,6 +23,28 @@ public class WorkflowOrchestrationScheduler {
     private final JobUiEventStream uiEvents;
     private final RobotRealtimeEventStream robotEvents;
     private final java.time.Clock clock;
+    private final ExecutorService voiceStops=new ThreadPoolExecutor(0,1,30,TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(16),Thread.ofPlatform().daemon().name("mar-patrol-voice-stop").factory());
+
+    // AFTER_COMMIT keeps the durable work and the hold visible to a fresh transaction.
+    // The periodic scheduler remains responsible for retries and rejection handling.
+    @TransactionalEventListener
+    public void onVoiceStop(JobSuspensionService.VoicePatrolStop event) {
+        try {
+            voiceStops.execute(()->{
+                try { orchestrator.advanceVoiceStop(event); }
+                catch(RuntimeException ex) {
+                    log.warn("Voice stop for Job {} deferred to scheduled work",event.jobId(),ex);
+                }
+            });
+        } catch(RejectedExecutionException ex) {
+            log.warn("Voice stop queue busy for Job {}, using scheduled work",event.jobId());
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    void stopVoiceExecutor(){voiceStops.shutdown();}
+
     @Scheduled(fixedDelayString="${app.workflow.orchestration-delay-ms:500}")
     public void runPending() {
         for (var id:work.findPending(PageRequest.of(0,32))) {

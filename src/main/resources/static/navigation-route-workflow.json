@@ -83,7 +83,7 @@
         "sequenceNo": 1,
         "paramsJson": {
           "mode": "NORMAL",
-          "max_speed_mps": 0.6
+          "max_speed_mps": 0.35
         },
         "inputMappingJson": {
           "map_id": {
@@ -108,7 +108,7 @@
         "sequenceNo": 2,
         "paramsJson": {
           "mode": "NORMAL",
-          "max_speed_mps": 0.6
+          "max_speed_mps": 0.35
         },
         "inputMappingJson": {
           "map_id": {
@@ -133,7 +133,7 @@
         "sequenceNo": 3,
         "paramsJson": {
           "mode": "NORMAL",
-          "max_speed_mps": 0.6
+          "max_speed_mps": 0.35
         },
         "inputMappingJson": {
           "map_id": {
@@ -158,7 +158,7 @@
         "sequenceNo": 4,
         "paramsJson": {
           "mode": "NORMAL",
-          "max_speed_mps": 0.6
+          "max_speed_mps": 0.35
         },
         "inputMappingJson": {
           "map_id": {

@@ -19,6 +19,7 @@ import java.util.*;
 @Service @RequiredArgsConstructor
 public class JobSuspensionService {
     public static final String LOCALIZATION_RETRY = "LOCALIZATION_RETRY";
+    public record VoicePatrolStop(UUID jobId, UUID stepId) {}
     private final JobRepository jobs;
     private final RobotRepository robots;
     private final JobSuspensionHoldRepository holds;
@@ -76,6 +77,10 @@ public class JobSuspensionService {
             job.setSuspendedMapAssetHash(job.getMap()==null?null:job.getMap().getAssetHash());
             job.setStatus(JobStatus.SUSPENDING);
             event(job,"JOB_SUSPEND_REQUESTED",source,sourceId);
+            JobStep selected=job.getSelectedJobStep();
+            if ("VOICE".equals(source) && selected!=null && "MOVE".equals(selected.getStepTypeSnapshot())) {
+                updates.publishEvent(new VoicePatrolStop(job.getJobId(),selected.getJobStepId()));
+            }
         }
         wakeups.request(job);
     }

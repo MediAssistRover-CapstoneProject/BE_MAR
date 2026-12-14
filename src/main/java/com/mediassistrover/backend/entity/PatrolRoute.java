@@ -30,4 +30,8 @@ public class PatrolRoute {
     private UUID requestKey;
     @Column(name = "request_fingerprint", length = 64, columnDefinition = "CHAR(64)")
     private String requestFingerprint;
+
+    public void replaceInputs(JsonNode validatedInputs) {
+        this.inputs = validatedInputs.deepCopy();
+    }
 }

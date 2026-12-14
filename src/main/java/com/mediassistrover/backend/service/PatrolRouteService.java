@@ -14,6 +14,8 @@ import com.mediassistrover.backend.repository.PatrolRouteRepository;
 import com.mediassistrover.backend.security.AccountPrincipal;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -31,6 +33,8 @@ import java.util.UUID;
 @Service @RequiredArgsConstructor
 public class PatrolRouteService {
     public record Create(@NotBlank @Size(max = 160) String name, @NotNull JsonNode inputs) { }
+    public record Speed(@NotNull @DecimalMin("0.05") @DecimalMax("0.60") Double maxSpeedMps,
+                        @DecimalMin("0.05") @DecimalMax("0.60") Double expectedMaxSpeedMps) { }
     public record Result(UUID routeId, String name, UUID workflowId, JsonNode inputs, Instant createdAt) { }
 
     private final PatrolRouteRepository routes;
@@ -92,6 +96,32 @@ public class PatrolRouteService {
                 .requestKey(key).requestFingerprint(fingerprint).build());
         audit.record(accounts.getReferenceById(actor.accountId()), "PATROL_ROUTE_CREATED", "PatrolRoute", route.getRouteId(),
                 null, Map.of("name", name, "workflowId", workflow.getWorkflowId(), "checkpointCount", frozen.path("checkpoints").size()), metadata);
+        return result(route);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Result changeSpeed(UUID id, Speed request, AccountPrincipal actor, RequestMetadata metadata) {
+        if (request.maxSpeedMps() == null || !Double.isFinite(request.maxSpeedMps())
+                || request.maxSpeedMps() < .05 || request.maxSpeedMps() > .60)
+            throw new BusinessRuleException("Saved patrol route speed must be 0.05..0.60 m/s");
+        var route = routes.findForUpdateByRouteId(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Patrol route not found: " + id));
+        var template = route.getWorkflow();
+        if (template.getStatus() != WorkflowStatus.PUBLISHED || !template.isAcceptsNewJobs()
+                || !PatrolWorkflowService.isTemplate(template) || !(route.getInputs() instanceof ObjectNode inputs))
+            throw new BusinessRuleException("The saved patrol template is unavailable");
+        double before = inputs.path("max_speed_mps").asDouble(PatrolTemplateDefinition.DEFAULT_SPEED_MPS);
+        double after = request.maxSpeedMps();
+        if (inputs.hasNonNull("max_speed_mps") && Double.compare(before, after) == 0)
+            return result(route);
+        if (request.expectedMaxSpeedMps() != null && Double.compare(before, request.expectedMaxSpeedMps()) != 0)
+            throw new ConflictException("Patrol speed changed. Reload the route before editing.");
+        ObjectNode updated = inputs.deepCopy().put("max_speed_mps", after);
+        patrol.validateSavedRouteInputs(template, updated);
+        // Keep the original create-request fingerprint for an idempotent POST replay.
+        route.replaceInputs(updated);
+        audit.record(accounts.getReferenceById(actor.accountId()), "PATROL_ROUTE_SPEED_CHANGED", "PatrolRoute",
+                id, Map.of("max_speed_mps", before), Map.of("max_speed_mps", after), metadata);
         return result(route);
     }
 

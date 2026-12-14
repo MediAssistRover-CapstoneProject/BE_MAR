@@ -65,6 +65,20 @@ class NavigationMoveSpeedTest {
         }
     }
 
+    @Test void legacyPatrolDefaultIsUpgradedWithoutChangingSignedJson() {
+        for (int version : new int[] {5,6}) {
+            var code = PatrolTemplateDefinition.code(11, version);
+            var current = PatrolTemplateDefinition.graph(json, 11, code, version).workflow();
+            var legacy = json.createObjectNode().put("patrol_repeat_count", 1).put("max_speed_mps", .25);
+            var workflow = Workflow.builder().workflowCode(code).serviceType("PATROL").inputUiJson(current.inputUiJson())
+                    .schemaVersion(3).graphVersion(3).versionNo(1).defaultInputsJson(legacy).build();
+            assertEquals(.35, PatrolWorkflowService.runtimeDefaults(workflow).path("max_speed_mps").asDouble());
+            assertEquals(.25, workflow.getDefaultInputsJson().path("max_speed_mps").asDouble());
+            legacy.put("max_speed_mps", .20);
+            assertSame(legacy, PatrolWorkflowService.runtimeDefaults(workflow));
+        }
+    }
+
     @Test void voiceInvitationRetainsTheDefaultAndAcceptsTheNewMaximum() throws Exception {
         try (var stream = getClass().getResourceAsStream("/static/voice-navigation-workflow.json")) {
             var workflow = json.readTree(stream).get("workflow");

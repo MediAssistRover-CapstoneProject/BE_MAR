@@ -52,6 +52,16 @@ public class PatrolRouteController {
         return routes.get(id);
     }
 
+    @PatchMapping("/admin/patrol-routes/{id}/speed")
+    @PreAuthorize("hasRole('ADMIN')")
+    @Operation(summary = "Change the speed of a saved patrol route",
+            description = "Applies to future uses of this route. Existing schedules and jobs keep their original inputs.")
+    public PatrolRouteService.Result speed(@PathVariable UUID id,
+            @Valid @RequestBody PatrolRouteService.Speed body,
+            @AuthenticationPrincipal AccountPrincipal actor, HttpServletRequest request) {
+        return routes.changeSpeed(id, body, actor, RequestMetadataFactory.from(request));
+    }
+
     @PostMapping("/admin/patrol-routes") @ResponseStatus(HttpStatus.CREATED)
     @PreAuthorize("hasRole('ADMIN')")
     @Operation(summary = "Save a named patrol route without scheduling or starting it",

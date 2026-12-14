@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mediassistrover.backend.dto.common.DeletionContracts.*;
 import com.mediassistrover.backend.entity.Account;
 import com.mediassistrover.backend.exception.*;
+import com.mediassistrover.backend.mapping.MapBinaryStorage;
 import com.mediassistrover.backend.repository.RoomRepository;
 import com.mediassistrover.backend.service.SosMonitoringRoomService;
 import jakarta.persistence.EntityManager;
@@ -32,12 +33,12 @@ public class MapHardDeleteService {
     private final EntityManager em;
     private final Clock clock;
 
-    private record Scope(String table, String column, List<UUID> ids) {
+    private record Scope(String table, String column, List<?> ids) {
         String where(String alias) {
             return ids.isEmpty() ? "1=0" : (alias.isEmpty() ? "" : alias + ".") + q(column)
                     + " IN (" + String.join(",", Collections.nCopies(ids.size(), "?")) + ")";
         }
-        Object[] args() { return ids.stream().map(MapHardDeleteService::key).toArray(); }
+        Object[] args() { return ids.stream().map(id -> id instanceof UUID uuid ? key(uuid) : id).toArray(); }
     }
     private record Column(String child, String parent) { }
     private record Reference(String child, List<Column> columns) { }
@@ -130,7 +131,7 @@ public class MapHardDeleteService {
         var scopes = new LinkedHashMap<String, Scope>();
         add(scopes, "MapPresentation", "map_id", id);
         add(scopes, "MapArtifact", "map_id", id);
-        add(scopes, "MapBinaryAsset", "map_id", id);
+        scopes.put("MapBinaryAsset", new Scope("MapBinaryAsset", "asset_key", ownedMapKeys(id)));
         add(scopes, "RobotNavigationSession", "map_id", id);
         add(scopes, "RobotNavigationProfile", "map_id", id);
         scopes.put("AiSensingProfile", new Scope("AiSensingProfile", "zone_id", zones));
@@ -147,6 +148,12 @@ public class MapHardDeleteService {
         add(scopes, "Zone", "map_id", id);
         add(scopes, "Map", "map_id", id);
         return new Plan(scopes, List.copyOf(candidates), shared.size());
+    }
+
+    // V39 stores immutable keys. Only the two per-map import keys belong to
+    // this catalog entry. Other maps may share the same hash or source archive.
+    static List<String> ownedMapKeys(UUID id) {
+        return List.of(MapBinaryStorage.mapKey(id, "map.yaml"), MapBinaryStorage.mapKey(id, "map.pgm"));
     }
 
     private Set<UUID> drawingRooms(Object value, UUID mapId) {

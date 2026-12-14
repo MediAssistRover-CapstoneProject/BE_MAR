@@ -106,7 +106,7 @@ public class StaffQrDeliveryWorkflowFactory {
         var target = inputs(Map.of("map_id", "map_id"));
         target.putObject("endpoint_id").put("$ref", "/outputs/PREPARE_SOS/data/endpoint_id");
         add(branch, "SOS", "MOVE", StepType.MOVE, "Mang hàng về phòng SOS", 180,
-                json.createObjectNode().put("mode", "NORMAL").put("max_speed_mps", .25), target);
+                json.createObjectNode().put("mode", "NORMAL").put("max_speed_mps", .35), target);
         add(branch, "SOS", "ARRIVAL", StepType.DATA_SERVICE, "Thông báo hàng đã tới phòng SOS", 15,
                 json.createObjectNode().put("service_key", DeliverySosHandoverService.KEY), json.createObjectNode());
         var arrivalSpeech = json.createObjectNode().put("action", "SPEAK").put("prompt_key", "DELIVERY_AT_SOS");

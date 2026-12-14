@@ -11,6 +11,9 @@ import java.util.Optional;
 import java.util.UUID;
 
 public interface PatrolRouteRepository extends JpaRepository<PatrolRoute, UUID> {
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    Optional<PatrolRoute> findForUpdateByRouteId(UUID routeId);
+
     Optional<PatrolRoute> findByCreatedByAccountIdAndRequestKey(UUID accountId, UUID requestKey);
     Page<PatrolRoute> findByWorkflowStatusAndWorkflowAcceptsNewJobsTrue(WorkflowStatus status, Pageable page);
     List<PatrolRoute> findByWorkflowWorkflowId(UUID workflowId);

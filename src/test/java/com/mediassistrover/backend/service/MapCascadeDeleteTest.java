@@ -3,6 +3,7 @@ package com.mediassistrover.backend.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.exception.*;
+import com.mediassistrover.backend.mapping.MapBinaryStorage;
 import com.mediassistrover.backend.repository.RoomRepository;
 import com.mediassistrover.backend.service.impl.MapHardDeleteService;
 import jakarta.persistence.EntityManager;
@@ -45,7 +46,8 @@ public class MapCascadeDeleteTest {
             CREATE TABLE Endpoint(endpoint_id BINARY(16) PRIMARY KEY,map_id BINARY(16) NOT NULL REFERENCES Map(map_id),room_id BINARY(16) REFERENCES Room(room_id),zone_id BINARY(16) REFERENCES Zone(zone_id),UNIQUE(endpoint_id,map_id));
             CREATE TABLE EndpointGroupMember(endpoint_group_id BINARY(16),endpoint_id BINARY(16),map_id BINARY(16),PRIMARY KEY(endpoint_group_id,endpoint_id),FOREIGN KEY(endpoint_group_id,map_id) REFERENCES EndpointGroup(endpoint_group_id,map_id),FOREIGN KEY(endpoint_id,map_id) REFERENCES Endpoint(endpoint_id,map_id));
             CREATE TABLE MapPresentation(map_id BINARY(16) PRIMARY KEY REFERENCES Map(map_id),draft_json LONGVARCHAR,published_json LONGVARCHAR);
-            CREATE TABLE MapBinaryAsset(map_id BINARY(16) PRIMARY KEY REFERENCES Map(map_id));
+            CREATE TABLE MapBinaryAsset(asset_key VARCHAR(128) PRIMARY KEY,content_hash CHAR(64) NOT NULL,
+                byte_size INT NOT NULL,payload LONGBLOB NOT NULL,created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6));
             CREATE TABLE MapArtifact(map_id BINARY(16) PRIMARY KEY REFERENCES Map(map_id));
             CREATE TABLE Robot(robot_id BINARY(16) PRIMARY KEY,current_map_id BINARY(16) REFERENCES Map(map_id),map_asset_hash VARCHAR(64),status VARCHAR(32));
             CREATE TABLE RobotNavigationProfile(robot_id BINARY(16) PRIMARY KEY,map_id BINARY(16) REFERENCES Map(map_id));
@@ -67,7 +69,7 @@ public class MapCascadeDeleteTest {
         jdbc.update("INSERT INTO Endpoint VALUES(?,?,?,?)", key(point), key(map), key(room), key(zone));
         jdbc.update("INSERT INTO EndpointGroupMember VALUES(?,?,?)", key(group), key(point), key(map));
         jdbc.update("INSERT INTO MapPresentation VALUES(?,NULL,?)", key(map), drawing(room));
-        jdbc.update("INSERT INTO MapBinaryAsset VALUES(?)", key(map));
+        insertAsset(MapBinaryStorage.mapKey(map,"map.yaml"));
         jdbc.update("INSERT INTO MapArtifact VALUES(?)", key(map));
         jdbc.update("INSERT INTO Robot VALUES(?,?,'hash','IDLE')", key(robot), key(map));
         jdbc.update("INSERT INTO RobotNavigationProfile VALUES(?,?)", key(robot), key(map));
@@ -78,6 +80,32 @@ public class MapCascadeDeleteTest {
         jdbc.update("INSERT INTO DetectionEvent VALUES(?,?)", key(UUID.randomUUID()), key(map));
         jdbc.update("INSERT INTO RobotLocationHistory VALUES(?,?)", key(UUID.randomUUID()), key(map));
         when(rooms.lockById(room)).thenReturn(Optional.of(Room.builder().roomId(room).build()));
+    }
+
+    void insertAsset(String assetKey) {
+        jdbc.update("INSERT INTO MapBinaryAsset(asset_key,content_hash,byte_size,payload) VALUES(?,?,?,?)",
+                assetKey, "a".repeat(64), 3, new byte[]{1,2,3});
+    }
+
+    @Test void impactAndDeleteUseOnlyExactMapKeysEvenWhenBlobsHaveTheSameContent() {
+        insertAsset(MapBinaryStorage.mapKey(map,"map.pgm"));
+        var retained = Set.of(MapBinaryStorage.mapKey(other,"map.pgm"), "maps/" + map + "/map.yaml.old",
+                "archives/" + UUID.randomUUID() + "/" + "a".repeat(64));
+        retained.forEach(this::insertAsset);
+        var impact = service.impact(map);
+        assertTrue(impact.canHardDelete(), impact.blockers().toString());
+        assertEquals(2L, impact.dependencies().get("MapBinaryAsset"));
+        assertEquals(5, count("MapBinaryAsset"));
+        var result = tx.execute(status -> service.delete(map, actor));
+        assertEquals(2L, result.deleted().get("MapBinaryAsset"));
+        assertEquals(retained, new HashSet<>(jdbc.queryForList("SELECT asset_key FROM MapBinaryAsset", String.class)));
+    }
+
+    @Test void archiveOnlyMapHasNoMapOwnedBytes() {
+        assertEquals(0L, service.impact(other).dependencies().get("MapBinaryAsset"));
+        var result = tx.execute(status -> service.delete(other, actor));
+        assertEquals(0L, result.deleted().get("MapBinaryAsset"));
+        assertEquals(1, count("MapBinaryAsset"));
     }
 
     @Test void deletesOwnedCatalogAndBytesTogetherWhilePreservingOtherMapAndUnrelatedRoom() {

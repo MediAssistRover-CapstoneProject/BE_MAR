@@ -38,7 +38,8 @@ public class NavigationRouteService {
         if(key==null||key.isBlank()||key.length()>150)throw new BusinessRuleException("Idempotency-Key is required, at most 150 characters");
         if(r.endpointIds()==null||r.endpointIds().isEmpty()||r.endpointIds().size()>20||r.endpointIds().stream().anyMatch(Objects::isNull))
             throw new BusinessRuleException("Route requires 1..20 endpoint IDs");
-        double speed=r.maxSpeedMps()==null?.6:r.maxSpeedMps();
+        // Preserve the original effective speed when retrying a previously saved request.
+        double speed=r.maxSpeedMps()==null?.35:r.maxSpeedMps();
         double angular=r.maxAngularSpeedRps()==null?NavigationRouteWorkflowFactory.DEFAULT_ANGULAR_RPS:r.maxAngularSpeedRps();
         NavigationRouteWorkflowFactory.requireSpeedLimits(speed, angular);
         // Serialize template creation through rollout, but do not hold Robot
@@ -52,6 +53,7 @@ public class NavigationRouteService {
                 ||!existing.getRequestDataJson().has("route_endpoint_ids"))
                 throw new ConflictException("Idempotency-Key belongs to another request");
             workflowId=UUID.fromString(existing.getRequestDataJson().path("workflow_id").asText());
+            if (r.maxSpeedMps()==null) speed=existing.getRequestDataJson().path("route_speed_mps").asDouble(speed);
         }else {
             sessions.requirePreflightReady(r.robotId(),r.navigationSessionId(),r.mapId());
             var points=new HashMap<UUID,com.mediassistrover.backend.entity.Endpoint>();

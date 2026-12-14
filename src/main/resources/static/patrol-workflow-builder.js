@@ -80,7 +80,7 @@
       </div>
       <ol id="patrolPoints"></ol><small id="patrolMapStatus" role="status">Chọn map để tải điểm đến.</small>
       <details><summary>Tốc độ và số vòng</summary><div class="fields">
-      <label>Tốc độ MOVE (m/s)<input id="patrolSpeed" type="number" min="0.05" max="0.60" step="0.01" value="0.25"></label>
+      <label>Tốc độ MOVE (m/s)<input id="patrolSpeed" type="number" min="0.05" max="0.60" step="0.01" value="0.35"></label>
       <label>Số vòng, 0 = liên tục<input id="patrolRepeats" type="number" min="0" max="1000" step="1" value="1"></label>
       </div></details></div>
       <button id="patrolRun" type="button">Chạy tuần tra</button>
