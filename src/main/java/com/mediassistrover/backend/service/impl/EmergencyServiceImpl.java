@@ -85,7 +85,24 @@ public class EmergencyServiceImpl implements EmergencyService {
         return new SosResponse(response(created.incident()),created.request().getServiceRequestId(),
                 created.alert().getAlertId(),created.job()==null?null:created.job().getJobId());
     }
-    @Override public DeviceIncidentStatusResponse getDeviceIncident(UUID id,DevicePrincipal actor){EmergencyIncident value=incident(id);deviceScope.requireIncidentOwner(value,actor);ServiceRequest request=requestRepository.findByRelatedIncidentId(id).orElse(null);Alert alert=alertRepository.findByIncidentIncidentId(id).stream().filter(a->"SOS".equals(a.getNotificationType())).min(Comparator.comparing(Alert::getCreatedAt)).orElse(null);Job job=request==null?null:jobRepository.findByServiceRequestServiceRequestId(request.getServiceRequestId()).stream().min(Comparator.comparing(Job::getQueuedAt).thenComparing(Job::getJobId)).orElse(null);return new DeviceIncidentStatusResponse(value.getIncidentId(),value.getRobot().getRobotId(),value.getMap()==null?null:value.getMap().getMapId(),value.getEndpoint()==null?null:value.getEndpoint().getEndpointId(),value.getSeverity(),value.getStatus(),value.getDescription(),value.getXM(),value.getYM(),value.getOccurredAt(),value.getAcknowledgedAt(),value.getResolvedAt(),value.getClosedAt(),request==null?null:request.getServiceRequestId(),request==null?null:request.getStatus(),alert==null?null:alert.getAlertId(),alert==null?null:alert.getStatus(),job==null?null:job.getJobId(),job==null?null:job.getStatus());}
+    @Override
+    public DeviceIncidentStatusResponse getDeviceIncident(UUID id, DevicePrincipal actor) {
+        EmergencyIncident value = incident(id);
+        deviceScope.requireIncidentOwner(value, actor);
+        ServiceRequest request = requestRepository.findByRelatedIncidentId(id).orElse(null);
+        Alert alert = alertRepository.findByIncidentIncidentId(id).stream()
+                .filter(a -> "SOS".equals(a.getNotificationType())).min(Comparator.comparing(Alert::getCreatedAt)).orElse(null);
+        Job job = request == null ? null : jobRepository.findByServiceRequestServiceRequestId(request.getServiceRequestId())
+                .stream().min(Comparator.comparing(Job::getQueuedAt).thenComparing(Job::getJobId)).orElse(null);
+        return new DeviceIncidentStatusResponse(value.getIncidentId(), value.getRobot().getRobotId(),
+                value.getMap() == null ? null : value.getMap().getMapId(),
+                value.getEndpoint() == null ? null : value.getEndpoint().getEndpointId(),
+                value.getSeverity(), value.getStatus(), value.getDescription(), value.getXM(), value.getYM(),
+                value.getOccurredAt(), value.getAcknowledgedAt(), value.getResolvedAt(), value.getClosedAt(),
+                request == null ? null : request.getServiceRequestId(), request == null ? null : request.getStatus(),
+                alert == null ? null : alert.getAlertId(), alert == null ? null : alert.getStatus(),
+                job == null ? null : job.getJobId(), job == null ? null : job.getStatus(), mediaSessions.sosStatus(value));
+    }
     @Override public IncidentResponse get(UUID id,boolean includeDeleted,AccountPrincipal actor){EmergencyIncident value=incident(id);staffScope.requireIncidentAccess(value,actor);if(!includeDeleted&&value.getArchivedAt()!=null)throw new ResourceNotFoundException("EmergencyIncident not found: "+id);return response(value);}
     @Override public Page<IncidentResponse> list(EmergencyIncidentStatus status,EmergencyIncidentSeverity severity,String type,UUID mapId,UUID roomId,Instant from,Instant to,boolean includeDeleted,AccountPrincipal actor,Pageable p){
         staffScope.requireCurrentStaffOrAdmin(actor);validateWindow(from,to);String normalized=normalize(type);
@@ -117,6 +134,7 @@ public class EmergencyServiceImpl implements EmergencyService {
         incident.setStatus(EmergencyIncidentStatus.ACKNOWLEDGED);
         incident.setAcknowledgedByAccount(account);
         incident.setAcknowledgedAt(now);
+        mediaSessions.incidentChanged(incident);
         audit(account, "EMERGENCY_ACKNOWLEDGED", incident, metadata);
         return response(incident);
     }
@@ -166,7 +184,9 @@ public class EmergencyServiceImpl implements EmergencyService {
     @Override public com.mediassistrover.backend.dto.common.DeletionContracts.DeletionImpactResponse deletionImpact(UUID id,AccountPrincipal actor){EmergencyIncident i=incident(id);staffScope.requireIncidentAccess(i,actor);if(actor.role()!=Role.ADMIN)throw new org.springframework.security.access.AccessDeniedException("Only ADMIN can inspect incident deletion impact");List<Alert> alerts=alertRepository.findByIncidentIncidentId(id);long requests=requestRepository.findByRelatedIncidentId(id).isPresent()?1:0;List<String> blockers=new ArrayList<>();if(!Set.of(EmergencyIncidentStatus.CLOSED,EmergencyIncidentStatus.FALSE_ALARM).contains(i.getStatus()))blockers.add("Incident must be CLOSED or FALSE_ALARM");if(alerts.stream().anyMatch(a->a.getStatus()!=AlertStatus.CLOSED))blockers.add("Incident has Alert that is not CLOSED");if(requests>0)blockers.add("Incident is still referenced by ServiceRequest");return new com.mediassistrover.backend.dto.common.DeletionContracts.DeletionImpactResponse(id,"EmergencyIncident",blockers.isEmpty(),blockers,Map.of("alerts",(long)alerts.size(),"serviceRequests",requests));}
     @Override @Transactional public com.mediassistrover.backend.dto.common.DeletionContracts.HardDeleteResponse forceDelete(UUID id,String reason,AccountPrincipal actor,RequestMetadata md){EmergencyIncident i=incidentForUpdate(id);staffScope.requireIncidentAccess(i,actor);Account account=staffScope.requireCurrentStaffOrAdmin(actor);if(actor.role()!=Role.ADMIN)throw new org.springframework.security.access.AccessDeniedException("Only ADMIN can hard-delete incident");var impact=deletionImpact(id,actor);if(!impact.canHardDelete())throw new BusinessRuleException(String.join(", ",impact.blockers()));long recipients=0;long alerts=0;for(Alert alert:alertRepository.findByIncidentIncidentId(id)){recipients+=recipientRepository.deleteByAlertAlertId(alert.getAlertId());alertRepository.delete(alert);alerts++;}incidentRepository.delete(i);var deleted=Map.of("EmergencyIncident",1L,"Alert",alerts,"AlertRecipient",recipients);auditService.record(account,"EMERGENCY_FORCE_DELETED","EmergencyIncident",id,null,Map.of("reason",reason,"deleted",deleted),md);return new com.mediassistrover.backend.dto.common.DeletionContracts.HardDeleteResponse(id,"EmergencyIncident",deleted);}
     private void releasePatrolHold(EmergencyIncident incident) {
-        if (incident.getRobot() != null) patrolInterruptions.release(incident.getRobot().getRobotId(), "INCIDENT", incident.getIncidentId());
+        if (incident.getRobot() == null) return;
+        mediaSessions.incidentChanged(incident);
+        patrolInterruptions.release(incident.getRobot().getRobotId(), "INCIDENT", incident.getIncidentId());
     }
     private SosResponse existing(ServiceRequest request,PiEnvelope<SosPayload> e){if(request.getRequestType()!=ServiceRequestType.EMERGENCY_SOS||request.getRequestedRobot()==null||!request.getRequestedRobot().getRobotId().equals(e.robotId()))throw new ConflictException("SOS operation key belongs to another request");if(request.getRequestDataJson().has("source_payload_hash") && !request.getRequestDataJson().path("source_payload_hash").asText().equals(wire.canonicalHash(objectMapper.valueToTree(e.payload()))))throw new ConflictException("SOS operation key reused with different payload");EmergencyIncident i=incident(request.getRelatedIncidentId());Alert a=alertRepository.findByOperationKey(operationKey(e)).orElseThrow();Job j=jobRepository.findByServiceRequestServiceRequestId(request.getServiceRequestId()).stream().findFirst().orElse(null);return new SosResponse(response(i),request.getServiceRequestId(),a.getAlertId(),j==null?null:j.getJobId());}
     private void validateEnvelope(PiEnvelope<?> e,DevicePrincipal actor){if(!"1.0".equals(e.protocolVersion())||!"EMERGENCY_SOS".equals(e.messageType()))throw new BusinessRuleException("Invalid SOS protocol or messageType");if(!actor.robotId().equals(e.robotId()))throw new BusinessRuleException("Envelope robotId does not match device token");if(e.jobId()!=null||e.jobStepId()!=null)throw new BusinessRuleException("SOS request must not specify jobId/jobStepId");if(e.occurredAt().isAfter(Instant.now(clock).plusSeconds(300)))throw new BusinessRuleException("occurredAt is too far in the future");}

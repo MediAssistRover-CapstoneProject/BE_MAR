@@ -3,6 +3,7 @@
 const $=id=>document.getElementById(id),sdk=window.LivekitClient;
 let room=null,current=null,refreshTimer=null,lastFrame=0,frameHandle=null;
 let accessToken='',signingIn=false,connecting=false,listPending=false;
+let staffSignedIn=false,declining=false;
 const manualCatalog=RobotDataCatalog.create({getToken:()=>accessToken});
 let manualCatalogEpoch=0,manualCatalogLoading=false,manualIncidents=[];
 let connectionGeneration=0;
@@ -192,7 +193,7 @@ async function loadManualCatalog(reload=false){
   }
 }
 function buttons(){
-  const active=!!room,busy=active||connecting;
+  const active=!!room,busy=active||connecting||declining;
   $('create').disabled=busy||!accessToken||manualCatalogLoading||!$('robot').value;
   $('robot').disabled=$('incident').disabled=$('reloadCallCatalog').disabled=busy||!accessToken||manualCatalogLoading;
   $('refresh').disabled=busy||listPending||!accessToken;
@@ -402,6 +403,7 @@ function authView(label){
 }
 function clearSignIn(label){
   accessToken='';
+  staffSignedIn=false;
   ++manualCatalogEpoch;manualCatalogLoading=false;manualIncidents=[];manualCatalog.invalidate();
   $('robot').replaceChildren(new Option('Chọn robot',''));
   $('incident').replaceChildren(new Option('Không chọn sự cố',''));
@@ -423,6 +425,7 @@ async function signIn(loadToken){
     if(account.mustChangePassword)throw Error('Đổi mật khẩu trước khi nhận SOS.');
     if(!['STAFF','ADMIN'].includes(account.role))throw Error('Cần tài khoản Staff/Admin.');
     accessToken=token;
+    staffSignedIn=account.role==='STAFF';
     $('staffLogin').reset();$('token').value='';
     authView('Đã đăng nhập · '+(account.fullName||account.username));
     message('Đang chờ phiên được giao.');
@@ -468,7 +471,7 @@ async function observerCredentials(session,generation){
 }
 async function connect(openSession){
   if(!sdk)throw Error('Chưa tải được WebRTC SDK.');
-  if(room||connecting)return;
+  if(room||connecting||declining)return;
   const generation=++connectionGeneration;
   connecting=true;buttons();
   try{
@@ -520,13 +523,33 @@ async function connect(openSession){
     throw e;
   }finally{connecting=false;buttons();}
 }
+function canDecline(session){
+  return staffSignedIn&&session.state==='RINGING'&&!!session.incidentId&&!session.staffAccountId;
+}
+async function declineSession(session){
+  if(!accessToken||room||connecting||declining||!canDecline(session))return;
+  const token=accessToken;
+  declining=true;buttons();
+  try{
+    const result=await api('/api/v1/media-sessions/'+session.sessionId+'/decline',{});
+    if(token!==accessToken)return;
+    if(result?.state==='ENDED'&&result.endReason==='STAFF_DECLINED'){
+      message('Đã từ chối phiên liên lạc. Sự cố vẫn cần xử lý.');
+    }else message('Trạng thái phiên đã thay đổi. Hãy kiểm tra lại.',true);
+  }catch(error){
+    if(token===accessToken)message(error.message,true);
+  }finally{
+    declining=false;buttons();
+    if(token===accessToken)await refresh();
+  }
+}
 async function refresh(){
-  if(!accessToken||room||connecting||listPending)return;
+  if(!accessToken||room||connecting||declining||listPending)return;
   const token=accessToken;
   listPending=true;buttons();
   try{
     const list=await api('/api/v1/media-sessions');
-    if(token!==accessToken||room||connecting)return;
+    if(token!==accessToken||room||connecting||declining)return;
     const sessions=$('sessions');
     sessions.replaceChildren();
     for(const session of list){
@@ -534,7 +557,20 @@ async function refresh(){
       text.textContent=session.sessionId+' · '+session.mode+' · '+session.state+' ';
       button.textContent='Nhận / Kết nối';
       button.onclick=()=>connect(()=>session).catch(e=>message(e.message,true));
-      li.append(text,button);sessions.append(li);
+      li.append(text,button);
+      if(canDecline(session)){
+        const decline=document.createElement('button');
+        decline.textContent=session.mode==='MONITOR'?'Từ chối xem camera':'Từ chối cuộc gọi';
+        decline.type='button';
+        decline.onclick=async()=>{
+          if(token!==accessToken||room||connecting||declining)return;
+          button.disabled=decline.disabled=true;
+          try{await declineSession(session);}
+          finally{button.disabled=decline.disabled=false;}
+        };
+        li.append(decline);
+      }
+      sessions.append(li);
     }
     if(!list.length){
       const li=document.createElement('li');

@@ -43,7 +43,7 @@
     });
     const repeat=Number(values.repeatCount),speed=Number(values.maxSpeedMps);
     if(values.repeatCount===''||values.repeatCount==null||!Number.isInteger(repeat)||repeat<0||repeat>1000)throw Error('Số vòng phải là số nguyên 0–1000; 0 là liên tục.');
-    if(values.maxSpeedMps===''||values.maxSpeedMps==null||!Number.isFinite(speed)||speed<.05||speed>.35)throw Error('Tốc độ phải từ 0,05 đến 0,35 m/s.');
+    if(values.maxSpeedMps===''||values.maxSpeedMps==null||!Number.isFinite(speed)||speed<.05||speed>.60)throw Error('Tốc độ phải từ 0,05 đến 0,60 m/s.');
     return {map_id:mapId,checkpoints:items,patrol_repeat_count:repeat,max_speed_mps:speed};
   }
   function scheduleRequest(values,workflowId,robotId,inputs){
@@ -80,7 +80,7 @@
       </div>
       <ol id="patrolPoints"></ol><small id="patrolMapStatus" role="status">Chọn map để tải điểm đến.</small>
       <details><summary>Tốc độ và số vòng</summary><div class="fields">
-      <label>Tốc độ MOVE (m/s)<input id="patrolSpeed" type="number" min="0.05" max="0.35" step="0.01" value="0.25"></label>
+      <label>Tốc độ MOVE (m/s)<input id="patrolSpeed" type="number" min="0.05" max="0.60" step="0.01" value="0.25"></label>
       <label>Số vòng, 0 = liên tục<input id="patrolRepeats" type="number" min="0" max="1000" step="1" value="1"></label>
       </div></details></div>
       <button id="patrolRun" type="button">Chạy tuần tra</button>

@@ -31,6 +31,7 @@ public class MqttPublicationPlans {
     private final MqttRolloutService rollout;
     private final com.mediassistrover.backend.validation.StepExecutionPolicy executionPolicy;
     private final com.mediassistrover.backend.service.RobotTaskArbitrationService arbitration;
+    private final org.springframework.context.ApplicationEventPublisher events;
     @org.springframework.beans.factory.annotation.Autowired
     private org.springframework.beans.factory.ObjectProvider<com.mediassistrover.backend.service.RobotBatteryPolicyService> batteryPolicy;
     public record Publication(UUID id,UUID robotId,UUID sessionId,JsonNode payload) { }
@@ -141,7 +142,11 @@ public class MqttPublicationPlans {
         if (!row.getTransportSessionId().equals(sessionId)) return;
         row.setAckPublishedAt(Instant.now(clock));
         if ("HELLO".equals(row.getMessageType()) && Boolean.TRUE.equals(row.getAccepted())) {
-            if (registry.owned(session) && sessionId.equals(session.getTransportSessionId())) session.setHandshakeAcked(true);
+            if (registry.owned(session) && sessionId.equals(session.getTransportSessionId()) && !session.isHandshakeAcked()) {
+                session.setHandshakeAcked(true);
+                if(session.getHelloJson()!=null && session.getHelloJson().hasNonNull("navigationSession"))
+                    events.publishEvent(new com.mediassistrover.backend.service.NavigationSessionService.AuthorizationChanged(session.getRobotId()));
+            }
         }
     }
 }

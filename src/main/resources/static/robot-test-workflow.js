@@ -46,7 +46,7 @@
       :capture.status==='RUNNING'?'Pi đang thu/nhận dạng. Nói sau tiếng bíp; text sẽ hiện khi STT hoàn tất.':'Đang chờ Pi bắt đầu thu âm; hãy đợi tiếng bíp.';
     return {text,spoken,status};
   }
-  function body(robotId,context,steps,speed,compartmentId){
+  function body(robotId,context,steps,speed,compartmentId,angular){
     if(!UUID.test(robotId||''))throw Error('Robot ID không hợp lệ.');
     if(!steps.length||steps.length>20)throw Error('Thêm từ 1 đến 20 step.');
     if(!/^[A-Za-z0-9_-]{1,64}$/.test(compartmentId))throw Error('Compartment ID không hợp lệ.');
@@ -55,6 +55,10 @@
       if(!UUID.test(context?.mapId||''))throw Error('Tải map và endpoint ở phần dẫn đường trước.');
       if(steps.some(s=>s.kind==='MOVE'&&s.mapId!==context.mapId))throw Error('Endpoint trong danh sách thuộc map khác; sửa danh sách trước.');
       if(!Number.isFinite(speed)||speed<.05||speed>.6)throw Error('Tốc độ MOVE từ 0,05 đến 0,60 m/s.');
+      if(angular!==undefined){
+        if(!Number.isFinite(angular)||angular<.1||angular>.8)throw Error('Tốc độ xoay từ 0,10 đến 0,80 rad/s.');
+        result.maxAngularSpeedRps=angular;
+      }
       result.mapId=context.mapId;result.navigationSessionId=context.sessionId||null;result.maxSpeedMps=speed;
     }
     return result;
@@ -70,6 +74,7 @@
     host.innerHTML=`<h2>Chạy workflow</h2>
       <p>Thêm các step theo thứ tự rồi chạy trong một job. Ví dụ: MOVE A → phát thông báo → WAIT 5 giây → MOVE B → mở servo → chờ xác nhận → đóng servo.</p>
       <small>Dùng Robot ID và token ADMIN ở đầu trang. Kết thúc job quét trước khi thử; MOVE dùng phiên map READY đang mở, không khởi tạo lại AMCL.</small>
+      <label>Trần tốc độ xoay (rad/s)<input id="testAngular" type="number" min="0.1" max="0.8" step="0.05" value="0.8"></label>
       <label>Trần tốc độ MOVE (m/s)<input id="testSpeed" type="number" min="0.05" max="0.6" step="0.05" value="0.35"></label>
       <details><summary>Cấu hình servo</summary><label>Compartment ID<input id="testCompartment" value="CART_MAIN" maxlength="64"></label>
       <button id="testConfig">Kiểm tra cấu hình Pi/BE</button><small id="testConfigStatus">Servo MG996R · S6 / ROS ID 4 · mở 2400 / đóng 1500. Chưa kiểm tra cấu hình.</small>
@@ -156,7 +161,7 @@
       return response.status===204?null:response.json();
     }
     async function mutate(action){if(state.busy)return;state.busy=true;render();try{await action();}catch(e){say(e.message,true);}finally{state.busy=false;render();}}
-    function payload(){return body(robot(),context(),state.steps,Number($('testSpeed').value),$('testCompartment').value.trim());}
+    function payload(){return body(robot(),context(),state.steps,Number($('testSpeed').value),$('testCompartment').value.trim(),Number($('testAngular').value));}
     function add(step){if(state.steps.length>=20)throw Error('Tối đa 20 step trong một workflow test.');state.steps.push(step);persist();render();}
     function loadEndpoints(){
       const nav=options.getNavigation();if(!nav?.meta)throw Error('Tải map và endpoint ở phần dẫn đường trước.');

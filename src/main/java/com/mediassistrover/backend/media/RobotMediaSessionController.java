@@ -29,6 +29,8 @@ public class RobotMediaSessionController {
     public MediaSessionService.View get(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor){return media.get(id,actor);}
     @PostMapping("/api/v1/media-sessions/{id}/accept") @PreAuthorize("hasAnyRole('ADMIN','STAFF')")
     public MediaSessionService.View accept(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor){return media.accept(id,actor);}
+    @PostMapping("/api/v1/media-sessions/{id}/decline") @PreAuthorize("hasAnyRole('ADMIN','STAFF')")
+    public MediaSessionService.View decline(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor){return media.decline(id,actor);}
     @PostMapping("/api/v1/media-sessions/{id}/join-token") @PreAuthorize("hasAnyRole('ADMIN','STAFF')")
     public MediaSessionService.Credentials join(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor){return media.staffToken(id,actor);}
     @PostMapping("/api/v1/media-sessions/{id}/observer-token") @PreAuthorize("hasAnyRole('ADMIN','STAFF')")

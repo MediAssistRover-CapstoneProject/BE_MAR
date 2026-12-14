@@ -207,6 +207,7 @@ public class MqttSessionRegistry {
                 value.path("y_m").decimalValue(),value.path("yaw_rad").decimalValue(),
                 e.time().minusMillis((long)(pose.path("age_sec").asDouble()*1000)),now);
         }
+        JsonNode previousHeartbeat=session.getHeartbeatJson();
         ObjectNode heartbeat=(ObjectNode)p.deepCopy();heartbeat.put("occurredAt",e.occurredAt());session.setHeartbeatJson(heartbeat);session.setLastHeartbeatAt(now);
         if(session.isDispatchReady()&&mappingOpen)for(var job:active)mappingCompletion.observe(job,p.path("mappingSession"),telemetry);
         if (next==RobotStatus.ERROR) session.setDispatchReady(false);
@@ -221,11 +222,18 @@ public class MqttSessionRegistry {
         }
         applicationEvents.publishEvent(new com.mediassistrover.backend.service.RobotRealtimeEventStream.Changed(e.robotId()));
         if(context!=null&&fresh(session)&&pose.path("fresh").asBoolean()
-                &&telemetry.path("localization").path("ready").asBoolean())
+                &&telemetry.path("localization").path("ready").asBoolean()){
+            // A new initialization invalidates the profile. Start the existing
+            // checked sync once on the first verified pose, never on every pose.
+            if(deployed==null && session.getHelloJson().hasNonNull("navigationSession")
+                    && (previousHeartbeat==null || !previousHeartbeat.at("/telemetry/map_pose/fresh").asBoolean()
+                    || previousHeartbeat.at("/telemetry/localization/initialization_revision").asLong(-1)!=context.getInitializationRevision())
+                    && navigationSessions.localized(e.robotId(),session))
+                applicationEvents.publishEvent(new MqttNavigationSync.Ready(e.robotId()));
             applicationEvents.publishEvent(new NavigationLivePoseService.Authorization(e.robotId(),session.getTransportSessionId(),
                 session.getProducerSessionId(),session.getConnectionId(),context.getSessionId(),context.getMap().getMapId(),
                 context.getMapAssetHash(),context.getInitializationRevision(),now.plusSeconds(15)));
-        else applicationEvents.publishEvent(new NavigationLivePoseService.Closed(e.robotId()));
+        } else applicationEvents.publishEvent(new NavigationLivePoseService.Closed(e.robotId()));
     }
 
     /** A future patrol does not impose its map on the robot's current physical operation. */

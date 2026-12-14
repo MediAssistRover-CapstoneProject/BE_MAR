@@ -38,9 +38,16 @@ ADMIN: POST `/api/v1/navigation-routes`, with a new `Idempotency-Key` header:
   "navigationSessionId": "<current READY session UUID>",
   "endpointIds": ["<A UUID>", "<B UUID>", "<C UUID>", "<D UUID>"],
   "maxSpeedMps": 0.60,
+  "maxAngularSpeedRps": 0.80,
   "submit": true
 }
 ```
+
+The optional limits apply to every MOVE in this route. `maxSpeedMps` accepts
+0.05–0.60 m/s and defaults to 0.60. `maxAngularSpeedRps` accepts 0.10–0.80
+rad/s and defaults to 0.80. The Pi must support `max_angular_speed_rps`
+before running these routes. The applied command can be lower depending
+on the hardware profile, map zones and obstacle clearance.
 
 Supply 1..20 saved endpoint IDs in visit order. BE creates, validates and
 publishes the matching workflow, then creates and submits one request. There

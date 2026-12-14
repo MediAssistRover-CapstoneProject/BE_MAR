@@ -387,8 +387,25 @@ public class PatrolWorkflowService {
         requireMap(mapId(workflow));
     }
 
+    /** V5/V6 map the speed from job inputs. Keep the signed definition, including the
+     * legacy 0.35 maximum, intact when checking its original compilation and hash. */
+    public static JsonNode runtimeInputSchema(Workflow workflow) {
+        JsonNode schema = workflow.getInputSchemaJson();
+        if (schema == null || !isTemplate(workflow) || workflow.getSchemaVersion() != 3
+                || workflow.getGraphVersion() != 3 || workflow.getVersionNo() != 1) return schema;
+        int version = workflow.getInputUiJson().at("/patrol_template/version").asInt();
+        boolean continuous = version == 5 && PatrolTemplateDefinition.CODE.equals(workflow.getWorkflowCode())
+                || version == 6 && PatrolTemplateDefinition.V6_CODE.equals(workflow.getWorkflowCode());
+        JsonNode cap = schema.at("/properties/max_speed_mps/maximum");
+        if (!continuous || !cap.isNumber() || cap.decimalValue().compareTo(java.math.BigDecimal.valueOf(.35)) != 0)
+            return schema;
+        JsonNode runtime = schema.deepCopy();
+        ((ObjectNode) runtime.at("/properties/max_speed_mps")).put("maximum", .60);
+        return runtime;
+    }
+
     private void validateTemplateInputs(Workflow workflow, JsonNode inputs) {
-        inputValidator.validate(workflow.getInputSchemaJson(), inputs);
+        inputValidator.validate(runtimeInputSchema(workflow), inputs);
         UUID mapId = requiredUuid(inputs, "map_id");
         requireMap(mapId);
         for (var checkpoint : templateCheckpoints(inputs)) requireTemplateCheckpoint(mapId, checkpoint);
@@ -558,7 +575,7 @@ public class PatrolWorkflowService {
                 || workflow.getGraphVersion() != 3 || workflow.getVersionNo() != 1 || workflow.getDefinitionHash() == null)
             throw new BusinessRuleException("Patrol template identity differs from its immutable definition");
         var expected = PatrolTemplateDefinition.graph(json, count, workflow.getWorkflowCode(),version);
-        if (!sameJson(workflow.getInputSchemaJson(), expected.workflow().inputSchemaJson())
+        if (!sameJson(runtimeInputSchema(workflow), expected.workflow().inputSchemaJson())
                 || !sameJson(workflow.getInputUiJson(), expected.workflow().inputUiJson())
                 || !sameJson(workflow.getDefaultInputsJson(), expected.workflow().defaultInputsJson())
                 || !sameJson(workflow.getOutputMappingJson(), expected.workflow().outputMappingJson())

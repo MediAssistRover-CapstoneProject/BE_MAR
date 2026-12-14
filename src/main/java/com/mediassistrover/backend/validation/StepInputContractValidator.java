@@ -174,8 +174,8 @@ public class StepInputContractValidator {
                 fields(
                         s,
                         n,
-                        pi ? Set.of("map_id", "endpoint_id", "mode", "max_speed_mps", "path_search")
-                                : Set.of("map_id", "endpoint_id", "mode", "max_speed_mps")
+                        pi ? Set.of("map_id", "endpoint_id", "mode", "max_speed_mps", "max_angular_speed_rps", "path_search")
+                                : Set.of("map_id", "endpoint_id", "mode", "max_speed_mps", "max_angular_speed_rps")
                 );
                 if(n.has("path_search")) GroupPathSearchPolicy.validate(n.get("path_search"));
 
@@ -213,11 +213,12 @@ public class StepInputContractValidator {
                         n,
                         "max_speed_mps",
                         0,
-                        .8,
+                        .6,
                         true,
                         required && modern,
                         template
                 );
+                number(s, n, "max_angular_speed_rps", .1, .8, false, false, template);
             }
 
             case CONTROL_HARDWARE -> {

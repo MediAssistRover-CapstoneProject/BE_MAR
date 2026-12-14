@@ -143,7 +143,9 @@ public class WorkflowOrchestratorService {
                 && job.getRobot() != null && arbitration.robotEventHeld(job.getRobot().getRobotId())) return;
         if(selected!=null && selected.getStatus()==JobStepStatus.FAILED && "MOVE".equals(selected.getStepTypeSnapshot())) {
             var localization=localizationRetryUsed(selected,visits) ? LocalizationContinuation.UNAVAILABLE
-                    : mqttDispatch.localizationContinuation(job,selected,now);
+                    : mqttDispatch.localizationContinuation(job,selected,now,
+                        WAIT_LOCALIZATION.equals(job.getErrorCode()) && job.getRobot()!=null
+                        && !arbitration.robotEventHeld(job.getRobot().getRobotId()));
             if(localization==LocalizationContinuation.WAIT
                     || localization==LocalizationContinuation.READY && arbitration.robotEventHeld(job.getRobot().getRobotId())) {
                 if(!WAIT_LOCALIZATION.equals(job.getErrorCode())) {

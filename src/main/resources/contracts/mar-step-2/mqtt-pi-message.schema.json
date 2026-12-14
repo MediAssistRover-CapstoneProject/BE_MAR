@@ -900,6 +900,11 @@
         "localization": {
           "type": "object",
           "properties": {
+            "scan_match": { "type": "number", "minimum": 0, "maximum": 1 },
+            "xy_std_m": { "type": "number", "minimum": 0 },
+            "yaw_std_rad": { "type": "number", "minimum": 0 },
+            "verification_sec": { "type": "number", "minimum": 0 },
+            "scan_bootstrap": { "type": "boolean" },
             "ready": {
               "type": "boolean"
             },

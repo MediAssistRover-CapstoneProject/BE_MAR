@@ -177,6 +177,7 @@ class MediaSessionTest {
                 .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).sosResponder(responder).build();
         session.setIncident(incident);
         session.setStaff(null);
+        session.setAcceptedAt(null);
         session.setState(MediaSession.State.RINGING);
         when(sessions.findTop100ByActiveRobotIdIsNotNullOrderByCreatedAtDesc()).thenReturn(List.of(session));
         when(events.isListening(session.getRobot().getRobotId())).thenReturn(true);
@@ -190,6 +191,299 @@ class MediaSessionTest {
         assertEquals(MediaSession.State.CONNECTING, service.accept(session.getSessionId(), target).state());
         assertThrows(AccessDeniedException.class, () -> service.staffToken(session.getSessionId(), other));
         assertEquals("staff-" + responder.getAccountId(), service.staffToken(session.getSessionId(), target).identity());
+    }
+
+    @Test void ringingSosUsesOriginalRingDeadlineEvenWhenDeviceReconnects() {
+        properties.setEnabled(true);
+        properties.setRingTimeoutSec(27);
+        var call=session();
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(call.getRobot())
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant.minusSeconds(11)).sosResponder(call.getStaff())
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).build();
+        call.setIncident(incident);
+        call.setState(MediaSession.State.RINGING);
+        call.setCreatedAt(instant.minusSeconds(8));
+        call.setStaff(null);
+        call.setAcceptedAt(null);
+        when(sessions.findFirstByRobotRobotIdAndIncidentIncidentIdOrderByCreatedAtDesc(
+                call.getRobot().getRobotId(),incident.getIncidentId())).thenReturn(Optional.of(call));
+
+        var status=service.sosStatus(incident);
+        assertEquals("WAITING",status.phase());
+        assertEquals(call.getSessionId(),status.sessionId());
+        assertEquals(MediaSession.Mode.ASSIST,status.mode());
+        assertEquals(instant.plusSeconds(19),status.ringDeadline());
+        assertEquals(status.ringDeadline(),service.sosStatus(incident).ringDeadline());
+        assertNull(status.acknowledgedAt());
+        incident.setAcknowledgedAt(instant);
+        incident.setStatus(EmergencyIncidentStatus.ACKNOWLEDGED);
+        var acknowledged=service.sosStatus(incident);
+        assertEquals("ACKNOWLEDGED",acknowledged.phase());
+        assertEquals(MediaSession.State.RINGING,acknowledged.state());
+        assertEquals(status.ringDeadline(),acknowledged.ringDeadline());
+        assertEquals(instant,acknowledged.acknowledgedAt());
+    }
+
+    @Test void unassignedSosCanReachItsOwnDeviceWithoutAnActiveMediaSession() {
+        properties.setEnabled(true);
+        var robot=Robot.builder().robotId(UUID.randomUUID()).build();
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(robot)
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant.minusSeconds(3))
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.NO_ACTIVE_SHIFT).build();
+        when(incidents.findByRobotRobotIdAndStatusInAndArchivedAtIsNull(eq(robot.getRobotId()),anyCollection()))
+                .thenReturn(List.of(incident));
+
+        var current=service.deviceCurrent(device(robot));
+        assertNull(current.session());
+        assertEquals("NO_RESPONDER",current.sosStatus().phase());
+        assertNull(current.sosStatus().sessionId());
+        assertNull(service.deviceCurrent(device(Robot.builder().robotId(UUID.randomUUID()).build())).sosStatus());
+        verify(sessions,never()).saveAndFlush(any());
+        verifyNoInteractions(gateway);
+    }
+
+    @Test void deviceCanRecoverAMissedRingButNotReplayAnOldTerminalPrompt() {
+        properties.setEnabled(true);
+        var call=session();
+        var robot=call.getRobot();
+        var principal=device(robot);
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(robot)
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant.minusSeconds(120)).sosResponder(call.getStaff())
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).build();
+        call.setIncident(incident);
+        call.setStaff(null);
+        call.setAcceptedAt(null);
+        call.setActiveRobotId(null);
+        call.setCreatedAt(instant.minusSeconds(120));
+        call.setState(MediaSession.State.EXPIRED);
+        call.setEndReason("STAFF_NOT_ANSWERED");
+        call.setEndedAt(instant.minusSeconds(3));
+        when(incidents.findByRobotRobotIdAndStatusInAndArchivedAtIsNull(eq(robot.getRobotId()),anyCollection()))
+                .thenReturn(List.of(incident));
+        when(sessions.findFirstByRobotRobotIdAndIncidentIncidentIdOrderByCreatedAtDesc(
+                robot.getRobotId(),incident.getIncidentId())).thenReturn(Optional.of(call));
+
+        var current=service.deviceCurrent(principal);
+        assertNull(current.session());
+        assertEquals("NO_ANSWER",current.sosStatus().phase());
+        assertEquals(call.getSessionId(),current.sosStatus().sessionId());
+        call.setEndedAt(instant.minusSeconds(46));
+        assertNull(service.deviceCurrent(principal).sosStatus());
+        assertEquals(EmergencyIncidentStatus.OPEN,incident.getStatus());
+        verify(sessions,never()).saveAndFlush(any());
+    }
+
+    @Test void lateIncidentAcknowledgementAfterAnUnansweredCallHasItsOwnNoticeWindow() {
+        properties.setEnabled(true);
+        var call=session();
+        var robot=call.getRobot();
+        var principal=device(robot);
+        Instant ack=instant.minusSeconds(4);
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(robot)
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.ACKNOWLEDGED)
+                .occurredAt(instant.minusSeconds(170)).acknowledgedAt(ack).sosResponder(call.getStaff())
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).build();
+        var other=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(robot)
+                .incidentType(EmergencyIncident.SUSPECTED_FALL_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant.minusSeconds(90)).build();
+        call.setIncident(incident);
+        call.setStaff(null);
+        call.setAcceptedAt(null);
+        call.setActiveRobotId(null);
+        call.setCreatedAt(instant.minusSeconds(170));
+        call.setState(MediaSession.State.EXPIRED);
+        call.setEndReason("STAFF_NOT_ANSWERED");
+        call.setEndedAt(instant.minusSeconds(110));
+        when(incidents.findByRobotRobotIdAndStatusInAndArchivedAtIsNull(eq(robot.getRobotId()),anyCollection()))
+                .thenReturn(List.of(incident,other));
+        when(sessions.findFirstByRobotRobotIdAndIncidentIncidentIdOrderByCreatedAtDesc(
+                robot.getRobotId(),incident.getIncidentId())).thenReturn(Optional.of(call));
+
+        var current=service.deviceCurrent(principal);
+        assertNull(current.session());
+        assertEquals(incident.getIncidentId(),current.sosStatus().incidentId());
+        assertEquals(call.getSessionId(),current.sosStatus().sessionId());
+        assertEquals("NO_ANSWER",current.sosStatus().phase());
+        assertEquals(call.getEndedAt(),current.sosStatus().endedAt());
+        assertEquals(ack,current.sosStatus().acknowledgedAt());
+        assertNull(current.sosStatus().ringDeadline());
+        verify(sessions,never()).saveAndFlush(any());
+    }
+
+    @Test void acknowledgementWithoutMediaExpiresAndDoesNotRenewWhenStatusIsRead() {
+        var robot=Robot.builder().robotId(UUID.randomUUID()).build();
+        var principal=device(robot);
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(robot)
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.ACKNOWLEDGED)
+                .occurredAt(instant.minusSeconds(200)).acknowledgedAt(instant.minusSeconds(44))
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.NO_ACTIVE_SHIFT).build();
+        when(incidents.findByRobotRobotIdAndStatusInAndArchivedAtIsNull(eq(robot.getRobotId()),anyCollection()))
+                .thenReturn(List.of(incident));
+
+        var status=service.deviceCurrent(principal).sosStatus();
+        assertEquals("ACKNOWLEDGED",status.phase());
+        assertNull(status.sessionId());
+        assertEquals(incident.getAcknowledgedAt(),status.acknowledgedAt());
+        incident.setAcknowledgedAt(instant.minusSeconds(46));
+        assertNull(service.deviceCurrent(principal).sosStatus());
+        assertEquals(incident.getAcknowledgedAt(),service.sosStatus(incident).acknowledgedAt());
+        verifyNoInteractions(gateway);
+    }
+
+    @Test void activeFallMonitorCarriesItsOwnAcknowledgementWithoutChangingItsMediaPhase() {
+        properties.setEnabled(true);
+        var review=session();
+        var robot=review.getRobot();
+        var principal=device(robot);
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(robot)
+                .incidentType(EmergencyIncident.SUSPECTED_FALL_TYPE).status(EmergencyIncidentStatus.ACKNOWLEDGED)
+                .occurredAt(instant.minusSeconds(61)).acknowledgedAt(instant.minusSeconds(3))
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).sosResponder(review.getStaff()).build();
+        review.setIncident(incident);
+        review.setMode(MediaSession.Mode.MONITOR);
+        when(sessions.findByActiveRobotId(robot.getRobotId())).thenReturn(Optional.of(review));
+
+        var status=service.deviceCurrent(principal).sosStatus();
+        assertEquals(incident.getIncidentId(),status.incidentId());
+        assertEquals(review.getSessionId(),status.sessionId());
+        assertEquals(MediaSession.Mode.MONITOR,status.mode());
+        assertEquals("ACTIVE",status.phase());
+        assertEquals(incident.getAcknowledgedAt(),status.acknowledgedAt());
+        verify(incidents,never()).findByRobotRobotIdAndStatusInAndArchivedAtIsNull(any(),anyCollection());
+    }
+
+    @Test void evenAdminCannotDeclineAnUnassignedSosForAnAbsentResponder() {
+        properties.setEnabled(true);
+        var call=session();
+        var admin=actor(Account.builder().accountId(UUID.randomUUID()).role(Role.ADMIN).build());
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(call.getRobot())
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant).sosRoutingStatus(EmergencyIncident.SosRoutingStatus.NO_ACTIVE_SHIFT).build();
+        call.setIncident(incident);
+        call.setStaff(null);
+        call.setAcceptedAt(null);
+        call.setState(MediaSession.State.RINGING);
+        assertThrows(AccessDeniedException.class,()->service.decline(call.getSessionId(),admin));
+        assertEquals(MediaSession.State.RINGING,call.getState());
+        assertNull(call.getEndedAt());
+        assertNull(incident.getAcknowledgedAt());
+        verifyNoInteractions(interruptions,events);
+    }
+
+    @Test void aClientEndReasonCannotTurnAnEndedAssistIntoAMissedRing() {
+        properties.setEnabled(true);
+        var call=session();
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(call.getRobot())
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant.minusSeconds(20)).sosResponder(call.getStaff())
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).build();
+        call.setIncident(incident);
+        var responder=actor(call.getStaff());
+        for(var forged:List.of("STAFF_NOT_ANSWERED","STAFF_DECLINED")) {
+            var error=assertThrows(BusinessRuleException.class,()->service.end(call.getSessionId(),forged,responder));
+            assertEquals("MEDIA_RESERVED_END_REASON",error.getMessage());
+        }
+        assertEquals(MediaSession.State.ACTIVE,call.getState());
+        // Older rows with a client-supplied reason must still be interpreted by state.
+        call.setActiveRobotId(null);
+        call.setEndedAt(instant);
+        call.setEndReason("STAFF_NOT_ANSWERED");
+        when(sessions.findFirstByRobotRobotIdAndIncidentIncidentIdOrderByCreatedAtDesc(
+                call.getRobot().getRobotId(),incident.getIncidentId())).thenReturn(Optional.of(call));
+
+        call.setState(MediaSession.State.ENDED);
+        assertEquals("ENDED",service.sosStatus(incident).phase());
+        call.setState(MediaSession.State.FAILED);
+        assertEquals("UNAVAILABLE",service.sosStatus(incident).phase());
+    }
+
+    @Test void onlyDesignatedResponderCanDeclineARoutedAssistAndIncidentRemainsOpen() {
+        properties.setEnabled(true);
+        var call=session();
+        var responder=actor(call.getStaff());
+        var other=actor(Account.builder().accountId(UUID.randomUUID()).role(Role.STAFF).build());
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(call.getRobot())
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant).sosResponder(call.getStaff())
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).build();
+        call.setIncident(incident);
+        call.setState(MediaSession.State.RINGING);
+        call.setStaff(null);
+        call.setAcceptedAt(null);
+        when(sessions.findFirstByRobotRobotIdAndIncidentIncidentIdOrderByCreatedAtDesc(
+                call.getRobot().getRobotId(),incident.getIncidentId())).thenReturn(Optional.of(call));
+
+        assertThrows(AccessDeniedException.class,()->service.decline(call.getSessionId(),other));
+        var admin=actor(Account.builder().accountId(UUID.randomUUID()).role(Role.ADMIN).build());
+        assertThrows(AccessDeniedException.class,()->service.decline(call.getSessionId(),admin));
+        assertEquals(MediaSession.State.RINGING,call.getState());
+        service.decline(call.getSessionId(),responder);
+        service.decline(call.getSessionId(),responder);
+        assertEquals(MediaSession.State.ENDED,call.getState());
+        assertEquals("STAFF_DECLINED",call.getEndReason());
+        assertNull(call.getActiveRobotId());
+        assertEquals("DECLINED",service.sosStatus(incident).phase());
+        assertEquals(EmergencyIncidentStatus.OPEN,incident.getStatus());
+        assertNull(incident.getAcknowledgedAt());
+        verify(interruptions,times(1)).release(call.getRobot().getRobotId(),"MEDIA",call.getSessionId());
+        verify(interruptions,never()).release(any(),eq("INCIDENT"),any());
+    }
+
+    @Test void deviceSeesRingingFallReviewAsMonitorWithoutAnAssistHold() {
+        properties.setEnabled(true);
+        var review=session();
+        var responder=actor(review.getStaff());
+        var robot=review.getRobot();
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(robot)
+                .incidentType(EmergencyIncident.SUSPECTED_FALL_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant).sosResponder(review.getStaff())
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).build();
+        review.setIncident(incident);
+        review.setMode(MediaSession.Mode.MONITOR);
+        review.setState(MediaSession.State.RINGING);
+        review.setStaff(null);
+        review.setAcceptedAt(null);
+        when(sessions.findByActiveRobotId(robot.getRobotId())).thenReturn(Optional.of(review));
+        when(events.isListening(robot.getRobotId())).thenReturn(true);
+
+        var principal=device(robot);
+        var status=service.deviceCurrent(principal).sosStatus();
+        assertEquals(MediaSession.Mode.MONITOR,status.mode());
+        assertEquals(EmergencyIncident.SUSPECTED_FALL_TYPE,status.incidentType());
+        assertEquals("WAITING",status.phase());
+        service.accept(review.getSessionId(),responder);
+        var accepted=service.deviceCurrent(principal).sosStatus();
+        assertEquals("CONNECTING",accepted.phase());
+        assertEquals(MediaSession.Mode.MONITOR,accepted.mode());
+        assertNull(accepted.ringDeadline());
+        assertEquals(EmergencyIncidentStatus.OPEN,incident.getStatus());
+        verifyNoInteractions(interruptions);
+    }
+
+    @Test void cannotAcceptOrDeclineAfterTheRingDeadlineWhileWaitingForMaintenance() {
+        properties.setEnabled(true);
+        var call=session();
+        var responder=actor(call.getStaff());
+        var incident=EmergencyIncident.builder().incidentId(UUID.randomUUID()).robot(call.getRobot())
+                .incidentType(EmergencyIncident.SOS_TYPE).status(EmergencyIncidentStatus.OPEN)
+                .occurredAt(instant.minusSeconds(100)).sosResponder(call.getStaff())
+                .sosRoutingStatus(EmergencyIncident.SosRoutingStatus.ASSIGNED).build();
+        call.setIncident(incident);
+        call.setStaff(null);
+        call.setAcceptedAt(null);
+        call.setState(MediaSession.State.RINGING);
+        call.setCreatedAt(instant.minusSeconds(properties.getRingTimeoutSec()+1));
+        when(events.isListening(call.getRobot().getRobotId())).thenReturn(true);
+        assertEquals("MEDIA_NOT_RINGING",assertThrows(BusinessRuleException.class,
+                ()->service.accept(call.getSessionId(),responder)).getMessage());
+        assertEquals("MEDIA_NOT_RINGING",assertThrows(BusinessRuleException.class,
+                ()->service.decline(call.getSessionId(),responder)).getMessage());
+        assertEquals(MediaSession.State.RINGING,call.getState());
+        assertEquals(EmergencyIncidentStatus.OPEN,incident.getStatus());
+        verifyNoInteractions(interruptions);
     }
 
     @Test void noSingleOnDutyStaffKeepsSosUnassigned() {
@@ -421,7 +715,7 @@ class MediaSessionTest {
         service.deviceState(s.getSessionId(),"RECONNECTING",null,device(s.getRobot()));assertEquals(started,s.getReconnectStartedAt());
     }
     @Test void acceptingAssistAddsScopedMediaHoldWithoutCancellingForegroundJob() {
-        var s=session();s.setState(MediaSession.State.RINGING);
+        var s=session();s.setAcceptedAt(null);s.setState(MediaSession.State.RINGING);
         when(events.isListening(s.getRobot().getRobotId())).thenReturn(true);
         service.accept(s.getSessionId(),actor(s.getStaff()));
         verify(interruptions).hold(s.getRobot().getRobotId(),"MEDIA",s.getSessionId());

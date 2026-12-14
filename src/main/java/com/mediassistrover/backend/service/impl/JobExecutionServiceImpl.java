@@ -103,7 +103,7 @@ public class JobExecutionServiceImpl implements JobExecutionService {
                 throw new BusinessRuleException("Selected map differs from workflow inputs");
             if(move)input.put("map_id",mapId.toString());
         }
-        workflowInputs.validate(workflow.getInputSchemaJson(),input);
+        workflowInputs.validate(patrolRun ? PatrolWorkflowService.runtimeInputSchema(workflow) : workflow.getInputSchemaJson(),input);
         if("MAPPING".equals(workflow.getServiceType())) {
             UUID floorId=inputUuid(input,"floor_id");
             if(!floors.findById(floorId).map(Floor::isActive).orElse(false))

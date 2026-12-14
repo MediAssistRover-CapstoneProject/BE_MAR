@@ -1,7 +1,7 @@
 {
   "workflow": {
     "workflowCode": "WF_VOICE_ENDPOINT_V1",
-    "versionNo": 7,
+    "versionNo": 8,
     "workflowName": "Dẫn đường: điểm chính và điểm đến dự phòng cùng phòng",
     "serviceType": "NAVIGATION",
     "description": "Mời đi theo trước khi MOVE; Nav2 tính lại đường bình thường. Nhóm cùng phòng chỉ đổi điểm sau bằng chứng vật cản và xác nhận dừng.",
@@ -29,7 +29,7 @@
             "null"
           ],
           "minimum": 0.1,
-          "maximum": 0.35
+          "maximum": 0.6
         },
         "arrival_text": {
           "type": [

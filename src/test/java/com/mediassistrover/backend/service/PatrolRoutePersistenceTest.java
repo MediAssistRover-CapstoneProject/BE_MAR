@@ -90,7 +90,8 @@ class PatrolRoutePersistenceTest {
         ((ObjectNode)missingGroup.at("/checkpoints/0")).removeAll().put("endpoint_group_id", UUID.randomUUID().toString());
         assertThrows(BusinessRuleException.class, () -> patrol.validateSavedRouteInputs(workflow, missingGroup));
         assertThrows(BusinessRuleException.class, () -> patrol.validateSavedRouteInputs(workflow, inputs().put("navigation_session_id", UUID.randomUUID().toString())));
-        assertThrows(BusinessRuleException.class, () -> patrol.validateSavedRouteInputs(workflow, inputs().put("max_speed_mps", .36)));
+        patrol.validateSavedRouteInputs(workflow, inputs().put("max_speed_mps", .60));
+        assertThrows(BusinessRuleException.class, () -> patrol.validateSavedRouteInputs(workflow, inputs().put("max_speed_mps", .61)));
         endpoint.setActive(false);
         assertThrows(BusinessRuleException.class, () -> patrol.validateSavedRouteInputs(workflow, inputs()));
     }

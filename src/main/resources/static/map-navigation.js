@@ -86,6 +86,10 @@
     if(!Number.isFinite(ageMs)||ageMs<0||ageMs>600000)memory=null;
     return {memory,pose:memory?.pose??null,live:false,ageMs};
   }
+  function shouldPollGuidance(snapshot,meta,hidden,streamAge,pollAge){
+    return !hidden && !!meta && snapshot?.navigationSession?.state==='READY' && !!plannedPath(snapshot,meta)
+      && streamAge>=1100 && pollAge>=2000;
+  }
   function plannedPath(snapshot, meta) {
     const plan=snapshot?.navigationPlan, session=snapshot?.navigationSession;
     if (!plan || !session || plan.sessionId!==session.sessionId ||
@@ -145,15 +149,18 @@
       <small id="navMapInfo">Dùng token ADMIN ở đầu trang. Xem và đặt điểm không tự chạy robot.</small>
       <button id="navActivate" disabled>Kích hoạt map trên BE</button>
       <button id="navNormalize" disabled>Tạo bản map sửa ô xám cho Nav2</button>
+      <label><input type="checkbox" id="navAutoLocate" checked> Tự tìm vị trí khi mở phiên mới</label>
       <button id="navAssign" disabled>Mở phiên dùng map tạm cho robot</button>
       <button id="navCloseSession" disabled>Đóng phiên map tạm</button>
       <button id="navRecheck">Kiểm tra lại phiên và job</button>
       <small id="navSessionReadiness" role="status"></small>
       <small>Map và endpoint nằm trong thư viện; robot dùng map này trong phiên 2 giờ, ràng buộc với một lần chạy Pi. Đổi nơi test: đóng phiên rồi chọn map khác.</small>
+      <label><input type="checkbox" id="navDemoFlags"> Thêm giọng nói, giám sát té ngã và vùng cấm vào lệnh mở Pi</label>
+      <small>Chỉ thay đổi lệnh bên dưới. Bỏ chọn để dùng cấu hình đã lưu trên Pi. Tùy chọn này không đổi phiên đang chạy.</small>
       <pre id="navPiCommand">Mở phiên để lấy lệnh khởi động Pi.</pre>
       <p id="navSessionStatus" role="status">Chưa có phiên định vị.</p>
       <h3>Khởi tạo vị trí robot</h3>
-      <label><input type="checkbox" id="navSeedMode"> Bấm/kéo trên map để đặt vị trí và hướng KHỞI TẠO, thay vì endpoint</label>
+      <label><input type="checkbox" id="navSeedMode"> Chấm vị trí và kéo hướng thủ công khi robot đứng yên</label>
       <div class="fields"><label>X dự kiến (m)<input id="navSeedX" type="number" step="any"></label><label>Y dự kiến (m)<input id="navSeedY" type="number" step="any"></label>
       <label>Hướng dự kiến (độ)<input id="navSeedYaw" type="number" min="-180" max="180" step="1" value="0"></label></div>
       <button id="navSendSeed" disabled>Gửi vị trí khởi tạo cho AMCL</button><button id="navGlobal" disabled>Yêu cầu tự tìm vị trí toàn cục</button>
@@ -264,6 +271,7 @@
       const sessionOpen = !!session && ['WAITING_FOR_PI', 'LOCALIZING', 'READY'].includes(session.state);
       const open = sessionOpen && session.mapId === state.meta?.map_id;
       $('navAssign').disabled ||= sessionOpen || state.meta?.navigation_reload_safe===false;
+      $('navAutoLocate').disabled=$('navAssign').disabled;
       $('navNormalize').disabled=!loaded||locked||state.meta?.navigation_reload_safe!==false;
       $('navCloseSession').disabled=locked||!sessionOpen;
       $('navRecheck').disabled=state.busy;
@@ -417,6 +425,7 @@
         ||plan.frameId!==state.meta.frame_id||!Array.isArray(plan.points)||plan.points.length<2
         ||!plan.points.every(p=>Number.isFinite(p.xM)&&Number.isFinite(p.yM)&&inside(state.meta,p.xM,p.yM)))return null;
       if(route.state!=='ARRIVED'&&(plan.jobId!==state.snapshot.activeJobId||plan.jobStepId!==state.snapshot.selectedJobStepId))return null;
+      if(route.state==='ARRIVED'&&performance.now()-state.routeAt>20000)return null;
       if(route.state==='ARRIVED'&&state.snapshot.activeJobId&&plan.jobId!==state.snapshot.activeJobId)return null;
       const snapshotPlan=state.snapshot.navigationPlan;
       if(snapshotPlan?.jobStepId===plan.jobStepId&&Date.parse(snapshotPlan.plannedAt)>Date.parse(plan.plannedAt))return null;
@@ -427,15 +436,25 @@
         return {...route,state:'WAITING_FOR_POSE',direction:null,text:'Đang chờ vị trí robot'};
       return route;
     }
-    async function refreshGuidance(generation){
-      if(!state.snapshot?.navigationSession?.sessionId){state.route=null;return;}
-      const requestedRobot=robotId(),started=performance.now();
-      const route=await api('/api/v1/robots/'+requestedRobot+'/navigation-guidance');
-      if(generation!==state.generation||requestedRobot!==robotId())return;
+    let guidanceAt=-Infinity, guidancePollAt=-Infinity;
+    function acceptGuidance(route,started){
+      const session=state.snapshot?.navigationSession,plan=route?.plan;
+      if(!session?.sessionId || !['READY','LOCALIZING'].includes(session.state) || !plan
+          || plan.sessionId!==session.sessionId || plan.initializationRevision!==session.initialization?.revision
+          || plan.mapId!==state.meta?.map_id || (route.state!=='ARRIVED' && plan.jobStepId!==state.snapshot.selectedJobStepId)
+          || (state.route && Date.parse(route.observedAt)<Date.parse(state.route.observedAt)))return;
       if(route.plan?.jobStepId&&route.plan.jobStepId!==state.routeKey){
         state.routeKey=route.plan.jobStepId;state.follow=true;state.zoom=1.8;state.viewCenter=null;
       }
-      state.route=route;state.routeAt=started;
+      state.route=route;state.routeAt=started;guidanceAt=performance.now();
+    }
+    async function refreshGuidance(generation){
+      const started=performance.now(), snapshot=state.snapshot;
+      if(!shouldPollGuidance(snapshot,state.meta,document.hidden,started-guidanceAt,started-guidancePollAt))return;
+      guidancePollAt=started;
+      const requestedRobot=robotId();
+      const route=await api('/api/v1/robots/'+requestedRobot+'/navigation-guidance');
+      if(generation===state.generation&&requestedRobot===robotId())acceptGuidance(route,started);
     }
     function showEndpoints(id = '') {
       $('navEndpoints').replaceChildren(new Option('Chọn endpoint', ''));
@@ -534,18 +553,41 @@
       if (value.robot?.robotId !== robotId()) throw Error('Snapshot không đúng robot.');
       return acceptSnapshot(value,started,generation,requestedRobot);
     }
+    function showPiCommand(){
+      const session=state.snapshot?.navigationSession;
+      const open=session?.sessionId&&session.mapId===state.meta?.map_id&&['WAITING_FOR_PI','LOCALIZING','READY'].includes(session.state);
+      const flags=$('navDemoFlags').checked?' --voice-chat --fall-monitor --restricted-monitor':'';
+      $('navPiCommand').textContent=open?
+        'Trong container, khi stack đã dừng\ncd /home/ubuntu/mediassist-mqtt-2026-10-08\nzsh tools/navigation_session.zsh --session-id '+session.sessionId+flags:
+        'Mở phiên để lấy lệnh khởi động Pi.';
+    }
+    $('navDemoFlags').onchange=showPiCommand;
     function acceptSnapshot(value,started,generation,requestedRobot){
       if(generation!==state.generation||requestedRobot!==robotId()||value.robot?.robotId!==requestedRobot)return;
       if(state.snapshot&&Date.parse(value.observedAt)<Date.parse(state.snapshot.observedAt))return state.snapshot;
+      if(state.snapshot?.navigationSession?.sessionId!==value.navigationSession?.sessionId ||
+         state.snapshot?.navigationSession?.initialization?.revision!==value.navigationSession?.initialization?.revision){
+        state.remembered=state.livePose=state.route=null;guidanceAt=-Infinity;state.zoneAck=null;state.zoneSyncAt=0;
+      }
       state.snapshot = value; state.receivedAt = started;
       const session=value.navigationSession;
-      $('navSessionStatus').textContent=session?.sessionId?`Phiên ${session.sessionId} · ${session.state} · ${session.localization?.reason||'chờ Pi nạp map và xác minh vị trí'} · hết hạn ${session.expiresAt}`:'Chưa mở phiên map tạm.';
-      $('navPiCommand').textContent=session?.sessionId&&session.mapId===state.meta?.map_id&&['WAITING_FOR_PI','LOCALIZING','READY'].includes(session.state)?'Trong container, sau khi dừng robot.zsh run:\ncd /home/ubuntu/mediassist-mqtt-2026-10-08\nzsh tools/navigation_session.zsh --session-id '+session.sessionId:'Mở phiên để lấy lệnh khởi động Pi.';
+      const loc=session?.localization,reason=loc?.reason;
+      const label={WAITING_FOR_INITIAL_POSE:'Chờ chấm vị trí thủ công',SCAN_SEARCH:'Đang so khớp LiDAR với bản đồ',
+        SCAN_AMBIGUOUS:'Nhiều vị trí giống nhau. Hãy chấm vị trí và hướng robot.',SCAN_INSUFFICIENT:'Chưa đủ tia LiDAR để tìm vị trí',
+        SCAN_SEARCH_UNAVAILABLE:'Không thể dò bản đồ. Hãy chấm vị trí thủ công.',POSE_RESEED_REQUIRED:'Robot cần xác minh lại vị trí. Nếu tự tìm thất bại, chấm lại khi robot đã dừng.',
+        VERIFYING:'AMCL đang xác minh',LOCALIZED:'Đã định vị'}[reason] || reason || 'Chờ Pi nạp map';
+      const details=[session?.initialization?.mode,label,
+        Number.isFinite(loc?.scan_match)?'Khớp LiDAR '+Math.round(loc.scan_match*100)+'%':null,
+        Number.isFinite(loc?.xy_std_m)?'Độ lệch chuẩn '+(loc.xy_std_m*100).toFixed(1)+' cm':null,
+        Number.isFinite(loc?.verification_sec)?'Xác minh '+loc.verification_sec.toFixed(1)+' s':null].filter(Boolean);
+      $('navSessionStatus').textContent=session?.sessionId?['Phiên '+session.sessionId,session.state,...details,'Hết hạn '+session.expiresAt].join(' · '):'Chưa mở phiên map tạm.';
+      showPiCommand();
       $('navRobotStatus').textContent = `Robot theo dõi: ${value.robot.robotId} · ${value.robot.status} · MQTT ${value.mqttConnected ? 'đã nối' : 'chưa nối'} · dispatch ${value.dispatchReady ? 'sẵn sàng' : 'chưa sẵn sàng'}${value.sessionFailureReason ? ' · ' + value.sessionFailureReason : ''}`;
       controls();draw(); syncZoneStatus(value,generation,requestedRobot).catch(()=>{}); return value;
     }
     async function syncZoneStatus(value,generation,requestedRobot) {
-      if(value.navigationSession?.sessionId&&performance.now()-state.zoneSyncAt>5000){
+      if(!document.hidden && value.navigationSession?.sessionId && ['READY','LOCALIZING'].includes(value.navigationSession.state)
+          && performance.now()-state.zoneSyncAt>(state.zoneAck?30000:5000)){
         state.zoneSyncAt=performance.now();
         try{const sync=await api('/api/v1/robots/'+requestedRobot+'/navigation-zones');if(generation!==state.generation||requestedRobot!==robotId())return;state.zoneAck=sync.mapId===mapId()&&sync.profileAcknowledged;
           $('navZoneSync').textContent=state.zoneAck?(typeof sync.speedZoneCount==='number'?
@@ -563,10 +605,11 @@
       const token=options.getToken().trim().replace(/^Bearer\s+/i,''),requestedRobot=robotId();if(!token)return;
       const controller=new AbortController();streamController=controller;streamGeneration=generation;
       (async()=>{try{
-        const response=await fetch('/api/v1/robots/'+requestedRobot+'/stream',{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:controller.signal});
+        const response=await fetch('/api/v1/robots/'+requestedRobot+'/stream?guidance=true',{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:controller.signal});
         if(!response.ok)throw Error('Stream HTTP '+response.status);
         await consumeRobotEvents(response,(value,event)=>{
           if(controller.signal.aborted||generation!==state.generation||requestedRobot!==robotId())return;
+          if(event==='robot-guidance'){acceptGuidance(value,performance.now());draw();return;}
           if(event==='robot-pose'){
             if(value.robotId===requestedRobot&&(!state.livePose||value.transportSessionId!==state.livePose.value.transportSessionId||value.sequenceNo>state.livePose.value.sequenceNo)){
               state.livePose={value,at:performance.now()};controls();draw();
@@ -574,15 +617,15 @@
             return;
           }
           acceptSnapshot(value,performance.now(),generation,requestedRobot);streamLastAt=performance.now();
-        },['robot-state','robot-pose']);
+        },['robot-state','robot-pose','robot-guidance']);
       }catch(error){/* REST fallback below remains active; stream failure is not robot disconnection. */}
       finally{if(streamController===controller){streamController=null;streamRetryAt=performance.now()+5000;}}})();
     }
     async function poll(generation) {
       if (state.closed || generation !== state.generation || !state.meta) return;
       const started=performance.now();ensureRobotStream(generation);
-      let delay=500;
-      try { if(performance.now()-streamLastAt>6000)await snapshot(); await refreshGuidance(generation); }
+      let delay=document.hidden?3000:performance.now()-streamLastAt>6000?1500:500;
+      try { if(!document.hidden&&performance.now()-streamLastAt>6000)await snapshot(); await refreshGuidance(generation); }
       catch (error) { if(generation!==state.generation)return;
         $('navRobotStatus').textContent = 'UI chưa nhận trạng thái mới; chưa kết luận mất MQTT: ' + error.message; controls();draw();
         if (error.status === 401 || error.status === 403) {stopRobotStream();delay=5000;
@@ -651,8 +694,9 @@
       state.robotId = options.getRobotId().trim(); const id = robotId();
       const current = await api('/api/v1/robots/' + id + '/snapshot');
       if (current.activeJobId) throw Error('Robot còn job đang chạy/khôi phục. Chưa đổi map.');
-      await api('/api/v1/robots/'+id+'/navigation-session',{method:'POST',body:{mapId:mapId(),durationSec:7200}});
-      await snapshot();say('Đã mở phiên map tạm. Chạy lệnh Pi bên trên, rồi chọn vị trí khởi tạo hoặc tìm toàn cục.');
+      const initializationMode=$('navAutoLocate').checked?'GLOBAL':'MANUAL';
+      await api('/api/v1/robots/'+id+'/navigation-session',{method:'POST',body:{mapId:mapId(),durationSec:7200,initializationMode}});
+      await snapshot();say(initializationMode==='GLOBAL'?'Chạy lệnh Pi bên trên. Robot tự tìm vị trí khi đứng yên. Bạn vẫn có thể chấm vị trí thủ công.':'Chạy lệnh Pi bên trên rồi chấm vị trí và kéo hướng robot.');
     });
     $('navNormalize').onclick=()=>mutate(async()=>{
       const copy=await api('/api/v1/maps/'+mapId()+'/navigation-copy',{method:'POST',body:{}});
@@ -704,7 +748,7 @@
         ((event.clientY-box.top)*transform.height/box.height-transform.height/2)/camera.zoom+camera.center.v);
     };
     canvas.addEventListener('pointerdown', event => {
-      if(state.meta&&event.button===0&&!$('navMapTools').hidden){
+      if(state.meta&&event.button===0&&!$('navMapTools').hidden&&!$('navSeedMode').checked){
         state.follow=false;state.pan={x:event.clientX,y:event.clientY,center:{...state.camera.center}};
         canvas.setPointerCapture(event.pointerId);draw();return;
       }
@@ -747,5 +791,5 @@
     controls();
     return {loadMap, state, refresh:snapshot};
   }
-  return {geometry, pixelToMap, mapToPixel, inside, renderSize, viewTransform, freshPose, poseView, liveNavigationPose, currentNavigationPose, plannedPath, consumeRobotEvents, mount};
+  return {geometry, pixelToMap, mapToPixel, inside, renderSize, viewTransform, freshPose, poseView, liveNavigationPose, currentNavigationPose, plannedPath, shouldPollGuidance, consumeRobotEvents, mount};
 });

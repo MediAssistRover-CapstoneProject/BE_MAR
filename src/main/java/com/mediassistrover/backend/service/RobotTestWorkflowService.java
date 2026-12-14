@@ -36,7 +36,13 @@ public class RobotTestWorkflowService {
     public record Create(@NotNull UUID robotId,UUID mapId,UUID navigationSessionId,
             @DecimalMin("0.05") @DecimalMax("0.60") Double maxSpeedMps,
             @Pattern(regexp="[A-Za-z0-9_-]{1,64}") String compartmentId,
-            @NotEmpty @Size(max=20) List<@NotNull @Valid TestStep> steps) { }
+            @NotEmpty @Size(max=20) List<@NotNull @Valid TestStep> steps,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            @DecimalMin("0.10") @DecimalMax("0.80") Double maxAngularSpeedRps) {
+        public Create(UUID robotId,UUID mapId,UUID navigationSessionId,Double speed,String compartment,List<TestStep> steps){
+            this(robotId,mapId,navigationSessionId,speed,compartment,steps,null);
+        }
+    }
     public record AudioLoopback(@Min(1) @Max(15) Integer durationSec,
             @Min(0) @Max(100) Integer volume) { }
     public record Voice(@Min(1) @Max(15) Integer durationSec,
@@ -67,12 +73,14 @@ public class RobotTestWorkflowService {
     }
 
     private double speed(Create r){return r.maxSpeedMps()==null?.35:r.maxSpeedMps();}
+    private double angular(Create r){return r.maxAngularSpeedRps()==null?.8:r.maxAngularSpeedRps();}
     private String compartment(Create r){return r.compartmentId()==null?"CART_MAIN":r.compartmentId();}
     private boolean moves(Create r){return r.steps().stream().anyMatch(s->s.kind()==Kind.MOVE);}
     private boolean hardware(Create r){return r.steps().stream().anyMatch(s->s.kind()==Kind.OPEN_SERVO||s.kind()==Kind.CLOSE_SERVO);}
     private void validate(Create r){
         if(r.steps()==null||r.steps().isEmpty()||r.steps().size()>20||r.steps().stream().anyMatch(s->s==null||s.kind()==null))
             throw new BusinessRuleException("Test workflow requires 1..20 basic steps");
+        if(!Double.isFinite(angular(r))||angular(r)<.1||angular(r)>.8)throw new BusinessRuleException("Test rotation must be 0.10..0.80 rad/s");
         if(!Double.isFinite(speed(r))||speed(r)<.05||speed(r)>.6)throw new BusinessRuleException("Test MOVE speed must be 0.05..0.60 m/s");
         if(!compartment(r).matches("[A-Za-z0-9_-]{1,64}"))throw new BusinessRuleException("Invalid compartment ID");
         if(moves(r)&&r.mapId()==null)throw new BusinessRuleException("MOVE requires mapId");
@@ -125,7 +133,8 @@ public class RobotTestWorkflowService {
             s.putArray("retryCodesJson");s.putObject("inputMappingJson");ObjectNode p=s.putObject("paramsJson");int timeout;
             switch(item.kind()){
                 case MOVE -> {s.put("stepType","MOVE");p.put("mode","NORMAL").put("map_id",r.mapId().toString())
-                        .put("endpoint_id",item.endpointId().toString()).put("max_speed_mps",speed(r));timeout=180;}
+                        .put("endpoint_id",item.endpointId().toString()).put("max_speed_mps",speed(r))
+                        .put("max_angular_speed_rps",angular(r));timeout=180;}
                 case WAIT -> {s.put("stepType","WAIT");p.put("wait_type","DURATION").put("duration_sec",item.durationSec());timeout=(int)Math.ceil(item.durationSec())+10;}
                 case SPEAK -> {s.put("stepType","INTERACT");p.put("action","SPEAK").put("prompt_key","TEST_SPEAK_"+(i+1));
                         p.putObject("data").put("text",item.text()).put("language_code",item.languageCode()==null?"vi":item.languageCode())

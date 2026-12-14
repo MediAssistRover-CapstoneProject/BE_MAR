@@ -69,6 +69,10 @@ public class MqttStepDispatchService {
      * The caller holds Job and the normal MQTT control path has already run.
      */
     public LocalizationContinuation localizationContinuation(Job job,JobStep step,Instant now) {
+        return localizationContinuation(job,step,now,false);
+    }
+
+    public LocalizationContinuation localizationContinuation(Job job,JobStep step,Instant now,boolean allowSearch) {
         if(localizationRetryWaitSec<=0 || job.getSchemaVersion()!=3 || job.getRobot()==null
                 || job.getCancelRequestedAt()!=null || step==null || step.getStatus()!=JobStepStatus.FAILED
                 || !"MOVE".equals(step.getStepTypeSnapshot()) || step.getErrorCode()==null
@@ -94,6 +98,10 @@ public class MqttStepDispatchService {
         if(session==null || !session.getTransportSessionId().toString().equals(previous.getPayloadJson().path("transportSessionId").asText()))
             return LocalizationContinuation.UNAVAILABLE;
         var heartbeat=session.getHeartbeatJson();
+        if(allowSearch && heartbeat!=null && registry.fresh(session)
+                && "POSE_RESEED_REQUIRED".equals(heartbeat.at("/telemetry/localization/reason").asText())
+                && navigationSessions.requestStoppedSearch(job,session,context))
+            return LocalizationContinuation.WAIT;
         if(!registry.fresh(session) || heartbeat==null || session.getLastHeartbeatAt()==null
                 || !session.getLastHeartbeatAt().isAfter(step.getEndedAt())
                 || !session.getLastHeartbeatAt().isAfter(now.minusSeconds(5))

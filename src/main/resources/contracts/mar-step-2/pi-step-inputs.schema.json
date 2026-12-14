@@ -117,6 +117,11 @@
         "max_speed_mps": {
           "type": "number",
           "exclusiveMinimum": 0,
+          "maximum": 0.6
+        },
+        "max_angular_speed_rps": {
+          "type": "number",
+          "minimum": 0.1,
           "maximum": 0.8
         }
       },

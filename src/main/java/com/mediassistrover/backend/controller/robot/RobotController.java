@@ -41,9 +41,10 @@ public class RobotController {
         response.setHeader("Cache-Control","no-store");return batteries.current(id);
     }
     @GetMapping("/{id}/snapshot") public com.mediassistrover.backend.service.RobotRealtimeSnapshotService.Snapshot snapshot(@PathVariable UUID id){return realtime.snapshot(id);}
-    @GetMapping(value="/{id}/stream",produces=org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE) public org.springframework.web.servlet.mvc.method.annotation.SseEmitter stream(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor,jakarta.servlet.http.HttpServletResponse response){
+    @GetMapping(value="/{id}/stream",produces=org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE) public org.springframework.web.servlet.mvc.method.annotation.SseEmitter stream(@PathVariable UUID id,@AuthenticationPrincipal AccountPrincipal actor,
+            @RequestParam(defaultValue="false") boolean guidance,jakarta.servlet.http.HttpServletResponse response){
         response.setHeader("X-Accel-Buffering","no");response.setHeader("Cache-Control","no-store");
-        return realtimeEvents.subscribe(id,actor);
+        return realtimeEvents.subscribe(id,actor,guidance);
     }
     @PostMapping @ResponseStatus(HttpStatus.CREATED) @PreAuthorize("hasRole('ADMIN')") public RobotResponse create(@Valid @RequestBody RobotCreateRequest b,@AuthenticationPrincipal AccountPrincipal a,HttpServletRequest r){return service.create(b,a.accountId(),RequestMetadataFactory.from(r));}
     @PutMapping("/{id}") @PreAuthorize("hasRole('ADMIN')") public RobotResponse update(@PathVariable UUID id,@Valid @RequestBody RobotUpdateRequest b,@AuthenticationPrincipal AccountPrincipal a,HttpServletRequest r){return service.update(id,b,a.accountId(),RequestMetadataFactory.from(r));}

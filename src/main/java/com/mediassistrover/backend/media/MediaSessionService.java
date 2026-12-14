@@ -36,7 +36,15 @@ public class MediaSessionService {
     public record View(UUID sessionId,UUID robotId,UUID incidentId,UUID staffAccountId,
                        MediaSession.Mode mode,MediaSession.State state,Instant createdAt,
                        Instant expiresAt,Instant deviceSeenAt,Instant endedAt,String endReason) { }
-    public record Event(boolean enabled,View session) { }
+    private static final List<EmergencyIncidentStatus> OPEN_INCIDENTS = List.of(
+            EmergencyIncidentStatus.OPEN, EmergencyIncidentStatus.ACKNOWLEDGED, EmergencyIncidentStatus.IN_PROGRESS);
+    private static final int NOTICE_TTL_SECONDS = 45;
+    public record SosStatus(UUID incidentId, String incidentType, UUID sessionId, MediaSession.Mode mode,
+                            MediaSession.State state, String phase, Instant ringDeadline, Instant endedAt,
+                            Instant acknowledgedAt) { }
+    public record Event(boolean enabled, View session, SosStatus sosStatus) {
+        public Event(boolean enabled, View session) { this(enabled, session, null); }
+    }
     public record Credentials(String url,String room,String identity,String token,Instant expiresAt,
                               View session,int width,int height,int fps,int bitrate) { }
 
@@ -44,7 +52,7 @@ public class MediaSessionService {
         staffScope.requireCurrentStaffOrAdmin(actor);
         return Map.of("enabled",properties.isEnabled(),"url",properties.getUrl(),"videoWidth",640,
                 "videoHeight",480,"videoFps",15,"recordingEnabled",false,"internalTls",false,
-                "monitorMaxViewers",properties.getMonitorMaxViewers());
+                "monitorMaxViewers",properties.getMonitorMaxViewers(),"ringTimeoutSec",properties.getRingTimeoutSec());
     }
     public List<View> list(AccountPrincipal actor) {
         staffScope.requireCurrentStaffOrAdmin(actor);
@@ -98,8 +106,11 @@ public class MediaSessionService {
     }
     /** Shares the existing SOS transaction; never contacts the media server here. */
     public UUID openSos(EmergencyIncident incident) {
-        if(!properties.isEnabled()||incident.getRobot()==null)return null;
-        if(incident.isRoutedSos()&&incident.getSosResponder()==null)return null;
+        if(incident.getRobot()==null)return null;
+        if(!properties.isEnabled() || (incident.isRoutedSos() && incident.getSosResponder()==null)) {
+            incidentChanged(incident);
+            return null;
+        }
         var robot=incident.getRobot();
         if(!events.isListening(robot.getRobotId()))return null;
         var mode=incident.isSuspectedFall()?MediaSession.Mode.MONITOR:MediaSession.Mode.ASSIST;
@@ -135,10 +146,30 @@ public class MediaSessionService {
         if(s.getStaff()!=null&&!s.getStaff().getAccountId().equals(staff.getAccountId()))
             throw new ConflictException("MEDIA_ALREADY_ACCEPTED_BY_ANOTHER_STAFF");
         if(s.getState()==RINGING) {
+            requireRingingWindow(s);
             requireDeviceListener(s.getRobot().getRobotId());
             s.setStaff(staff);s.setStaffTokenVersion(staff.getTokenVersion());s.setAcceptedAt(now());s.setState(CONNECTING);stopForAssist(s);notifyAfterCommit(s);
         }
         return view(s);
+    }
+    // RINGING has no media owner yet. Only the designated responder may decline.
+    public View decline(UUID id, AccountPrincipal actor) {
+        var s = locked(id);
+        requireRead(s, actor);
+        var incident = s.getIncident();
+        if (incident == null || !incident.supportsResponderConfirmation()
+                || !incident.isSosResponder(actor.accountId()))
+            throw new AccessDeniedException("Only the designated SOS responder can decline");
+        if (s.getState() == ENDED && "STAFF_DECLINED".equals(s.getEndReason())) return view(s);
+        requireOpen(s);
+        requireRingingWindow(s);
+        finish(s, ENDED, "STAFF_DECLINED");
+        return view(s);
+    }
+    private void requireRingingWindow(MediaSession s) {
+        if (s.getState() != RINGING || s.getAcceptedAt() != null
+                || !s.getCreatedAt().plusSeconds(properties.getRingTimeoutSec()).isAfter(now()))
+            throw new BusinessRuleException("MEDIA_NOT_RINGING");
     }
     public Credentials staffToken(UUID id,AccountPrincipal actor) {
         var s=locked(id);requireRead(s,actor);requireOpen(s);
@@ -214,12 +245,67 @@ public class MediaSessionService {
         if(!sessions.existsByIncidentIncidentId(incident.getIncidentId()))openSos(incident);
     }
     public Event deviceCurrent(DevicePrincipal actor) {
-        var robot=deviceScope.requireCurrentDevice(actor);
-        return new Event(properties.isEnabled(),sessions.findByActiveRobotId(robot.getRobotId())
-                .filter(s->s.getExpiresAt().isAfter(now())).map(this::view).orElse(null));
+        UUID robotId = deviceScope.requireCurrentDevice(actor).getRobotId();
+        var active = sessions.findByActiveRobotId(robotId).filter(s -> s.getExpiresAt().isAfter(now()))
+                .filter(s -> s.getIncident() == null || (s.getIncident().getArchivedAt() == null
+                        && OPEN_INCIDENTS.contains(s.getIncident().getStatus())));
+        var current = active.map(MediaSession::getIncident).filter(EmergencyIncident::supportsResponderConfirmation);
+        // SSE is just a wake-up. Even after the active slot is cleared, a fresh GET
+        // must explain an unanswered call. Never replay a closed or stale incident.
+        SosStatus status = current.map(i -> describeSos(i, active.orElseThrow())).orElseGet(() ->
+                incidents.findByRobotRobotIdAndStatusInAndArchivedAtIsNull(robotId, OPEN_INCIDENTS).stream()
+                        .filter(EmergencyIncident::supportsResponderConfirmation)
+                        .filter(i -> i.getOccurredAt() != null)
+                        // A responder can acknowledge an older incident after another SOS was raised.
+                        // Keep the active session authoritative and only load media for the selected incident.
+                        .max(Comparator.comparing(MediaSessionService::latestIncidentChange)
+                                .thenComparing(EmergencyIncident::getOccurredAt))
+                        .map(i -> recentNotice(i, sosStatus(i))).orElse(null));
+        return new Event(properties.isEnabled(), active.map(this::view).orElse(null), status);
+    }
+    private static Instant latestIncidentChange(EmergencyIncident i) {
+        Instant ack = i.getAcknowledgedAt();
+        return ack != null && ack.isAfter(i.getOccurredAt()) ? ack : i.getOccurredAt();
+    }
+    private SosStatus recentNotice(EmergencyIncident i, SosStatus status) {
+        if (status == null || "CLOSED".equals(status.phase())) return null;
+        Instant stamp = latestIncidentChange(i);
+        if (status.endedAt() != null && status.endedAt().isAfter(stamp)) stamp = status.endedAt();
+        return stamp.isAfter(now().minusSeconds(NOTICE_TTL_SECONDS)) ? status : null;
+    }
+    /** Caller has checked device ownership. No staff identity or media credentials are exposed. */
+    public SosStatus sosStatus(EmergencyIncident i) {
+        if (!i.supportsResponderConfirmation() || i.getRobot() == null) return null;
+        var session = sessions.findFirstByRobotRobotIdAndIncidentIncidentIdOrderByCreatedAtDesc(
+                i.getRobot().getRobotId(), i.getIncidentId()).orElse(null);
+        return describeSos(i, session);
+    }
+    private SosStatus describeSos(EmergencyIncident i, MediaSession s) {
+        String phase;
+        if (i.getArchivedAt() != null || !OPEN_INCIDENTS.contains(i.getStatus())) phase = "CLOSED";
+        else if (s == null) {
+            if (i.getAcknowledgedAt() != null) phase = "ACKNOWLEDGED";
+            else if (i.isRoutedSos() && i.getSosResponder() == null) phase = "NO_RESPONDER";
+            else phase = "UNAVAILABLE";
+        } else phase = switch (s.getState()) {
+            case RINGING -> i.getAcknowledgedAt() == null ? "WAITING" : "ACKNOWLEDGED";
+            case EXPIRED -> s.getAcceptedAt() == null && "STAFF_NOT_ANSWERED".equals(s.getEndReason())
+                    ? "NO_ANSWER" : "ENDED";
+            case FAILED -> "UNAVAILABLE";
+            case ENDED -> s.getAcceptedAt() == null && "STAFF_DECLINED".equals(s.getEndReason())
+                    ? "DECLINED" : "ENDED";
+            default -> s.getState().name();
+        };
+        Instant deadline = s != null && s.getState() == RINGING
+                ? s.getCreatedAt().plusSeconds(properties.getRingTimeoutSec()) : null;
+        return new SosStatus(i.getIncidentId(), i.getIncidentType(), s == null ? null : s.getSessionId(),
+                s == null ? null : s.getMode(), s == null ? null : s.getState(), phase, deadline,
+                s == null ? null : s.getEndedAt(), i.getAcknowledgedAt());
     }
     public View end(UUID id,String reason,AccountPrincipal actor) {
         var s=locked(id);requireRead(s,actor);
+        if ("STAFF_DECLINED".equals(reason) || "STAFF_NOT_ANSWERED".equals(reason))
+            throw new BusinessRuleException("MEDIA_RESERVED_END_REASON");
         if(actor.role()!=Role.ADMIN&&(s.getStaff()==null||!s.getStaff().getAccountId().equals(actor.accountId())))
             throw new AccessDeniedException("Only the assigned staff or Admin can end this call");
         if(s.open())finish(s,ENDED,reason);return view(s);
@@ -235,7 +321,7 @@ public class MediaSessionService {
                     EmergencyIncidentStatus.RESOLVED,EmergencyIncidentStatus.FALSE_ALARM).contains(s.getIncident().getStatus())))
                 finish(s,ENDED,"INCIDENT_CLOSED");
             else if(!s.getExpiresAt().isAfter(now()))finish(s,EXPIRED,"SESSION_EXPIRED");
-            else if(s.getState()==RINGING && s.getCreatedAt().plusSeconds(properties.getRingTimeoutSec()).isBefore(now()))
+            else if(s.getState()==RINGING && !s.getCreatedAt().plusSeconds(properties.getRingTimeoutSec()).isAfter(now()))
                 finish(s,EXPIRED,"STAFF_NOT_ANSWERED");
             else if(s.getAcceptedAt()!=null && Optional.ofNullable(s.getDeviceSeenAt()).orElse(s.getAcceptedAt())
                     .plusSeconds(properties.getDeviceTimeoutSec()).isBefore(now()))finish(s,FAILED,"DEVICE_MEDIA_TIMEOUT");
@@ -328,7 +414,13 @@ public class MediaSessionService {
         notifyAfterCommit(s);
     }
     private void notifyAfterCommit(MediaSession s) {
-        UUID robot=s.getRobot().getRobotId();var event=new Event(properties.isEnabled(),view(s));
+        publishAfterCommit(s.getRobot().getRobotId(), new Event(properties.isEnabled(),view(s)));
+    }
+    public void incidentChanged(EmergencyIncident incident) {
+        if (incident.getRobot() != null && incident.supportsResponderConfirmation())
+            publishAfterCommit(incident.getRobot().getRobotId(), Map.of("refresh", true));
+    }
+    private void publishAfterCommit(UUID robot, Object event) {
         if(TransactionSynchronizationManager.isSynchronizationActive())TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
             @Override public void afterCommit(){events.publish(robot,event);}
         });else events.publish(robot,event);

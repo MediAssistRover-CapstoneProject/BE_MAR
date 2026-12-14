@@ -21,5 +21,6 @@ public final class EmergencyResponses {
             EmergencyIncidentSeverity severity,EmergencyIncidentStatus status,String description,
             BigDecimal xM,BigDecimal yM,Instant occurredAt,Instant acknowledgedAt,Instant resolvedAt,
             Instant closedAt,UUID serviceRequestId,ServiceRequestStatus requestStatus,
-            UUID alertId,AlertStatus alertStatus,UUID jobId,JobStatus jobStatus) { }
+            UUID alertId,AlertStatus alertStatus,UUID jobId,JobStatus jobStatus,
+            com.mediassistrover.backend.media.MediaSessionService.SosStatus sosStatus) { }
 }

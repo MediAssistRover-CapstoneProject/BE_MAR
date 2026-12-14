@@ -101,6 +101,7 @@ class PatrolPublicationGateTest {
         var profiles=mock(RobotNavigationProfileRepository.class);var bundles=mock(com.mediassistrover.backend.mapping.MapBundleService.class);
         var navigation=mock(com.mediassistrover.backend.service.NavigationSessionService.class,CALLS_REAL_METHODS);
         Map.of("rows",rows,"robots",f.robots,"maps",maps,"links",mock(RobotMqttSessionRepository.class),
+                "updates",mock(org.springframework.context.ApplicationEventPublisher.class),
                 "profiles",profiles,"jobs",f.jobs,"bundles",bundles,"wire",f.wire,"clock",f.clock)
                 .forEach((name,value)->ReflectionTestUtils.setField(navigation,name,value));
         when(maps.findById(f.futureMap.getMapId())).thenReturn(Optional.of(f.futureMap));

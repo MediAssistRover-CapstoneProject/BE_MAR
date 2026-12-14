@@ -42,9 +42,33 @@ function viewer(){
   vm.runInNewContext(source.replace(/\}\)\(\);\s*$/, `
     accessToken='offline';room={};lastFrame=performance.now();
     window.api={selectFall,drawResponseRoute,syncFallReview,clearReview,receiveOverlay,drawOverlay};
+    window.api.listAs=staff=>{room=null;staffSignedIn=staff;return refresh()};
   })();`),env);
   return {...env.window.api,el,labels,markers,strokes,intervals,calls,env,closed:()=>closed,advance:t=>{now+=t}};
 }
+
+test('only staff can decline a ringing incident and declining leaves the incident open',async()=>{
+  const v=viewer();
+  const node=()=>({children:[],append(...args){this.children.push(...args);},replaceChildren(){this.children=[];}});
+  v.env.document.createElement=node;
+  Object.assign(v.el('sessions'),node());
+  const ringing={sessionId:'s',mode:'ASSIST',incidentId:'i',state:'RINGING'};
+  const calls=[];
+  v.env.fetch=async(url,opts)=>{
+    calls.push([opts.method,url]);
+    return {ok:true,json:async()=>opts.method==='GET'
+      ? [ringing,{...ringing,state:'ACTIVE'},{...ringing,incidentId:null}]
+      : {state:'ENDED',endReason:'STAFF_DECLINED'}};
+  };
+  await v.listAs(false);
+  assert.equal(v.el('sessions').children[0].children.length,2);
+  await v.listAs(true);
+  const rows=v.el('sessions').children;
+  assert.deepEqual(rows.map(row=>row.children.length),[3,2,2]);
+  const decline=rows[0].children[2];
+  await Promise.all([decline.onclick(),decline.onclick()]);
+  assert.deepEqual(calls.filter(([method])=>method==='POST'),[['POST','/api/v1/media-sessions/s/decline']]);
+});
 
 test('authenticated overlays display range and map quality independently, and expire',()=>{
   const v=viewer(),session={sessionId:'s',robotId:'r'};

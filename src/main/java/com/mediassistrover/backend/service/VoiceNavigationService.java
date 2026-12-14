@@ -26,7 +26,7 @@ public class VoiceNavigationService {
     public static final String WORKFLOW_CODE="WF_VOICE_ENDPOINT_V1";
     public static final double DEFAULT_SPEED_MPS = 0.35;
     public record Create(@NotNull UUID navigationSessionId,@NotNull UUID endpointId,
-        @DecimalMin("0.10") @DecimalMax("0.35") Double maxSpeedMps,UUID voiceInteractionId,
+        @DecimalMin("0.10") @DecimalMax("0.60") Double maxSpeedMps,UUID voiceInteractionId,
         Boolean workflowOwnsInvite) { }
     private final NavigationSessionService sessions;
     private final DeviceResourceScopePolicy scope;
@@ -124,8 +124,8 @@ public class VoiceNavigationService {
         scope.requireCurrentDevice(device);
         if(key==null||key.isBlank()||key.length()>150)throw new BusinessRuleException("Idempotency-Key is required, at most 150 characters");
         double speed = input.maxSpeedMps() == null ? DEFAULT_SPEED_MPS : input.maxSpeedMps();
-        if (!Double.isFinite(speed) || speed < 0.10 || speed > 0.35)
-            throw new BusinessRuleException("Voice navigation speed must be 0.10..0.35 m/s");
+        if (!Double.isFinite(speed) || speed < 0.10 || speed > 0.60)
+            throw new BusinessRuleException("Voice navigation speed must be 0.10..0.60 m/s");
         var prior=rows.findByIdempotencyKey(key).orElse(null);
         if(prior!=null){
             if(prior.getRequestedRobot()==null||!prior.getRequestedRobot().getRobotId().equals(device.robotId())

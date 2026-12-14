@@ -7,6 +7,7 @@ import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.*;
 import com.mediassistrover.backend.mapping.MapBundleService;
 import com.mediassistrover.backend.mqtt.MqttWire;
+import com.mediassistrover.backend.mqtt.NavigationLivePoseService;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.security.DevicePrincipal;
 import jakarta.validation.constraints.*;
@@ -37,7 +38,13 @@ public class NavigationSessionService {
     private static final List<JobStatus> HELD=List.of(JobStatus.QUEUED,JobStatus.ACCEPTED,JobStatus.RUNNING,JobStatus.SUSPENDING,JobStatus.SUSPENDED,JobStatus.RECOVERY_REQUIRED);
     private static final Object ROUTE_READY_RESOURCE=new Object();
     private record RouteReady(UUID robot,UUID session,UUID map,long revision,UUID transport,UUID producer) { }
-    public record Create(@NotNull UUID mapId,@Min(60) @Max(28800) int durationSec) { }
+    public record Create(@NotNull UUID mapId,@Min(60) @Max(28800) int durationSec,
+                         @Pattern(regexp="MANUAL|GLOBAL") String initializationMode) {
+        public Create(UUID mapId,int durationSec){this(mapId,durationSec,"MANUAL");}
+        public Create { if(initializationMode==null)initializationMode="MANUAL"; }
+    }
+    /** An invalidation, never a cached grant. The publisher re-reads the committed row. */
+    public record AuthorizationChanged(UUID robotId) { }
     public record Initialize(@NotNull UUID sessionId,@NotBlank @Pattern(regexp="SEED|GLOBAL") String mode,
                              Double xM,Double yM,Double yawRad) { }
     public record Close(@NotNull UUID sessionId) { }
@@ -57,8 +64,16 @@ public class NavigationSessionService {
         if(!bundles.navigationSafe(map.getMapId()))throw new BusinessRuleException("MAP_UNKNOWN_RELOAD_UNSAFE: create a navigation copy before starting this map");
         RobotNavigationSession row=new RobotNavigationSession();row.setRobotId(robotId);row.setSessionId(UUID.randomUUID());row.setMap(map);
         row.setMapAssetHash(map.getAssetHash().toLowerCase(Locale.ROOT));row.setCreatedAt(Instant.now(clock));
-        row.setExpiresAt(row.getCreatedAt().plusSeconds(request.durationSec()));row.setInitializationMode("MANUAL");row.setInitializationRevision(0);
+        row.setExpiresAt(row.getCreatedAt().plusSeconds(request.durationSec()));
+        row.setInitializationMode(request.initializationMode());
+        row.setInitializationRevision("GLOBAL".equals(request.initializationMode())?1:0);
         rows.saveAndFlush(row);profiles.deleteById(robotId);
+        return changed(row);
+    }
+    private ObjectNode changed(RobotNavigationSession row){
+        updates.publishEvent(new NavigationLivePoseService.Closed(row.getRobotId()));
+        updates.publishEvent(new AuthorizationChanged(row.getRobotId()));
+        updates.publishEvent(new RobotRealtimeEventStream.Changed(row.getRobotId()));
         return describe(row);
     }
     @Transactional(readOnly=true)
@@ -69,6 +84,7 @@ public class NavigationSessionService {
         var row=current(principal.robotId());
         if(row==null)throw new BusinessRuleException("NAVIGATION_SESSION_CLOSED_OR_EXPIRED");
         var result=describe(row);
+        result.put("localizationMetrics",true);
         var floor=row.getMap().getFloor();
         if(floor!=null&&floor.getHospitalInformation()!=null){
             result.put("hospitalInformationId",floor.getHospitalInformation().getHospitalInformationId().toString());
@@ -93,11 +109,12 @@ public class NavigationSessionService {
             row.setInitialPoseJson(null);
         }
         row.setInitializationMode(request.mode());row.setInitializationRevision(row.getInitializationRevision()+1);
-        row.setPlannedPathJson(null);profiles.deleteById(robotId);return describe(row);
+        row.setPlannedPathJson(null);profiles.deleteById(robotId);return changed(row);
     }
     @Transactional
     public ObjectNode close(UUID robotId,UUID id){idle(robotId);var row=rows.findById(robotId).orElseThrow();if(!row.getSessionId().equals(id))throw new BusinessRuleException("Navigation session changed");
-        if(row.getClosedAt()==null)row.setClosedAt(Instant.now(clock));row.setPlannedPathJson(null);profiles.deleteById(robotId);return describe(row);}
+        if(row.getClosedAt()!=null)return describe(row);
+        row.setClosedAt(Instant.now(clock));row.setPlannedPathJson(null);profiles.deleteById(robotId);return changed(row);}
     @Transactional
     public ObjectNode closeDevice(DevicePrincipal device,UUID id){requireDevice(device);return close(device.robotId(),id);}
 
@@ -278,6 +295,28 @@ public class NavigationSessionService {
         return row != null && matches(row, context) && revision > 0 && revision <= row.getInitializationRevision();
     }
 
+    /** Caller holds Job, Robot and MQTT session in the stopped MOVE retry transaction.
+     * Never change the map, issue a command or reset the retry deadline. */
+    public boolean requestStoppedSearch(Job job, RobotMqttSession link, JsonNode context) {
+        UUID id=job.getRobot().getRobotId();
+        var row=current(id);
+        if(row==null || !"GLOBAL".equals(row.getInitializationMode()) || !matches(row,context)
+                || context.path("initialization_revision").asLong(-1)!=row.getInitializationRevision()
+                || link==null || link.getHeartbeatJson()==null || link.getLastHeartbeatAt()==null
+                || job.getSelectedJobStep()==null || job.getSelectedJobStep().getEndedAt()==null
+                || !link.getLastHeartbeatAt().isAfter(job.getSelectedJobStep().getEndedAt()))return false;
+        var q=link.getHeartbeatJson().at("/telemetry/localization");
+        if(!q.path("scan_bootstrap").asBoolean() || q.path("ready").asBoolean(true)
+                || !"POSE_RESEED_REQUIRED".equals(q.path("reason").asText())
+                || !row.getSessionId().toString().equals(q.path("session_id").asText())
+                || q.path("age_sec").asDouble(99)>.75
+                || q.path("initialization_revision").asLong(-1)!=row.getInitializationRevision()
+                || !canReseedStoppedMove(row,link,jobs.findByRobotRobotIdAndStatusIn(id,HELD)))return false;
+        row.setInitializationRevision(row.getInitializationRevision()+1);
+        row.setInitialPoseJson(null);row.setPlannedPathJson(null);profiles.deleteById(id);
+        changed(row);
+        return true;
+    }
     private boolean canReseedStoppedMove(RobotNavigationSession row, RobotMqttSession link, List<Job> held) {
         if (link == null || link.isClosed() || !link.isHandshakeAcked()
                 || link.getLastHeartbeatAt() == null || !link.getLastHeartbeatAt().isAfter(Instant.now(clock).minusSeconds(5))
@@ -316,7 +355,14 @@ public class NavigationSessionService {
                 .put("state",state).put("expiresAt",row.getExpiresAt().toString()).put("observedAt",now.toString());
         out.putObject("initialization").put("mode",row.getInitializationMode()).put("revision",row.getInitializationRevision())
                 .set("pose",row.getInitialPoseJson()==null?wire.object().nullNode():row.getInitialPoseJson());
-        if(fresh&&peer(row.getRobotId(),link))out.set("localization",link.getHeartbeatJson().path("telemetry").path("localization"));
+        if(("READY".equals(state)||"LOCALIZING".equals(state)) && link.getHeartbeatJson()!=null){
+            var quality=link.getHeartbeatJson().path("telemetry").path("localization");
+            // A new SEED can commit while the Pi still reports READY for the old pose.
+            if(row.getSessionId().toString().equals(quality.path("session_id").asText())
+                    && quality.path("initialization_revision").asLong(-1)==row.getInitializationRevision())
+                out.set("localization",quality);
+            else out.putObject("localization").put("ready",false).put("reason","LOCALIZATION_REVISION_NOT_CONFIRMED");
+        }
         if ("LOCALIZING".equals(state)) {
             var held = jobs.findByRobotRobotIdAndStatusIn(row.getRobotId(), HELD);
             if (canReseedStoppedMove(row, link, held)) out.put("canReseedStoppedMove", true);

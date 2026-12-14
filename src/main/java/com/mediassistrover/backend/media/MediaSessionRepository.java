@@ -11,6 +11,8 @@ import java.util.*;
 
 public interface MediaSessionRepository extends JpaRepository<MediaSession,UUID> {
     Optional<MediaSession> findByActiveRobotId(UUID robotId);
+    Optional<MediaSession> findFirstByRobotRobotIdAndIncidentIncidentIdOrderByCreatedAtDesc(
+            UUID robotId, UUID incidentId);
     List<MediaSession> findTop100ByActiveRobotIdIsNotNullOrderByCreatedAtDesc();
     List<MediaSession> findTop20ByCleanupPendingTrueOrderByEndedAtAsc();
     boolean existsByIncidentIncidentId(UUID incidentId);

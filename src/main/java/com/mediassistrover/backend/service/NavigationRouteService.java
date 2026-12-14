@@ -19,6 +19,7 @@ public class NavigationRouteService {
     public record Create(@NotNull UUID robotId,@NotNull UUID mapId,@NotNull UUID navigationSessionId,
         @NotEmpty @Size(max=20) List<@NotNull UUID> endpointIds,
         @DecimalMin("0.05") @DecimalMax("0.60") Double maxSpeedMps,
+        @DecimalMin("0.10") @DecimalMax("0.80") Double maxAngularSpeedRps,
         Boolean submit,@Size(max=4000) String note) { }
     public record Result(UUID workflowId,List<UUID> endpointIds,ServiceRequestResponse request) { }
     private final NavigationRouteWorkflowFactory factory;
@@ -38,7 +39,8 @@ public class NavigationRouteService {
         if(r.endpointIds()==null||r.endpointIds().isEmpty()||r.endpointIds().size()>20||r.endpointIds().stream().anyMatch(Objects::isNull))
             throw new BusinessRuleException("Route requires 1..20 endpoint IDs");
         double speed=r.maxSpeedMps()==null?.6:r.maxSpeedMps();
-        if(!Double.isFinite(speed)||speed<.05||speed>.6)throw new BusinessRuleException("Route speed must be 0.05..0.60 m/s");
+        double angular=r.maxAngularSpeedRps()==null?NavigationRouteWorkflowFactory.DEFAULT_ANGULAR_RPS:r.maxAngularSpeedRps();
+        NavigationRouteWorkflowFactory.requireSpeedLimits(speed, angular);
         // Serialize template creation through rollout, but do not hold Robot
         // while compiling/publishing a new graph: heartbeats need that lock.
         // Submission below still acquires rollout then robot in runtime order.
@@ -60,7 +62,7 @@ public class NavigationRouteService {
                 if(!e.isActive()||!e.isAccessible()||!e.getMap().getMapId().equals(r.mapId()))
                     throw new BusinessRuleException("Every route endpoint must be active, accessible and on the selected map");
             }
-            var graph=factory.build(r.endpointIds().size(),speed);
+            var graph=factory.build(r.endpointIds().size(),speed,angular);
             var reusable=workflowRows.findFirstByWorkflowCodeIgnoreCaseAndStatusAndAcceptsNewJobsTrueOrderByVersionNoDesc(
                 graph.workflow().workflowCode(),WorkflowStatus.PUBLISHED);
             if(reusable.isPresent()&&reusable.get().getSchemaVersion()==3&&reusable.get().getGraphVersion()==3
@@ -90,6 +92,9 @@ public class NavigationRouteService {
         var data=json.createObjectNode();data.set("route_endpoint_ids",json.valueToTree(r.endpointIds()));
         data.set("route_waypoint_ids",json.valueToTree(r.endpointIds().subList(0,r.endpointIds().size()-1)));
         boolean submit=r.submit()==null||r.submit();data.put("route_speed_mps",speed).put("route_auto_submit",submit);
+        // Preserve the original request fingerprint when a pre-angular-limit route is replayed.
+        if(existing==null || existing.getRequestDataJson().has("route_angular_speed_rps") || r.maxAngularSpeedRps()!=null)
+            data.put("route_angular_speed_rps",angular);
         var body=new NavigationCreateRequest(r.mapId(),workflowId,null,null,r.endpointIds().getLast(),null,
             TargetMode.ENDPOINT,NavigationMode.STANDARD,null,1,null,50,r.note(),data,r.robotId(),r.navigationSessionId());
         var created=requests.createNavigation(body,key,actor,metadata);

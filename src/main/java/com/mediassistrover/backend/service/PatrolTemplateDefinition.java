@@ -142,7 +142,7 @@ final class PatrolTemplateDefinition {
         properties.putObject("map_id").put("type", "string").put("format", "uuid");
         properties.putObject("navigation_session_id").put("type", "string").put("format", "uuid");
         properties.putObject("patrol_repeat_count").put("type", "integer").put("minimum", 0).put("maximum", 1000);
-        properties.putObject("max_speed_mps").put("type", "number").put("minimum", .05).put("maximum", .35);
+        properties.putObject("max_speed_mps").put("type", "number").put("minimum", .05).put("maximum", version >= 5 ? .60 : .35);
         var items = properties.putObject("checkpoints").put("type", "array").put("minItems", dynamic ? MIN_CHECKPOINTS : count)
                 .put("maxItems", count).putObject("items").put("type", "object").put("additionalProperties", false);
         var fields = items.putObject("properties");

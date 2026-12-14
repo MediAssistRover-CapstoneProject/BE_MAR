@@ -14,10 +14,20 @@ import java.util.HexFormat;
 /** Builds trusted sequential MOVE graphs; endpoint identities remain request data. */
 @Component @RequiredArgsConstructor
 public class NavigationRouteWorkflowFactory {
+    static final double DEFAULT_ANGULAR_RPS = .8;
     private final ObjectMapper json;
+    static void requireSpeedLimits(double speed,double angular) {
+        if(!Double.isFinite(speed)||speed<.05||speed>.6)
+            throw new BusinessRuleException("Route speed must be 0.05..0.60 m/s");
+        if(!Double.isFinite(angular)||angular<.1||angular>.8)
+            throw new BusinessRuleException("Route angular speed must be 0.10..0.80 rad/s");
+    }
     public GraphCreateRequest build(int count,double speed) {
-        if(count<1||count>20||!Double.isFinite(speed)||speed<.05||speed>.6)
-            throw new BusinessRuleException("Route requires 1..20 endpoints and speed 0.05..0.60 m/s");
+        return build(count,speed,DEFAULT_ANGULAR_RPS);
+    }
+    public GraphCreateRequest build(int count,double speed,double angular) {
+        if(count<1||count>20)throw new BusinessRuleException("Route requires 1..20 endpoints");
+        requireSpeedLimits(speed,angular);
         try(var in=new ClassPathResource("static/navigation-move-workflow.json").getInputStream()) {
             byte[] template=in.readAllBytes();
             ObjectNode root=(ObjectNode)json.readTree(template),w=(ObjectNode)root.path("workflow"),g=(ObjectNode)root.path("graph");
@@ -26,7 +36,7 @@ public class NavigationRouteWorkflowFactory {
             // through many cloud DB writes on every click. Template/version,
             // stop count and exact speed all participate in the identity.
             var hash=MessageDigest.getInstance("SHA-256");hash.update(template);
-            hash.update(("route-v2:"+count+":"+Double.toString(speed)).getBytes(StandardCharsets.UTF_8));
+            hash.update(("route-v3:"+count+":"+speed+":"+angular).getBytes(StandardCharsets.UTF_8));
             w.put("workflowCode","WF_NAV_ROUTE_"+HexFormat.of().formatHex(hash.digest()).substring(0,32).toUpperCase())
                 .put("versionNo",1).put("workflowName","Route through "+count+" endpoints")
                 .put("description","Ordered MOVE steps in one navigation session; advance only after confirmed arrival")
@@ -43,7 +53,7 @@ public class NavigationRouteWorkflowFactory {
             for(int i=0;i<count;i++) {
                 String code="MOVE_"+String.format("%02d",i+1);
                 ObjectNode s=prototype.deepCopy();s.put("stepCode",code).put("stepName","Visit stop "+(i+1)).put("sequenceNo",i+1);
-                ((ObjectNode)s.path("paramsJson")).put("max_speed_mps",speed);
+                ((ObjectNode)s.path("paramsJson")).put("max_speed_mps",speed).put("max_angular_speed_rps",angular);
                 ((ObjectNode)s.path("inputMappingJson")).set("endpoint_id",json.createObjectNode().put("$ref",
                     i==count-1?"/inputs/endpoint_id":"/inputs/route_waypoint_ids/"+i));
                 steps.add(s);outputs.addObject().put("$ref","/outputs/"+code);
