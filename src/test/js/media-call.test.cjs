@@ -83,7 +83,7 @@ test('authenticated overlays display range and map quality independently, and ex
   assert.deepEqual(v.labels,[]);
   receive(1,{depth_m:.592,range_quality:'MEASURED',map_quality:'UNAVAILABLE'});
   assert.match(v.labels[0],/Ken.*75%.*2\/17/);
-  assert.equal(v.labels[1],'Độ sâu 0,59 m · Chưa định vị');
+  assert.equal(v.labels[1],'Độ sâu 0,59 m · Chưa có tọa độ Ken');
   receive(2,{depth_m:.75,range_quality:'ESTIMATED'});
   assert.equal(v.labels.at(-1),'Độ sâu ước tính 0,75 m');
   receive(3,{range_quality:'UNAVAILABLE'});
@@ -101,6 +101,85 @@ test('authenticated overlays display range and map quality independently, and ex
   assert.match(v.labels.at(-1),/Độ sâu 0,74 m · Đã định vị/);
   v.advance(3100);v.drawOverlay();
   assert.match(v.el('overlayStatus').textContent,/Đang chờ/);
+});
+
+function liveViewer(){
+  const v=viewer(),map_id='42ed0d96-7814-4c96-9e06-e530c3d109c3',map_asset_hash='a'.repeat(64);
+  v.env.window.SavedMapNavigation=require('../../main/resources/static/map-navigation.js');
+  const metadata={map_id,asset_hash:map_asset_hash,width_px:199,height_px:207,
+    origin_x_m:-2,origin_y_m:-6,origin_yaw_rad:0,resolution_m_per_pixel:.025,frame_id:'map'};
+  v.env.fetch=async url=>{
+    v.calls.push(url);
+    if(url.endsWith('/image.png'))return {ok:true,headers:{get:()=>map_asset_hash},blob:async()=>({})};
+    return {ok:true,json:async()=>metadata};
+  };
+  const session={sessionId:'s',robotId:'r'};
+  const detection={track_id:3,bbox:[.2,.2,.5,.6],confidence:.9,subject:'DOLL',state:'PERSON',
+    range_quality:'MEASURED',depth_m:1.28,map_quality:'VERIFIED',map_id,map_asset_hash,
+    map_x_m:0,map_y_m:-4.33,zone_status:'INSIDE'};
+  let seq=0;
+  return {...v,send:(fields={},status='OK')=>{
+    const payload=Buffer.from(JSON.stringify({v:1,media_session_id:'s',seq:++seq,width:640,height:480,
+      status,detections:fields?[{...detection,...fields}]:[]}));
+    v.receiveOverlay(payload,{identity:'robot-r'},'mar.ai.overlay.v1',session);
+  }};
+}
+
+test('live positions reuse a verified map and track the latest point independently of SOS',async()=>{
+  const v=liveViewer();
+  v.send();v.send({map_x_m:1.01,zone_status:'VERIFYING'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.el('liveMap').hidden,false);
+  assert.match(v.el('liveDetails').textContent,/Ken #3.*1,28 m.*Đang xác minh vùng cấm.*X 1,01 m · Y -4,33 m/);
+  assert.deepEqual(v.markers,[['circle','#075da8']]);
+  v.send();
+  assert.match(v.el('liveDetails').textContent,/Trong vùng cấm.*X 0,00 m/);
+  v.send({map_quality:'ESTIMATED',zone_status:'INSIDE'});
+  assert.match(v.el('liveDetails').textContent,/Vị trí ước tính.*Chưa xác minh vùng cấm/);
+  assert.deepEqual(v.markers,[['diamond','#7c3aed']]);
+  v.send({map_quality:'UNAVAILABLE',map_reason:'NO_POSE'});
+  assert.equal(v.el('liveMap').hidden,true);
+  assert.match(v.el('liveDetails').textContent,/Chờ vị trí robot/);
+  assert.doesNotMatch(v.el('liveDetails').textContent,/Y -4,33|Trong vùng cấm/);
+  v.send({zone_status:'OUTSIDE'});
+  assert.match(v.el('liveDetails').textContent,/Ngoài vùng cấm/);
+  assert.equal(v.el('liveMap').hidden,false);
+  assert.equal(v.calls.length,2);
+  assert.ok(v.calls.every(path=>path.startsWith('/api/v1/maps/')));
+  v.send(null);
+  assert.equal(v.el('livePositions').hidden,true);
+  v.send();v.send(null,'PAUSED');
+  assert.equal(v.el('livePositions').hidden,true);
+  v.send();v.advance(3100);v.drawOverlay();
+  assert.equal(v.el('livePositions').hidden,true);
+  assert.equal(v.el('liveDetails').textContent,'');
+});
+
+test('invalid and stale map packets never publish a marker or trigger repeated downloads',async()=>{
+  const v=liveViewer();
+  v.send({map_id:'../invalid'});v.send({map_x_m:null});
+  assert.deepEqual(v.calls,[]);
+  v.send({map_asset_hash:'b'.repeat(64)});
+  await new Promise(resolve=>setImmediate(resolve));
+  v.send({map_asset_hash:'b'.repeat(64)});
+  assert.equal(v.calls.length,2);
+  assert.equal(v.el('liveMap').hidden,true);
+  assert.match(v.el('liveMapStatus').textContent,/phiên bản/);
+  assert.equal(v.el('reloadLiveMap').hidden,false);
+  v.el('reloadLiveMap').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.calls.length,4);
+  v.send({map_y_m:-90});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.el('reloadLiveMap').hidden,true);
+  assert.equal(v.el('liveMap').hidden,true);
+  assert.match(v.el('liveMapStatus').textContent,/ngoài ảnh/);
+  assert.deepEqual(v.markers,[]);
+  const stale=liveViewer();
+  stale.send();stale.advance(3100);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(stale.el('livePositions').hidden,true);
+  assert.deepEqual(stale.markers,[]);
 });
 
 for(const status of ['OPEN','ACKNOWLEDGED','IN_PROGRESS']){

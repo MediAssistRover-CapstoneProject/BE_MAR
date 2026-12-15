@@ -158,6 +158,12 @@ public class NavigationProfileService {
         return receipt(row,false);
     }
 
+    /** Continuous zone observations can be valid without a MOVE or endpoint. */
+    public boolean currentProfileAcknowledged(Robot robot, RobotMqttSession session) {
+        var ack = profiles.findById(robot.getRobotId()).orElse(null);
+        return ack != null && matches(ack, robot, session, snapshot(robot).profileHash());
+    }
+
     /** Null holds a selected MOVE until the authenticated Pi has applied and acknowledged its profile. */
     public String ready(Robot robot,RobotMqttSession session,JsonNode params) {
         Manifest manifest=snapshot(robot);RobotNavigationProfile ack=profiles.findById(robot.getRobotId()).orElse(null);

@@ -106,15 +106,22 @@ chứng các trường hợp này đã chạy trên robot thật.
   model thứ hai lên Pi. Khung bao chạm sàn không thay thế điểm chân quan sát.
 - Pi dùng RGB-D đã đăng ký, TF tại thời điểm ảnh, cùng session/map/hash và
   revision định vị để chiếu điểm chân lên bản đồ. Người phải vào trong vùng
-  KEEP_OUT liên tục qua nhiều mẫu; mặc định xác nhận 0,75 giây, inset 8 cm,
-  cooldown 30 giây. Điều chỉnh tại `ai.patrol_fall.restricted_monitor`.
+  KEEP_OUT liên tục qua nhiều mẫu. Mặc định ít nhất một chân ở sâu từ 2 cm
+  trong vùng, thời gian xác nhận 0,75 giây, chờ 30 giây trước khi báo lại.
+  Điều chỉnh tại `ai.patrol_fall.restricted_monitor`.
   Thiếu chân/depth/TF cho kết quả chưa xác định, không báo vùng đã trống.
-- `POST /api/v1/pi/restricted-zone-events`: `eventId`, `jobId`, `jobStepId`,
-  `detectedAt`, `algorithm`, `confidence`, `zoneId`, `trackId`, `personLocation`.
+- Pi gửi `POST /api/v1/pi/restricted-zone-events` với `eventId`, `detectedAt`,
+  `algorithm`, `confidence`, `zoneId`, `trackId`, `personLocation`.
   Person location gồm xM/yM/rangeM/capturedAt/navigationSessionId/mapId/
   mapAssetHash/initializationRevision/depthSkewMs/floorHeightM. BE kiểm tra
-  đúng step PATROL đang chạy, map, zone và vị trí ground trước khi lưu.
-  Retry cùng event/body trả receipt cũ dù job đã tạm dừng.
+  phiên định vị, tư thế robot gần thời điểm chụp, bản đồ và tọa độ chân đã
+  xác minh bên trong vùng đang hoạt động. Tọa độ ước lượng chỉ dùng để hiển thị.
+  - Khi đang chạy MOVE hoặc EXECUTE_SENSING tuần tra, gửi thêm cả `jobId` và
+    `jobStepId`. BE xác minh đúng bước trên đúng robot. Chỉ gửi một ID sẽ bị từ chối.
+  - Khi robot đứng chờ hoặc làm việc khác, bỏ cả hai ID. Robot vẫn phải có
+    phiên định vị hợp lệ và đã xác nhận cấu hình bản đồ mới nhất. Cảnh báo
+    không gắn với bước giao hàng hay dẫn đường, trường `jobStepId` có thể null.
+  - Gửi lại cùng sự kiện và nội dung sẽ nhận kết quả cũ, kể cả sau khi tạm dừng.
 - Cảnh báo `PATROL_RESTRICTED_INTRUSION` tạo nguồn giữ `RESTRICTED_ALERT`,
   gửi staff SOS được phân công. Không có staff vẫn lưu để admin xử lý.
   ACK giữ nguyên hold; `POST /api/v1/alerts/{id}/resolve` hoặc `/false-alarm`

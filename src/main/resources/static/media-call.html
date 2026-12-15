@@ -3,6 +3,11 @@
 <title>Camera và hỗ trợ SOS — MAR</title>
 <style>
 body{font:16px system-ui,sans-serif;max-width:1000px;margin:24px auto;padding:0 16px;background:#f6f8fb;color:#172334}section{background:white;padding:20px;margin:16px 0;border:1px solid #dce2ea;border-radius:8px}label{display:block;margin:12px 0}input,select{box-sizing:border-box;width:100%;padding:9px}button{padding:10px 14px;margin:5px 5px 5px 0;cursor:pointer}video{width:100%;background:#172334;max-height:65vh}small{color:#4c5d72}#status{white-space:pre-wrap}li{margin:10px 0}button:disabled{cursor:default;opacity:.55}.error{color:#b42318}
+#livePositions h2{margin-top:0}
+#liveGrid{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap}
+#liveMap{width:min(100%,380px);image-rendering:pixelated;border-radius:5px}
+#liveInfo{flex:1 1 260px;min-width:0}#liveDetails{white-space:pre-line;line-height:1.6;margin:0 0 10px}
+#liveMapStatus{display:block;margin-bottom:6px}
 </style>
 <h1>Camera và hỗ trợ SOS</h1>
 <section>
@@ -38,7 +43,7 @@ body{font:16px system-ui,sans-serif;max-width:1000px;margin:24px auto;padding:0 
 <h2>Cảnh báo nghi té ngã</h2>
 <p id="fallAlertStatus" role="status"></p>
 <ul id="fallAlerts"></ul>
-<h2>Cảnh báo tuần tra</h2>
+<h2>Cảnh báo vùng cấm</h2>
 <p id="patrolAlertStatus" role="status"></p>
 <ul id="patrolAlerts"></ul>
 </section>
@@ -48,15 +53,27 @@ body{font:16px system-ui,sans-serif;max-width:1000px;margin:24px auto;padding:0 
 <label style="display:flex;gap:8px;align-items:center"><input id="overlayJoints" type="checkbox" checked style="width:auto">Hiện khớp và đường nối</label>
 <label style="display:flex;gap:8px;align-items:center"><input id="mirrorVideo" type="checkbox" style="width:auto">Lật ngang hình camera</label>
 <small id="overlayStatus" role="status">Chưa có dữ liệu nhận diện.</small>
-<small style="display:block">Điểm % là độ tin cậy của khung nhận diện. Độ sâu đo dọc trục camera. Khi thiếu khớp, robot có thể ước tính vị trí Ken bằng độ sâu quanh một khớp hoặc trong khung nhận diện.</small>
+<small style="display:block">Điểm % là độ tin cậy của khung nhận diện. Độ sâu đo dọc trục camera. Tọa độ X, Y là vị trí đối tượng trên bản đồ.</small>
 <p id="status" role="status">Chưa kết nối.</p>
 <button id="enableAudio" disabled>Bật âm thanh</button><button id="mic" disabled>Bật/tắt micro staff</button>
 <button id="end" disabled>Kết thúc phiên</button>
 <small>Rời camera chỉ ngắt thiết bị đang xem; các người xem khác vẫn tiếp tục. Kết thúc phiên sẽ đóng cuộc gọi SOS. Khi tải lại trang, hãy đăng nhập và kết nối lại với phiên đang mở.</small>
 <small>Camera robot gửi hình bệnh nhân tới staff. Chỉ micro staff được phát ngược lại loa robot. Không ghi âm/ghi hình mặc định.</small>
 </section>
+<section id="livePositions" hidden>
+<h2>Vị trí trực tiếp từ camera</h2>
+<div id="liveGrid">
+  <canvas id="liveMap" hidden aria-label="Vị trí đối tượng trong khung hình hiện tại"></canvas>
+  <div id="liveInfo">
+    <p id="liveDetails"></p>
+    <small id="liveMapStatus"></small>
+    <button id="reloadLiveMap" type="button" hidden>Tải lại bản đồ</button>
+    <small>Trạng thái vùng cấm do Pi xác minh. Cảnh báo đã gửi về máy chủ xuất hiện trong danh sách cảnh báo vùng cấm.</small>
+  </div>
+</div>
+</section>
 <section id="fallReview" hidden>
-<h2>Xác minh té ngã</h2>
+<h2>Xác minh té ngã · Vị trí lúc ghi nhận sự cố</h2>
 <p id="fallReviewStatus" role="status"></p>
 <button id="confirmFall" disabled>Xác nhận té ngã qua camera</button>
 <button id="showResponseRoute" hidden>Tải đường tới vị trí người</button>
@@ -66,5 +83,5 @@ body{font:16px system-ui,sans-serif;max-width:1000px;margin:24px auto;padding:0 
 <button id="resolveFall" hidden>Đã xử lý xong</button>
 <button id="dismissFall" hidden>Báo nhầm</button>
 </section>
-<script src="/vendor/livekit-client.umd.min.js"></script><script src="/map-navigation.js"></script><script src="/robot-data-selectors.js?v=20261122-catalog"></script><script src="/media-call.js?v=20261214-sos-audio"></script>
+<script src="/vendor/livekit-client.umd.min.js"></script><script src="/map-navigation.js"></script><script src="/robot-data-selectors.js?v=20261122-catalog"></script><script src="/media-call.js?v=20261215-live-map"></script>
 </html>

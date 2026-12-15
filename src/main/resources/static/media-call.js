@@ -11,6 +11,7 @@ let patrolAlertsPending=false,fallAlertsPending=false;
 let fallIncident=null,reviewPending=false,fallPatientLocated=null;
 let reviewMap=null,routeLoading=null,routeReady=false,checkingIncident=false,fastCheckUntil=0;
 let aiOverlay=null,overlaySequence=0,overlayAt=0;
+let liveMap=null,livePacket=null;
 // Sender and viewer clocks need not agree. Expire optional drawing only by
 // elapsed time since this browser received the latest authenticated packet.
 const overlayIdleMs=3000;
@@ -43,6 +44,7 @@ function drawJoints(ctx,joints,ox,oy,vw,vh,mirrored){
 }
 function clearOverlay(text='Chưa có dữ liệu nhận diện.'){
   aiOverlay=null;overlayAt=0;
+  hideLivePositions();
   const canvas=$('aiOverlay');canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
   $('overlayStatus').textContent=text;
 }
@@ -71,6 +73,28 @@ function estimateSource(method){
   return '';
 }
 const metres=n=>n.toFixed(2).replace('.',',')+' m';
+const xy=(x,y)=>'X '+metres(x)+' · Y '+metres(y);
+const mapReasons=new Map([
+  ['NO_POSE','Chờ vị trí robot'],['NO_DEPTH','Thiếu độ sâu'],['NO_TF','Chờ vị trí camera trên bản đồ'],
+  ['STALE_FRAME','Ảnh đã cũ'],['VIEW_BLOCKED','Đường nhìn bị che trên bản đồ'],
+  ['LOW_CONFIDENCE','Độ tin cậy thấp'],['AMBIGUOUS','Chưa phân biệt được đối tượng'],
+  ['NO_ANCHOR','Thiếu điểm đo hợp lệ']
+]);
+const zoneStates=new Map([
+  ['OUTSIDE','Ngoài vùng cấm'],['VERIFYING','Đang xác minh vùng cấm'],['INSIDE','Trong vùng cấm'],
+  ['UNAVAILABLE','Chưa xác minh vùng cấm'],['NO_ZONE','Bản đồ chưa có vùng cấm'],['DISABLED','Giám sát vùng cấm đang tắt']
+]);
+function livePoint(d){
+  return ['VERIFIED','ESTIMATED'].includes(d.map_quality)
+    &&Number.isFinite(d.map_x_m)&&Number.isFinite(d.map_y_m)
+    &&typeof d.map_id==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(d.map_id)
+    &&typeof d.map_asset_hash==='string'&&/^[a-f0-9]{64}$/i.test(d.map_asset_hash);
+}
+function zoneLabel(d){
+  if(['INSIDE','OUTSIDE'].includes(d.zone_status)&&(!livePoint(d)||d.map_quality!=='VERIFIED'))
+    return zoneStates.get('UNAVAILABLE');
+  return zoneStates.get(d.zone_status);
+}
 function depthLabel(d){
   const parts=[];
   if(Number.isFinite(d.depth_m)&&d.depth_m>=.2&&d.depth_m<=4&&['MEASURED','ESTIMATED'].includes(d.range_quality)){
@@ -83,8 +107,81 @@ function depthLabel(d){
   }
   if(d.map_quality==='VERIFIED')parts.push('Đã định vị');
   if(d.map_quality==='ESTIMATED')parts.push('Vị trí ước tính');
-  if(d.map_quality==='UNAVAILABLE')parts.push('Chưa định vị');
+  if(d.map_quality==='UNAVAILABLE')parts.push(mapReasons.get(d.map_reason)
+    ||(d.subject==='DOLL'?'Chưa có tọa độ Ken':'Chưa có tọa độ người'));
   return parts.join(' · ');
+}
+function hideLivePositions(){
+  livePacket=null;
+  $('livePositions').hidden=$('liveMap').hidden=true;
+  $('liveDetails').textContent=$('liveMapStatus').textContent='';
+}
+function releaseLiveMap(){
+  hideLivePositions();
+  liveMap?.bitmap?.close();
+  liveMap=null;
+}
+$('reloadLiveMap').onclick=()=>{
+  if(liveMap?.error){releaseLiveMap();drawOverlay();}
+};
+// LiveKit positions are a short-lived display layer only. Never write them
+// into the incident, its response route, or the staff confirmation state.
+function drawLivePositions(packet){
+  if(livePacket===packet)return;
+  livePacket=packet;
+  const rows=packet.detections.filter(d=>d.map_quality||d.zone_status);
+  const canvas=$('liveMap'),status=$('liveMapStatus');
+  canvas.hidden=$('reloadLiveMap').hidden=true;status.textContent='';
+  $('livePositions').hidden=!rows.length;
+  $('liveDetails').textContent=rows.map(d=>[
+    (d.subject==='DOLL'?'Ken':'Người')+(d.track_id===null?'':' #'+d.track_id),
+    depthLabel(d),zoneLabel(d),livePoint(d)?xy(d.map_x_m,d.map_y_m):''
+  ].filter(Boolean).join(' · ')).join('\n');
+  const points=rows.filter(livePoint);
+  if(!points.length)return;
+  const mapId=points[0].map_id,assetHash=points[0].map_asset_hash.toLowerCase();
+  if(points.some(d=>d.map_id!==mapId||d.map_asset_hash.toLowerCase()!==assetHash)){
+    status.textContent='Tọa độ thuộc các bản đồ khác nhau.';return;
+  }
+  if(!liveMap||liveMap.mapId!==mapId||liveMap.assetHash!==assetHash){
+    liveMap?.bitmap?.close();
+    const pending=liveMap={mapId,assetHash};
+    loadMapImage(mapId,assetHash).then(image=>{
+      if(liveMap!==pending){image.bitmap.close();return;}
+      Object.assign(pending,image);
+      livePacket=null;drawOverlay();
+    }).catch(()=>{
+      if(liveMap!==pending)return;
+      pending.error=true;
+      livePacket=null;drawOverlay();
+    });
+  }
+  if(!liveMap.bitmap){
+    $('reloadLiveMap').hidden=!liveMap.error;
+    status.textContent=liveMap.error?'Chưa tải được bản đồ đúng phiên bản.':'Đang tải bản đồ…';return;
+  }
+  const {geometry,bitmap}=liveMap;
+  const visible=points.filter(d=>window.SavedMapNavigation.inside(geometry,d.map_x_m,d.map_y_m));
+  if(!visible.length){status.textContent='Tọa độ nằm ngoài ảnh bản đồ.';return;}
+  if(canvas.width!==bitmap.width||canvas.height!==bitmap.height){
+    canvas.width=bitmap.width;canvas.height=bitmap.height;
+  }
+  const ctx=canvas.getContext('2d'),r=Math.max(3,Math.min(bitmap.width,bitmap.height)*.018);
+  ctx.drawImage(bitmap,0,0);
+  for(const d of visible){
+    const {u,v}=window.SavedMapNavigation.mapToPixel(geometry,d.map_x_m,d.map_y_m);
+    const estimated=d.map_quality==='ESTIMATED';
+    ctx.fillStyle=estimated?'#7c3aed':'#075da8';ctx.strokeStyle='#fff';ctx.lineWidth=r*.3;ctx.beginPath();
+    if(estimated){
+      ctx.moveTo(u,v-r);ctx.lineTo(u+r,v);ctx.lineTo(u,v+r);ctx.lineTo(u-r,v);ctx.closePath();
+    }else ctx.arc(u,v,r,0,Math.PI*2);
+    ctx.fill();ctx.stroke();
+    if(visible.length>1&&d.track_id!==null){
+      ctx.font='bold '+(r*2)+'px system-ui';ctx.fillText('#'+d.track_id,u+r,v-r);
+    }
+  }
+  canvas.hidden=false;
+  status.textContent='Chấm xanh là vị trí đã xác minh. Hình thoi tím là vị trí ước tính.';
 }
 function drawOverlay(){
   const canvas=$('aiOverlay'),video=$('video'),ctx=canvas.getContext('2d');
@@ -98,13 +195,15 @@ function drawOverlay(){
   if(age>overlayIdleMs){clearOverlay('Đang chờ kết quả AI mới; video vẫn hoạt động.');return;}
   if(!liveVideo()){clearOverlay('Chờ camera và kết quả AI mới.');return;}
   if(aiOverlay.status!=='OK'){
+    hideLivePositions();
     $('overlayStatus').textContent=aiOverlay.status==='PAUSED'?'AI đang tạm nhường tác vụ ưu tiên.':'AI chưa phản hồi; video vẫn hoạt động.';return;
   }
   const n=aiOverlay.detections.length;
   $('overlayStatus').textContent=(n?`${n} khung nhận diện · `:'Chưa có khung nhận diện · ')+`đã nhận kết quả ${Math.max(0,age/1000).toFixed(1)} giây trước`;
-  if(!$('overlayEnabled').checked||!video.videoWidth||!video.videoHeight)return;
+  if(!$('overlayEnabled').checked||!video.videoWidth||!video.videoHeight){hideLivePositions();return;}
   const ratio=video.videoWidth/video.videoHeight;
-  if(Math.abs(ratio-aiOverlay.width/aiOverlay.height)>.02){$('overlayStatus').textContent='Kích thước ảnh AI chưa khớp camera.';return;}
+  if(Math.abs(ratio-aiOverlay.width/aiOverlay.height)>.02){hideLivePositions();$('overlayStatus').textContent='Kích thước ảnh AI chưa khớp camera.';return;}
+  drawLivePositions(aiOverlay);
   const fit=Math.min(w/video.videoWidth,h/video.videoHeight),vw=video.videoWidth*fit,vh=video.videoHeight*fit;
   const ox=(w-vw)/2,oy=(h-vh)/2;
   ctx.lineWidth=2;ctx.font='14px system-ui,sans-serif';
@@ -119,13 +218,15 @@ function drawOverlay(){
     const text=title+(d.track_id===null?'':` #${d.track_id}`)
       +` · ${Math.round(d.confidence*100)}%`+(joints?` · ${joints}/17 khớp`:'');
     const estimate=d.map_quality==='ESTIMATED'?estimateSource(d.estimate_method):'';
-    const lines=[text,depthLabel(d),estimate].filter(Boolean),height=lines.length*21+2;
+    const zone=zoneLabel(d);
+    const lines=[text,depthLabel(d),livePoint(d)?xy(d.map_x_m,d.map_y_m):'',zone,estimate].filter(Boolean);
+    const height=lines.length*21+2;
     const tw=Math.min(w,Math.max(...lines.map(line=>ctx.measureText(line).width))+10);
     const tx=Math.max(0,Math.min(left,w-tw)),bottom=top+bh*vh;
     const ty=top>=height?top-height:bottom+height<=h?bottom:0;
     ctx.fillStyle='rgba(0,0,0,.82)';ctx.fillRect(tx,ty,tw,height);
     lines.forEach((line,i)=>{
-      ctx.fillStyle=i===2?'#dac8ff':i?'#fff':ctx.strokeStyle;
+      ctx.fillStyle=line===zone&&d.zone_status==='INSIDE'?'#ffab89':line===estimate?'#dac8ff':i?'#fff':ctx.strokeStyle;
       ctx.fillText(line,tx+5,ty+17+21*i,Math.max(1,tw-10));
     });
   }
@@ -283,6 +384,20 @@ async function drawResponseRoute(incident){
     if(fallIncident===incident)routeReady=true;
   }finally{if(routeLoading===incident)routeLoading=null;}
 }
+async function loadMapImage(mapId,assetHash){
+  const mapUrl='/api/v1/maps/'+encodeURIComponent(mapId);
+  const [meta,imageResponse]=await Promise.all([api(mapUrl+'/image-metadata'),fetch(mapUrl+'/image.png',{
+    headers:{Authorization:'Bearer '+accessToken,Accept:'image/png'},cache:'no-store',signal:AbortSignal.timeout(8000)
+  })]);
+  if(!imageResponse.ok||!assetHash||meta.map_id!==mapId||meta.asset_hash?.toLowerCase()!==assetHash||
+      imageResponse.headers.get('X-Map-Asset-Hash')?.toLowerCase()!==assetHash)throw Error('Ảnh bản đồ không khớp phiên bản vị trí.');
+  const geometry=window.SavedMapNavigation.geometry(meta);
+  const bitmap=await createImageBitmap(await imageResponse.blob());
+  if(bitmap.width!==meta.width_px||bitmap.height!==meta.height_px){
+    bitmap.close();throw Error('Kích thước ảnh không khớp bản đồ.');
+  }
+  return {mapId,assetHash,geometry,bitmap};
+}
 async function renderResponseRoute(incident){
   const kind=incident.status==='IN_PROGRESS'?'response-route':'location';
   const route=await api('/api/v1/emergency-incidents/'+incident.incidentId+'/'+kind);
@@ -307,21 +422,10 @@ async function renderResponseRoute(incident){
   const assetHash=route.mapAssetHash?.toLowerCase();
   if(!reviewMap||reviewMap.mapId!==route.mapId||reviewMap.assetHash!==assetHash){
     $('responseMap').hidden=true;
-    const mapUrl='/api/v1/maps/'+route.mapId;
-    const [meta,imageResponse]=await Promise.all([api(mapUrl+'/image-metadata'),fetch(mapUrl+'/image.png',{
-      headers:{Authorization:'Bearer '+accessToken,Accept:'image/png'},cache:'no-store',signal:AbortSignal.timeout(8000)
-    })]);
-    if(fallIncident!==incident)return;
-    if(!imageResponse.ok||!assetHash||meta.map_id!==route.mapId||meta.asset_hash?.toLowerCase()!==assetHash||
-        imageResponse.headers.get('X-Map-Asset-Hash')?.toLowerCase()!==assetHash)throw Error('Ảnh bản đồ không khớp đường đi đã tính.');
-    const geometry=window.SavedMapNavigation.geometry(meta);
-    const bitmap=await createImageBitmap(await imageResponse.blob());
-    if(fallIncident!==incident){bitmap.close();return;}
-    if(bitmap.width!==meta.width_px||bitmap.height!==meta.height_px){
-      bitmap.close();throw Error('Kích thước ảnh không khớp bản đồ.');
-    }
+    const image=await loadMapImage(route.mapId,assetHash);
+    if(fallIncident!==incident){image.bitmap.close();return;}
     reviewMap?.bitmap.close();
-    reviewMap={mapId:route.mapId,assetHash,geometry,bitmap};
+    reviewMap=image;
   }
   {
     const {bitmap,geometry:mapGeometry}=reviewMap;
@@ -402,6 +506,7 @@ function authView(label){
   buttons();
 }
 function clearSignIn(label){
+  releaseLiveMap();
   accessToken='';
   staffSignedIn=false;
   ++manualCatalogEpoch;manualCatalogLoading=false;manualIncidents=[];manualCatalog.invalidate();
@@ -445,7 +550,7 @@ async function signIn(loadToken){
 }
 async function leave(){
   ++connectionGeneration;
-  clearOverlay();overlaySequence=0;
+  clearOverlay();releaseLiveMap();overlaySequence=0;
   const previous=room;room=null;current=null;clearInterval(refreshTimer);refreshTimer=null;
   if(frameHandle!=null&&$('video').cancelVideoFrameCallback)$('video').cancelVideoFrameCallback(frameHandle);frameHandle=null;
   if(previous){previous.removeAllListeners();await previous.disconnect();}
@@ -594,13 +699,13 @@ async function refreshPatrolAlerts(){
       api('/api/v1/alerts?type=PATROL_RESTRICTED_INTRUSION&status='+state+'&size=10')));
     if(token!==accessToken)return;
     const items=pages.flatMap(page=>page.content||[]);
-    status.textContent=items.length?'Tuần tra chờ staff xử lý xong cảnh báo.':'';
-    if(!items.length)status.textContent='Không có cảnh báo tuần tra đang mở.';
+    status.textContent=items.length?'Có cảnh báo vùng cấm cần xử lý.':'Không có cảnh báo vùng cấm đang mở.';
     list.replaceChildren(...items.map(alert=>{
       const item=document.createElement('li'),label=document.createElement('span');
       const data=alert.dataJson||{},point=data.person_location;
       label.textContent=alert.message+' · '+new Date(data.detected_at||alert.createdAt).toLocaleString('vi-VN');
-      if(point&&Number.isFinite(point.rangeM))label.textContent+=' · Cách camera '+point.rangeM.toFixed(2)+' m';
+      if(point&&Number.isFinite(point.rangeM))label.textContent+=' · Độ sâu '+metres(point.rangeM);
+      if(Number.isFinite(point?.xM)&&Number.isFinite(point?.yM))label.textContent+=' · '+xy(point.xM,point.yM);
       if(data.routing_status&&data.routing_status!=='ASSIGNED')label.textContent+=' · Chưa phân công staff';
       item.append(label);
       const action=(text,run)=>{
@@ -627,7 +732,7 @@ async function refreshPatrolAlerts(){
   }catch(error){
     if(token===accessToken){
       if(error.status===403 || error.status===401)list.replaceChildren();
-      status.textContent=error.status===403?'Cảnh báo vùng cấm dành cho admin và nhân viên đang trực SOS.':'Chưa tải được cảnh báo tuần tra: '+error.message;
+      status.textContent=error.status===403?'Cảnh báo vùng cấm dành cho admin và nhân viên đang trực SOS.':'Chưa tải được cảnh báo vùng cấm. '+error.message;
     }
   }finally{patrolAlertsPending=false;}
 }

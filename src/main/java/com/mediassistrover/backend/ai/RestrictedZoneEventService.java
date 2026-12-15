@@ -22,7 +22,8 @@ import java.util.*;
 /** One shared EC2 inference supplies both floor suspicion and registered ground anchors. */
 @Service @RequiredArgsConstructor
 public class RestrictedZoneEventService {
-    public record Request(@NotNull UUID eventId,@NotNull UUID jobId,@NotNull UUID jobStepId,
+    /** Patrol sends both identifiers. Independent monitoring omits both and never borrows another job's step. */
+    public record Request(@NotNull UUID eventId,UUID jobId,UUID jobStepId,
                           @NotNull Instant detectedAt,@NotBlank @Size(max=100) String algorithm,
                           @NotNull @DecimalMin("0.5") @DecimalMax("1") BigDecimal confidence,
                           @NotNull UUID zoneId,@NotNull @PositiveOrZero Long trackId,
@@ -36,6 +37,7 @@ public class RestrictedZoneEventService {
     private final RobotNavigationSessionRepository sessions;
     private final MqttSessionRegistry registry;
     private final NavigationSessionService navigation;
+    private final NavigationProfileService profiles;
     private final PatrolFallEventService locationEvidence;
     private final DetectionEventRepository detections;
     private final RestrictedIntrusionAlertService alerts;
@@ -64,24 +66,27 @@ public class RestrictedZoneEventService {
     @Transactional(isolation=Isolation.READ_COMMITTED)
     public Result record(Request request,DevicePrincipal device) {
         var authenticated=scope.requireCurrentDevice(device);
-        var job=jobs.lockById(request.jobId()).orElseThrow(()->new ResourceNotFoundException("Patrol job not found"));
-        if(job.getRobot()==null || !device.robotId().equals(job.getRobot().getRobotId()))
+        if((request.jobId()==null)!=(request.jobStepId()==null))
+            throw new BusinessRuleException("jobId and jobStepId must both be supplied or both omitted");
+        var job=request.jobId()==null?null:jobs.lockById(request.jobId())
+                .orElseThrow(()->new ResourceNotFoundException("Patrol job not found"));
+        if(job!=null && (job.getRobot()==null || !device.robotId().equals(job.getRobot().getRobotId())))
             throw new org.springframework.security.access.AccessDeniedException("Patrol is outside this Device scope");
         var robot=robots.findByIdForUpdate(authenticated.getRobotId()).orElseThrow();
-        var payload=wire.object().put("event_id",request.eventId().toString()).put("job_id",request.jobId().toString())
-                .put("job_step_id",request.jobStepId().toString()).put("zone_id",request.zoneId().toString())
+        var payload=wire.object().put("event_id",request.eventId().toString()).put("zone_id",request.zoneId().toString())
                 .put("track_id",request.trackId()).put("detected_at",request.detectedAt().toString())
                 .put("algorithm",request.algorithm()).put("confidence",request.confidence());
+        if(job!=null)payload.put("job_id",request.jobId().toString()).put("job_step_id",request.jobStepId().toString());
         payload.set("person_location",PatrolFallEventService.patientPayload(request.personLocation(),wire));
         var replay=receipts.duplicateRestrictedZone(request.eventId(),robot,payload);
         if(replay.isPresent())return new Result(UUID.fromString(replay.get().path("detection_event_id").asText()),
                 UUID.fromString(replay.get().path("alert_id").asText()),true);
         Instant now=clock.instant();
-        var step=job.getSelectedJobStep();
-        if(!JobOccupancyPolicy.patrol(job) || job.getStatus()!=JobStatus.RUNNING || job.getCancelRequestedAt()!=null
+        var step=job==null?null:job.getSelectedJobStep();
+        if(job!=null && (!JobOccupancyPolicy.patrol(job) || job.getStatus()!=JobStatus.RUNNING || job.getCancelRequestedAt()!=null
                 || step==null || !request.jobStepId().equals(step.getJobStepId())
                 || !Set.of("MOVE","EXECUTE_SENSING").contains(step.getStepTypeSnapshot())
-                || step.getStatus()!=JobStepStatus.RUNNING)
+                || step.getStatus()!=JobStepStatus.RUNNING))
             throw new BusinessRuleException("Restricted observation requires the current running patrol step");
         if(request.detectedAt().isBefore(now.minusSeconds(15)) || request.detectedAt().isAfter(now.plusSeconds(2)))
             throw new BusinessRuleException("Restricted observation timestamp must be fresh");
@@ -90,13 +95,17 @@ public class RestrictedZoneEventService {
                 || link.getHelloJson().path("simulation").asBoolean()
                 || !hasCapability(link.getHelloJson().path("capabilities"),"continuous-restricted-v1"))
             throw new BusinessRuleException("Restricted observation requires a live opted-in Pi");
-        var map=job.getMap();
+        var map=job==null?robot.getCurrentMap():job.getMap();
         var zone=zones.lockById(request.zoneId()).orElseThrow(()->new ResourceNotFoundException("Zone not found"));
         if(map==null || robot.getCurrentMap()==null || !map.getMapId().equals(robot.getCurrentMap().getMapId())
                 || !zone.isActive() || zone.getZoneType()!=ZoneType.KEEP_OUT || !map.getMapId().equals(zone.getMap().getMapId()))
-            throw new BusinessRuleException("Restricted zone must be active in the current patrol map");
+            throw new BusinessRuleException("Restricted zone must be active in the robot's current map");
         var session=sessions.findById(robot.getRobotId()).orElseThrow(()->new BusinessRuleException("Navigation session required"));
         navigation.requireReadyContext(robot.getRobotId(),session.getSessionId(),map.getMapId());
+        // The patrol dispatch already verifies its navigation profile. Standalone reports
+        // have no such dispatch, so verify the live map and zone catalogue here.
+        if(job==null && !profiles.currentProfileAcknowledged(robot,link))
+            throw new BusinessRuleException("Restricted observation requires the current acknowledged navigation profile");
         var person=PatrolFallEventService.verifiedPatientLocation(request.detectedAt(),request.personLocation(),session,map,
                 locationEvidence.viewpoint(session,request.detectedAt()));
         if(person==null || person.floorHeightM()==null || person.floorHeightM().abs().compareTo(new BigDecimal("0.30"))>0
