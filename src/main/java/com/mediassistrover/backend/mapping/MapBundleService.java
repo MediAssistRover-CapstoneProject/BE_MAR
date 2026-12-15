@@ -188,6 +188,13 @@ public class MapBundleService {
         return readGrid(id, false);
     }
 
+    /** Walking routes must also exclude unexplored gray cells in legacy trinary scans. */
+    public SosRouteGrid walkingGrid(UUID id, List<List<SosRouteGrid.Point>> exclusions) {
+        var grid = readGrid(id, true);
+        for (var polygon : exclusions) MapFloorPolygon.exclude(grid, polygon);
+        return grid;
+    }
+
     public void requireEndpointOnFloor(UUID mapId, BigDecimal x, BigDecimal y) {
         var grid = readGrid(mapId, true);
         // Endpoints are stored as DECIMAL(12,4). Both the submitted point and the

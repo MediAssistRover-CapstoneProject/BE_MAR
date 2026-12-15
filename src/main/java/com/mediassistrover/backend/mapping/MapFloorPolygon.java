@@ -1,11 +1,31 @@
 package com.mediassistrover.backend.mapping;
 
 import com.mediassistrover.backend.mapping.SosRouteGrid.Point;
+import java.awt.geom.Path2D;
 import java.util.Arrays;
 import java.util.List;
 
 final class MapFloorPolygon {
     private MapFloorPolygon() {}
+
+    /** Mask the interior and every cell intersecting an edge, including thin barriers. */
+    static void exclude(SosRouteGrid grid, List<Point> vertices) {
+        var path = new Path2D.Double();
+        for (var vertex : vertices) {
+            var p = grid.gridPoint(vertex);
+            if (path.getCurrentPoint() == null) path.moveTo(p.x(), p.y());
+            else path.lineTo(p.x(), p.y());
+        }
+        path.closePath();
+        var bounds = path.getBounds2D();
+        int x0 = Math.max(0, (int) Math.floor(bounds.getMinX()));
+        int y0 = Math.max(0, (int) Math.floor(bounds.getMinY()));
+        for (int y = y0; y < Math.min(grid.height(), bounds.getMaxY()); y++) {
+            for (int x = x0; x < Math.min(grid.width(), bounds.getMaxX()); x++) {
+                if (path.intersects(x, y, 1, 1)) grid.free()[y * grid.width() + x] = false;
+            }
+        }
+    }
 
     static boolean fits(SosRouteGrid grid, List<Point> vertices) {
         if (vertices.size() < 3 || vertices.size() > 256 || !vertices.stream().allMatch(grid::walkable)) return false;

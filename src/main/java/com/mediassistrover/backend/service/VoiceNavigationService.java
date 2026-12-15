@@ -88,6 +88,17 @@ public class VoiceNavigationService {
             return empty;
         }
         var result=mapInventory(session.getMap().getMapId());
+        var floor=session.getMap().getFloor();
+        var other=result.putArray("otherFloorDestinations");
+        if(floor!=null && floor.getHospitalInformation()!=null){
+            for(var endpoint:endpoints.otherFloorDestinations(floor.getHospitalInformation().getHospitalInformationId(),
+                    floor.getFloorId())){
+                var label=other.addObject().put("endpointName",endpoint.getEndpointName())
+                        .put("endpointCode",endpoint.getEndpointCode());
+                var room=endpoint.getRoom();
+                if(room!=null)label.put("roomName",room.getRoomName()).put("roomCode",room.getRoomCode());
+            }
+        }
         result.put("mapAvailable",true);
         return result;
     }
@@ -109,7 +120,8 @@ public class VoiceNavigationService {
         mapEndpoints.stream().filter(e->e.isActive()&&e.isAccessible()).forEach(e->{
             var p=points.addObject().put("endpointId",e.getEndpointId().toString()).put("mapId",mapId.toString())
                 .put("endpointCode",e.getEndpointCode()).put("endpointName",e.getEndpointName())
-                .put("spokenLabel",spokenDestination(e));
+                .put("spokenLabel",spokenDestination(e))
+                .put("directionsAvailable",VoiceDirectionsService.publicDestination(e));
             var room=e.getRoom();
             if(room!=null&&room.isActive()){
                 p.put("roomId",room.getRoomId().toString()).put("roomCode",room.getRoomCode()).put("roomName",room.getRoomName());
@@ -179,6 +191,11 @@ public class VoiceNavigationService {
     }
 
     private record VoiceRoomTarget(EndpointGroup group,UUID primaryId) {}
+
+    UUID primaryForDirections(Room room,UUID mapId) {
+        var target=defaultRoomTarget(room,mapId);
+        return target==null?null:target.primaryId();
+    }
 
     private VoiceRoomTarget defaultRoomTarget(Room room,UUID mapId) {
         if(members==null || room==null || !room.isActive())return null;

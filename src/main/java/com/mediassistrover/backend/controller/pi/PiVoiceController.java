@@ -6,6 +6,7 @@ import com.mediassistrover.backend.dto.pi.response.PiResponses.AckResponse;
 import com.mediassistrover.backend.dto.voice.request.VoiceRequests.*;
 import com.mediassistrover.backend.security.DevicePrincipal;
 import com.mediassistrover.backend.service.VoiceService;
+import com.mediassistrover.backend.service.VoiceDirectionsService;
 import com.mediassistrover.backend.service.VoiceNavigationService;
 import com.mediassistrover.backend.util.RequestMetadataFactory;
 import jakarta.servlet.http.HttpServletRequest;
@@ -35,6 +36,7 @@ import org.springframework.web.multipart.MultipartFile;
 public class PiVoiceController {
     private final VoiceService service;
     private final VoiceNavigationService navigation;
+    private final VoiceDirectionsService directions;
     private final com.mediassistrover.backend.service.VoiceAdmissionService admission;
     private final com.mediassistrover.backend.service.VoiceInteractionLeaseService leases;
     private final com.mediassistrover.backend.service.StaffVoiceQueryService staffQuestions;
@@ -63,6 +65,13 @@ public class PiVoiceController {
     @Operation(summary="List active accessible endpoint names in this device's current map session; no public visibility or room link required")
     public com.fasterxml.jackson.databind.node.ObjectNode destinations(@AuthenticationPrincipal DevicePrincipal device){
         return navigation.destinations(device);
+    }
+
+    @PostMapping("/interactions/{interactionId}/directions")
+    @Operation(summary="Compute spoken walking directions from the stationary robot without creating a navigation job")
+    public VoiceDirectionsService.Answer directions(@PathVariable UUID interactionId,
+            @Valid @RequestBody VoiceDirectionsService.Query query, @AuthenticationPrincipal DevicePrincipal device) {
+        return directions.route(interactionId, query, device);
     }
 
     @PostMapping("/navigation-requests")
