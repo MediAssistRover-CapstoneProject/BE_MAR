@@ -23,6 +23,15 @@ public interface EndpointRepository extends JpaRepository<Endpoint, UUID> {
     Page<Endpoint> findByActiveTrue(Pageable pageable);
     List<Endpoint> findByMapMapIdOrderByEndpointCodeAsc(UUID mapId);
     List<Endpoint> findByRoomRoomIdOrderByEndpointCodeAsc(UUID roomId);
+    @Query("""
+            select e from Endpoint e join fetch e.map m left join fetch e.room r
+            where m.floor.hospitalInformation.hospitalInformationId = :hospitalId
+              and m.floor.floorId <> :floorId and m.floor.active = true
+              and m.status = com.mediassistrover.backend.enums.MapStatus.ACTIVE
+              and e.active = true and e.accessible = true and e.publicVisible = true
+              and (r is null or (r.active = true and r.publicVisible = true and r.floor = m.floor))
+            """)
+    List<Endpoint> otherFloorDestinations(@Param("hospitalId") UUID hospitalId, @Param("floorId") UUID floorId);
     List<Endpoint> findByZoneZoneId(UUID zoneId);
     @Query("""
             select e from Endpoint e where e.active = true and e.publicVisible = true

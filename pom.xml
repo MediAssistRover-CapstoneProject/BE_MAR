@@ -170,6 +170,10 @@
                     <testInclude>**/Delivery*Test.java</testInclude>
                     <testInclude>**/PendingEmergencyDispatchTest.java</testInclude>
                     <testInclude>**/MappingLiveTest.java</testInclude>
+                    <testInclude>**/Voice*Test.java</testInclude>
+                    <testInclude>**/StaffVoiceQueryServiceTest.java</testInclude>
+                    <testInclude>**/InternalVoiceContextControllerTest.java</testInclude>
+                    <testInclude>**/MapFloorPlacementTest.java</testInclude>
                 </testIncludes></configuration>
             </plugin></plugins></build>
         </profile>

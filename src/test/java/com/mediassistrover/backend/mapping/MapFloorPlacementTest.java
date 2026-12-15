@@ -24,6 +24,15 @@ import static org.mockito.Mockito.doReturn;
 
 @ExtendWith(MockitoExtension.class)
 class MapFloorPlacementTest {
+    @Test void walkingGridBlocksUnknownCellsAndThinRestrictedBarriersWithoutMutatingSosGrid() throws Exception {
+        UUID id = savedMap(0);
+        var barrier = List.of(new Point(2.05, 0), new Point(2.15, 0), new Point(2.15, 6.99), new Point(2.05, 6.99));
+        var grid = maps.walkingGrid(id, List.of(barrier));
+        assertFalse(grid.walkable(new Point(.5, 6.5)));
+        assertTrue(grid.shortest(List.of(new Point(1.5,.5)), new Point(4.5,.5)).isEmpty());
+        assertTrue(maps.responseRouteGrid(id).walkable(new Point(2.5,.5)));
+    }
+
     private final ObjectMapper json = new ObjectMapper();
     @Spy private MappingArchiveReader reader = new MappingArchiveReader(json, null, null);
     @Spy @InjectMocks private MapBundleService maps;
