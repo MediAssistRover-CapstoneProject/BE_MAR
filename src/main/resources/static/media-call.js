@@ -9,6 +9,7 @@ let manualCatalogEpoch=0,manualCatalogLoading=false,manualIncidents=[];
 let connectionGeneration=0;
 let patrolAlertsPending=false,fallAlertsPending=false;
 let fallIncident=null,reviewPending=false,fallPatientLocated=null;
+let evidencePath='',evidenceUrl='',evidenceEpoch=0;
 let reviewMap=null,routeLoading=null,routeReady=false,checkingIncident=false,fastCheckUntil=0;
 let aiOverlay=null,overlaySequence=0,overlayAt=0;
 let liveMap=null,livePacket=null;
@@ -321,7 +322,57 @@ function reviewButtons(){
   $('dismissFall').hidden=!pending;
   $('resolveFall').disabled=$('dismissFall').disabled=reviewPending||!$('fallResolutionNote').value.trim();
 }
+function resetEvidence(){
+  ++evidenceEpoch;
+  const photo=$('fallPhoto'),button=$('toggleEvidence');
+  photo.hidden=true;
+  if(evidenceUrl){
+    photo.removeAttribute('src');
+    URL.revokeObjectURL(evidenceUrl);
+    evidenceUrl='';
+  }
+  button.disabled=false;
+  button.textContent='Xem ảnh lúc ghi nhận nghi ngã';
+  button.setAttribute('aria-expanded','false');
+  $('evidenceStatus').textContent='';
+}
+function showEvidenceLink(incident){
+  // Never forward a bearer token to a URL supplied by an incident.
+  const expected=incident&&'/api/v1/emergency-incidents/'+encodeURIComponent(incident.incidentId)+'/snapshot';
+  const path=accessToken&&!staffSignedIn&&expected&&incident.sourceEvidenceRef===expected?expected:'';
+  if(path!==evidencePath)resetEvidence();
+  evidencePath=path;
+  $('fallEvidence').hidden=!path;
+}
+$('toggleEvidence').onclick=async()=>{
+  if(!accessToken||staffSignedIn||!evidencePath||$('toggleEvidence').disabled)return;
+  if(evidenceUrl){resetEvidence();return;}
+  const epoch=++evidenceEpoch,token=accessToken,button=$('toggleEvidence');
+  button.disabled=true;
+  $('evidenceStatus').textContent='Đang tải ảnh…';
+  try{
+    const result=await fetch(evidencePath,{headers:{Authorization:'Bearer '+token,Accept:'image/jpeg'},
+      cache:'no-store',redirect:'error',signal:AbortSignal.timeout(8000)});
+    if(!result.ok||result.headers.get('Content-Type')?.split(';')[0]!=='image/jpeg'){
+      throw Error(result.status===404?'Ảnh chưa có hoặc đã hết hạn.':'Không tải được ảnh. Vui lòng thử lại.');
+    }
+    const blob=await result.blob();
+    if(epoch!==evidenceEpoch||accessToken!==token)return;
+    evidenceUrl=URL.createObjectURL(blob);
+    const photo=$('fallPhoto');
+    photo.src=evidenceUrl;
+    photo.hidden=false;
+    button.textContent='Ẩn ảnh';
+    button.setAttribute('aria-expanded','true');
+    const time=Date.parse(fallIncident.occurredAt);
+    $('evidenceStatus').textContent='Ảnh lưu khi ghi nhận sự cố'+
+      (Number.isFinite(time)?' · '+new Date(time).toLocaleString('vi-VN'):'');
+  }catch(error){
+    if(epoch===evidenceEpoch)$('evidenceStatus').textContent=error.message;
+  }finally{if(epoch===evidenceEpoch)button.disabled=false;}
+};
 function clearReview(){
+  showEvidenceLink(null);
   fallIncident=null;fallPatientLocated=null;
   fastCheckUntil=0;routeReady=false;routeLoading=null;
   reviewMap?.bitmap.close();reviewMap=null;
@@ -336,6 +387,7 @@ function selectFall(incident){
     fastCheckUntil=performance.now()+15000;
   }
   fallIncident=incident;
+  showEvidenceLink(incident);
   $('fallReview').hidden=false;
   $('fallReviewStatus').textContent=incident.status==='IN_PROGRESS'
     ?'Đang xử lý. Cập nhật kết quả sau khi hỗ trợ xong.'
@@ -361,6 +413,8 @@ async function syncFallReview(latest){
     if(previous!==fallIncident||reviewPending||routeLoading||latest.incidentId!==previous.incidentId
        ||latest.robotId!==previous.robotId||latest.rowVersion<previous.rowVersion)return;
     if(!['OPEN','ACKNOWLEDGED','IN_PROGRESS'].includes(latest.status)){clearReview();return;}
+    // Upload can finish after the location is already verified.
+    showEvidenceLink(latest);
     const changed=latest.status!==previous.status||latest.xM!==previous.xM||latest.yM!==previous.yM
       ||latest.mapId!==previous.mapId||(!fallPatientLocated&&latest.rowVersion!==previous.rowVersion);
     if(routeReady&&!changed)return;
@@ -824,7 +878,7 @@ $('end').onclick=async()=>{try{
   if(current?.mode!=='MONITOR'&&current)await api('/api/v1/media-sessions/'+current.sessionId+'/end',{reason:'STAFF_ENDED'});
   await leave();message('Đã rời phiên.');
 }catch(e){message(e.message,true);}};
-window.addEventListener('pagehide',()=>{++connectionGeneration;if(room)room.disconnect();});
+window.addEventListener('pagehide',()=>{resetEvidence();++connectionGeneration;if(room)room.disconnect();});
 const manualLink=new URLSearchParams(location.search);
 const requestedIncident=manualLink.get('incidentId'),requestedRobot=manualLink.get('robotId');
 function restoreManualLink(){

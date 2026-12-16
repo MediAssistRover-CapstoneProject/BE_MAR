@@ -59,7 +59,7 @@ public class S3ObjectStorageService {
     }
     private ObjectInfo sameObject(ObjectInfo existing,long size,String type,String hash){
         if(existing.sizeBytes()!=size||!type.equals(existing.contentType())||!hash.equals(existing.sha256()))
-            throw new ConflictException("Immutable S3 object differs from the verified map image");
+            throw new ConflictException("Stored object differs from the original upload");
         return existing;
     }
     public ObjectInfo head(String key,boolean publicObject){requireKey(key);if(!properties.isEnabled()){ObjectInfo i=testMetadata.get(key);if(i==null)throw new ResourceNotFoundException("Media object not found");return new ObjectInfo(key,publicObject?publicUrl(key):s3Uri(key),i.contentType(),i.sizeBytes(),i.sha256());}try{HeadObjectResponse r=client.headObject(HeadObjectRequest.builder().bucket(properties.getBucket()).key(key).build());return new ObjectInfo(key,publicObject?publicUrl(key):s3Uri(key),r.contentType(),r.contentLength(),r.metadata().get("sha256"));}catch(S3Exception e){if(e.statusCode()==404)throw new ResourceNotFoundException("Media object not found");throw unavailable(e);}}
@@ -84,6 +84,20 @@ public class S3ObjectStorageService {
     }
     public byte[] get(String key,long maxBytes){if(!properties.isEnabled()){head(key,isPublicKey(key));byte[] v=testObjects.get(key);if(v.length>maxBytes)throw new StorageUnavailableException("Stored object exceeds the allowed size",null);return v.clone();}ObjectInfo info=head(key,isPublicKey(key));if(info.sizeBytes()>maxBytes)throw new StorageUnavailableException("Stored object exceeds the allowed size",null);try{ResponseBytes<GetObjectResponse> b=client.getObjectAsBytes(GetObjectRequest.builder().bucket(properties.getBucket()).key(key).build());byte[] v=b.asByteArray();if(v.length>maxBytes)throw new StorageUnavailableException("Stored object exceeds the allowed size",null);return v;}catch(S3Exception e){if(e.statusCode()==404)throw new ResourceNotFoundException("Media object not found");throw unavailable(e);}}
     public void delete(String key){if(!properties.isEnabled()){head(key,isPublicKey(key));testObjects.remove(key);testMetadata.remove(key);return;}head(key,isPublicKey(key));try{client.deleteObject(DeleteObjectRequest.builder().bucket(properties.getBucket()).key(key).build());}catch(S3Exception e){throw unavailable(e);}}
+    /** Idempotent cleanup, including retry after a successful S3 delete and a failed DB update. */
+    public void deletePrivateIfPresent(String key) {
+        requireKey(key);
+        if (isPublicKey(key)) throw new IllegalArgumentException("Expected a private object key");
+        if (!properties.isEnabled()) {
+            synchronized (testMetadata) {testObjects.remove(key); testMetadata.remove(key);}
+            return;
+        }
+        try {
+            client.deleteObject(DeleteObjectRequest.builder().bucket(properties.getBucket()).key(key).build());
+        } catch (S3Exception e) {
+            throw unavailable(e);
+        }
+    }
     public String publicUrl(String key){requireKey(key);String encoded=java.util.Arrays.stream(key.split("/",-1)).map(p->URLEncoder.encode(p,StandardCharsets.UTF_8).replace("+","%20")).reduce((a,b)->a+"/"+b).orElseThrow();return "https://"+properties.getBucket()+".s3."+properties.getRegion()+".amazonaws.com/"+encoded;}
     public String s3Uri(String key){requireKey(key);return "s3://"+properties.getBucket()+"/"+key;}
     public String keyFromPublicUrl(String value,Set<String> allowedRoots){try{URI uri=URI.create(value);String host=properties.getBucket()+".s3."+properties.getRegion()+".amazonaws.com";if(!"https".equalsIgnoreCase(uri.getScheme())||!host.equalsIgnoreCase(uri.getHost())||uri.getRawQuery()!=null||uri.getRawFragment()!=null||uri.getUserInfo()!=null)throw new IllegalArgumentException("URL must be a fixed HTTPS URL from the configured S3 bucket");String key=uri.getPath().replaceFirst("^/","");requireKey(key);if(!allowedRoots.contains(root(key)))throw new IllegalArgumentException("S3 URL uses an unsupported prefix");return key;}catch(IllegalArgumentException e){throw e;}catch(Exception e){throw new IllegalArgumentException("Invalid S3 URL",e);}}

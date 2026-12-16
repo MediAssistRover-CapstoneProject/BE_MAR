@@ -17,7 +17,7 @@ function viewer(){
     save(){},restore(){},setTransform(){},strokeRect(){},fillRect(){},measureText(s){return {width:s.length*7}},
     fillText(text){labels.push(text)}};
   const el=id=>elements[id]??={value:'',checked:true,clientWidth:640,clientHeight:480,videoWidth:640,videoHeight:480,
-    addEventListener(){},setAttribute(k,v){this[k]=v;},getContext:()=>ctx};
+    addEventListener(){},setAttribute(k,v){this[k]=v;},removeAttribute(k){delete this[k]},getContext:()=>ctx};
   const env={
     RobotDataCatalog:{create:()=>({})},location:{search:''},URLSearchParams,AbortSignal,TextDecoder,
     performance:{now:()=>now},ResizeObserver:class{observe(){}},setInterval:(fn,ms)=>intervals[ms]=fn,
@@ -43,9 +43,59 @@ function viewer(){
     accessToken='offline';room={};lastFrame=performance.now();
     window.api={selectFall,drawResponseRoute,syncFallReview,clearReview,receiveOverlay,drawOverlay};
     window.api.listAs=staff=>{room=null;staffSignedIn=staff;return refresh()};
+    window.api.setStaff=staff=>{staffSignedIn=staff};
   })();`),env);
   return {...env.window.api,el,labels,markers,strokes,intervals,calls,env,closed:()=>closed,advance:t=>{now+=t}};
 }
+
+test('admin can open an authenticated photo arriving after the map, without unlocking confirmation',async()=>{
+  const v=viewer(),revoked=[],path='/api/v1/emergency-incidents/a/snapshot';
+  v.env.URL={createObjectURL:()=> 'blob:review',revokeObjectURL:url=>revoked.push(url)};
+  v.env.latest=located;
+  v.selectFall(located);await v.drawResponseRoute(located);
+  assert.equal(v.el('fallEvidence').hidden,true);
+  const before=v.calls.length;
+  const latest={...located,sourceEvidenceRef:path,rowVersion:3};
+  await v.syncFallReview(latest);
+  assert.equal(v.el('fallEvidence').hidden,false);
+  assert.equal(v.calls.length,before);
+  let sent;
+  v.env.fetch=async(url,opts)=>{
+    sent={url,opts};
+    return {ok:true,headers:{get:()=> 'image/jpeg'},blob:async()=>({})};
+  };
+  await v.el('toggleEvidence').onclick();
+  assert.equal(sent.url,path);
+  assert.equal(sent.opts.headers.Authorization,'Bearer offline');
+  assert.equal(sent.opts.cache,'no-store');
+  assert.equal(sent.opts.redirect,'error');
+  assert.equal(v.el('fallPhoto').src,'blob:review');
+  assert.equal(v.el('confirmFall').disabled,true);
+  v.clearReview();
+  assert.deepEqual(revoked,['blob:review']);
+  assert.equal(v.el('fallPhoto').src,undefined);
+  assert.equal(v.el('fallEvidence').hidden,true);
+});
+
+test('no staff or external requests, late JPEG cannot appear under another incident',async()=>{
+  const v=viewer(),photo={...incident,sourceEvidenceRef:'/api/v1/emergency-incidents/a/snapshot'};
+  v.setStaff(true);v.selectFall(photo);
+  assert.equal(v.el('fallEvidence').hidden,true);
+  await v.el('toggleEvidence').onclick();
+  v.setStaff(false);v.selectFall({...incident,sourceEvidenceRef:'https://example.invalid/snapshot'});
+  assert.equal(v.el('fallEvidence').hidden,true);
+  await v.el('toggleEvidence').onclick();
+  assert.deepEqual(v.calls,[]);
+  let created=false;
+  v.env.URL={createObjectURL(){created=true;}};
+  v.env.fetch=async()=>({ok:true,headers:{get:()=> 'image/jpeg'},blob:async()=>({})});
+  v.selectFall(photo);
+  const request=v.el('toggleEvidence').onclick();
+  v.selectFall({...incident,incidentId:'b'});
+  await request;
+  assert.equal(created,false);
+  assert.equal(v.el('fallPhoto').hidden,true);
+});
 
 test('only staff can decline a ringing incident and declining leaves the incident open',async()=>{
   const v=viewer();

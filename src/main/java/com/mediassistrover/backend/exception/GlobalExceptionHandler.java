@@ -66,6 +66,12 @@ public class GlobalExceptionHandler {
         return response(HttpStatus.METHOD_NOT_ALLOWED,"METHOD_NOT_ALLOWED",
                 "HTTP method is not supported for this endpoint",request,null);
     }
+    @ExceptionHandler(org.springframework.web.HttpMediaTypeNotSupportedException.class)
+    ResponseEntity<ApiErrorResponse> handleUnsupportedMediaType(org.springframework.web.HttpMediaTypeNotSupportedException exception,
+                                                                 HttpServletRequest request) {
+        return response(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Unsupported Content-Type", request, null);
+    }
+
     @ExceptionHandler(org.springframework.http.converter.HttpMessageNotReadableException.class)
     ResponseEntity<ApiErrorResponse> handleUnreadableBody(Exception exception,HttpServletRequest request){
         return response(HttpStatus.BAD_REQUEST,"VALIDATION_ERROR","Invalid JSON or enum value",request,null);
