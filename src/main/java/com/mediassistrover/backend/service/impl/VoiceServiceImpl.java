@@ -76,9 +76,12 @@ public class VoiceServiceImpl implements VoiceService {
         InteractionStartPayload payload = envelope.payload();
         if(Boolean.TRUE.equals(payload.leaseSupported()) && !interactionRepository
                 .findByRobotRobotIdAndStatus(robot.getRobotId(),VoiceInteractionStatus.ACTIVE).isEmpty())
-            throw new BusinessRuleException("Another voice interaction is still active");
-        if(Boolean.TRUE.equals(payload.leaseSupported()) && !voiceAdmission.current(principal,null).wakeAllowed())
-            throw new BusinessRuleException("Voice wake must wait for the current priority task");
+            throw new BusinessRuleException("VOICE_WAKE_BLOCKED: OTHER_VOICE_ACTIVE");
+        if(Boolean.TRUE.equals(payload.leaseSupported())) {
+            var admission=voiceAdmission.current(principal,null);
+            if(!admission.wakeAllowed())
+                throw new BusinessRuleException("VOICE_WAKE_BLOCKED: "+admission.reason());
+        }
         validateNotFarFuture(payload.startedAt(), "startedAt");
         interactionRepository.save(VoiceInteraction.builder()
                 .voiceInteractionId(envelope.messageId())

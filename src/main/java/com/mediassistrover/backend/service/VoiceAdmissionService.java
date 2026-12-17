@@ -52,6 +52,7 @@ public class VoiceAdmissionService {
         UUID patrol=owner == null ? null : owner.getJobId();
         var battery=batteryPolicy==null?null:batteryPolicy.getIfAvailable();
         if(battery!=null && battery.foregroundBlocked(robot.getRobotId()))blocked="BATTERY_RETURN_REQUIRED";
+        else if(link!=null && !link.isDispatchReady() && registry.observationFresh(link))blocked="MQTT_DISPATCH_NOT_READY";
         else if(link==null || !registry.fresh(link) || link.getHeartbeatJson()==null
                 || !Set.of(RobotStatus.IDLE,RobotStatus.BUSY).contains(robot.getStatus()))blocked="ROBOT_NOT_CONNECTED";
         else if(!incidents.findByRobotRobotIdAndStatusInAndArchivedAtIsNull(robot.getRobotId(),

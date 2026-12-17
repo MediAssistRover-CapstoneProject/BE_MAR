@@ -37,6 +37,48 @@ public class MqttSessionRegistry {
     private final com.mediassistrover.backend.service.NavigationSessionService navigationSessions;
     private final com.mediassistrover.backend.mapping.MappingCompletionService mappingCompletion;
     private static final List<JobStatus> OCCUPIED=List.of(JobStatus.QUEUED,JobStatus.ACCEPTED,JobStatus.RUNNING,JobStatus.SUSPENDING,JobStatus.RECOVERY_REQUIRED);
+    private static final String RECOVERY_HOLD = "JOB_RECOVERY:";
+    private static final String WAIT_IDLE = "STOP_CONFIRMED_WAIT_IDLE:";
+
+    static boolean heldForRecovery(RobotMqttSession link, Job job) {
+        return (RECOVERY_HOLD + job.getJobId()).equals(link.getFailureReason());
+    }
+
+    /** Only the cancellation transaction can arm this transition, after all of its stop checks. */
+    static void waitForIdleAfterStop(RobotMqttSession link, Instant confirmedAt) {
+        link.setDispatchReady(false);
+        link.setFailureReason(WAIT_IDLE + confirmedAt);
+    }
+
+    private void reconcileDispatch(RobotMqttSession link, MqttWire.Envelope e, List<Job> active,
+                                   RobotStatus next, boolean mappingOpen, boolean commandsActive, Instant now) {
+        var payload=e.payload();
+        String reason=link.getFailureReason();
+        boolean waiting=reason!=null && reason.startsWith(WAIT_IDLE);
+        if (next==RobotStatus.ERROR) {
+            // A Pi fault or an unrelated session failure must never become a recoverable BE-only hold.
+            if ("ERROR".equals(payload.path("status").asText())) {
+                if (reason==null || waiting || reason.startsWith(RECOVERY_HOLD)) link.setFailureReason("PI_REPORTED_ERROR");
+            } else if (link.isDispatchReady() && reason==null) {
+                active.stream().filter(j->j.getStatus()==JobStatus.RECOVERY_REQUIRED
+                                || j.getStopStatus()==JobStopStatus.RECOVERY_REQUIRED)
+                        .findFirst().ifPresent(j->link.setFailureReason(RECOVERY_HOLD+j.getJobId()));
+            } else if (waiting) link.setFailureReason("RECOVERY_CHANGED_DURING_STOP");
+            link.setDispatchReady(false);
+            return;
+        }
+        if (!waiting || next!=RobotStatus.IDLE || !"IDLE".equals(payload.path("status").asText())
+                || !payload.path("activeJobStepId").isNull() || !link.isHandshakeAcked()
+                || mappingOpen || commandsActive || !e.time().isAfter(now.minusSeconds(5))) return;
+        // A delayed heartbeat from before the confirmed stop cannot release the robot.
+        Instant confirmedAt;
+        try {confirmedAt=Instant.parse(reason.substring(WAIT_IDLE.length()));}
+        catch (java.time.format.DateTimeParseException invalid) {return;}
+        if (!e.time().isAfter(confirmedAt)
+                || !commands.findByRobotIdAndStateIn(e.robotId(),List.of("RECOVERY_REQUIRED")).isEmpty()) return;
+        link.setFailureReason(null);
+        link.setDispatchReady(true);
+    }
 
     public boolean owned(RobotMqttSession session) {
         UUID currentConnection=connection.connectionId();
@@ -210,7 +252,8 @@ public class MqttSessionRegistry {
         JsonNode previousHeartbeat=session.getHeartbeatJson();
         ObjectNode heartbeat=(ObjectNode)p.deepCopy();heartbeat.put("occurredAt",e.occurredAt());session.setHeartbeatJson(heartbeat);session.setLastHeartbeatAt(now);
         if(session.isDispatchReady()&&mappingOpen)for(var job:active)mappingCompletion.observe(job,p.path("mappingSession"),telemetry);
-        if (next==RobotStatus.ERROR) session.setDispatchReady(false);
+        boolean previouslyReady=session.isDispatchReady();
+        reconcileDispatch(session,e,active,next,mappingOpen,!inFlight.isEmpty(),now);
         for (Job job:active) if (job.isBeOrchestrated() && job.getStatus()!=JobStatus.RECOVERY_REQUIRED) {
             var selected=job.getSelectedJobStep();
             boolean stablePhysical=selected!=null&&(selected.getStatus()==JobStepStatus.RUNNING
@@ -226,7 +269,7 @@ public class MqttSessionRegistry {
             // A new initialization invalidates the profile. Start the existing
             // checked sync once on the first verified pose, never on every pose.
             if(deployed==null && session.getHelloJson().hasNonNull("navigationSession")
-                    && (previousHeartbeat==null || !previousHeartbeat.at("/telemetry/map_pose/fresh").asBoolean()
+                    && (!previouslyReady || previousHeartbeat==null || !previousHeartbeat.at("/telemetry/map_pose/fresh").asBoolean()
                     || previousHeartbeat.at("/telemetry/localization/initialization_revision").asLong(-1)!=context.getInitializationRevision())
                     && navigationSessions.localized(e.robotId(),session))
                 applicationEvents.publishEvent(new MqttNavigationSync.Ready(e.robotId()));

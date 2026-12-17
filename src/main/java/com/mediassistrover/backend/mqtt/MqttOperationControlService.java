@@ -38,11 +38,28 @@ public class MqttOperationControlService {
     public boolean confirmedPatrolStop(Job job, JobStep step) {
         if (job.getRobot()==null || step.getOperationKey()==null || step.getJobStepId()==null) return false;
         var command=commands.findByJobStepId(step.getJobStepId()).orElse(null);
+        return confirmedStop(job,step,command) && !commands.existsUnreconciledByJobId(job.getJobId());
+    }
+
+    /** A standalone MOVE must have exactly one matching execution, with the original Pi error receipt. */
+    public boolean confirmedStandaloneStop(Job job, JobStep step) {
+        if (job.getRobot()==null || step.getOperationKey()==null || step.getJobStepId()==null) return false;
+        var history=commands.findByJobIdOrderByCreatedAt(job.getJobId());
+        if (history.size()!=1) return false;
+        var command=history.getFirst();
+        var envelope=command.getResultEnvelopeJson();
+        return confirmedStop(job,step,command) && "EXECUTE_STEP".equals(command.getCommandType())
+                && step.getJobStepId().equals(command.getJobStepId())
+                && envelope!=null && "STEP_ERROR".equals(envelope.path("messageType").asText())
+                && envelope.path("payload").equals(step.getErrorDetailsJson())
+                && envelope.at("/payload/physicalStopConfirmed").booleanValue();
+    }
+
+    private static boolean confirmedStop(Job job, JobStep step, RobotCommandOutbox command) {
         return command!=null && command.getSendAttempts()>0 && "COMPLETED".equals(command.getState())
                 && Boolean.TRUE.equals(command.getPhysicalStopConfirmed()) && command.getInterruptionReason()==null
                 && step.getOperationKey().equals(command.getOperationKey())
-                && job.getJobId().equals(command.getJobId()) && job.getRobot().getRobotId().equals(command.getRobotId())
-                && !commands.existsUnreconciledByJobId(job.getJobId());
+                && job.getJobId().equals(command.getJobId()) && job.getRobot().getRobotId().equals(command.getRobotId());
     }
 
     public boolean hasUnresolvedPiWork(List<JobStep> visits) {
@@ -151,15 +168,38 @@ public class MqttOperationControlService {
         execute.setInterruptionReason(null);
     }
 
-    public void reconnectAfterRecovery(Job job) {
+    /** Caller holds Job and Robot, has settled every command and checked cargo and other owners. */
+    public void afterCancellation(Job job, boolean wasInRecovery) {
         var robot=job.getRobot();
         var session=sessions.lock(robot.getRobotId()).orElse(null);
-        if (registry.owned(session)) {
+        if (!registry.owned(session)) return;
+        boolean held=MqttSessionRegistry.heldForRecovery(session,job);
+        if (!wasInRecovery && !held) return;
+        if (job.getStatus()!=JobStatus.CANCELLED || job.stopOutstanding()) return;
+        // Never promote a staff override, an old HELLO denial or a Pi fault to a verified Pi stop.
+        if (job.getStopStatus()==JobStopStatus.CONFIRMED && job.getStopConfirmedAt()!=null
+                && (held || (session.isDispatchReady() && session.getFailureReason()==null))
+                && registry.observationFresh(session) && verifiedStop(job)) {
+            MqttSessionRegistry.waitForIdleAfterStop(session,job.getStopConfirmedAt());
+        } else {
+            // Closing stops server heartbeats and makes the same worker re-handshake its journal.
             session.setDispatchReady(false);
             session.setClosed(true);
             session.setFailureReason("Recovery closed; new HELLO/heartbeat required before dispatch");
-            robot.setStatus(RobotStatus.STARTING);
         }
+        robot.setStatus(RobotStatus.STARTING);
+    }
+
+    private boolean verifiedStop(Job job) {
+        boolean confirmed=false;
+        for (var row:commands.findByJobIdOrderByCreatedAt(job.getJobId())) {
+            if (row.getSendAttempts()==0) continue;
+            if ("RESOLVED_BY_STAFF".equals(row.getState())) return false;
+            if (!"EXECUTE_STEP".equals(row.getCommandType())) continue;
+            if (Boolean.TRUE.equals(row.getPhysicalStopConfirmed())) confirmed=true;
+            else if (!MqttJobSafety.completedWithoutPhysicalStop(row,job.getCancelRequestedAt())) return false;
+        }
+        return confirmed;
     }
 
     public void completeStopped(Job job,JobStep step,RobotCommandOutbox execute,String reason) {

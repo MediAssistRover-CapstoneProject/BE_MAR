@@ -135,6 +135,73 @@ class PatrolPublicationGateTest {
         assertTrue(recovery.evidence(mapping.getJobId(),null).path("blockers").toString().contains("OTHER_HELD_ROBOT_JOB"));
     }
 
+    @Test void confirmedCancellationReleasesOnlyOnANewIdleHeartbeatEvenIfStopArrivesLater() {
+        for (boolean delayed:List.of(false,true)) {
+            var f=new IntentContextFixture();
+            var recovery=Job.builder().jobId(UUID.randomUUID()).robot(f.robot).map(f.currentMap)
+                    .status(JobStatus.RECOVERY_REQUIRED).beOrchestrated(true).build();
+            when(f.jobs.lockRobotJobs(eq(robotId),any())).thenReturn(List.of(recovery));
+            f.registry.heartbeat(f.heartbeat());
+            assertFalse(f.link.isDispatchReady());
+            assertTrue(MqttSessionRegistry.heldForRecovery(f.link,recovery));
+            recovery.setStatus(JobStatus.CANCELLED);
+            recovery.setStopStatus(JobStopStatus.CONFIRMED);
+            recovery.setStopConfirmedAt(f.clock.instant().minusMillis(1));
+            when(f.jobCommands.findByJobIdOrderByCreatedAt(recovery.getJobId())).thenReturn(List.of(
+                    RobotCommandOutbox.builder().jobId(recovery.getJobId()).sendAttempts(1).commandType("EXECUTE_STEP")
+                            .state("COMPLETED").physicalStopConfirmed(true).build()));
+            f.control.afterCancellation(recovery,!delayed);
+            assertFalse(f.link.isClosed());
+            assertFalse(f.link.isDispatchReady());
+            assertEquals(RobotStatus.STARTING,f.robot.getStatus());
+            when(f.jobs.lockRobotJobs(eq(robotId),any())).thenReturn(List.of(f.patrol));
+            f.registry.heartbeat(f.heartbeat());
+            assertTrue(f.link.isDispatchReady());
+            assertNull(f.link.getFailureReason());
+            assertEquals(RobotStatus.IDLE,f.robot.getStatus());
+            assertEquals(f.producer,f.link.getProducerSessionId());
+        }
+    }
+
+    @Test void delayedBusyOrFaultedHeartbeatsAndUnresolvedCommandsNeverRearm() {
+        for (String reason:List.of("BUSY","ERROR","STALE","UNRESOLVED","STARTED","OTHER_HOLD","MAPPING")) {
+            var f=new IntentContextFixture();
+            MqttSessionRegistry.waitForIdleAfterStop(f.link,f.clock.instant().minusMillis(1));
+            var hb=f.heartbeat();
+            switch (reason) {
+                case "BUSY","ERROR" -> ((com.fasterxml.jackson.databind.node.ObjectNode)hb.payload()).put("status",reason);
+                case "STALE" -> MqttSessionRegistry.waitForIdleAfterStop(f.link,f.clock.instant().plusMillis(10));
+                case "UNRESOLVED" -> when(f.jobCommands.findByRobotIdAndStateIn(robotId,List.of("RECOVERY_REQUIRED")))
+                        .thenReturn(List.of(RobotCommandOutbox.builder().state("RECOVERY_REQUIRED").build()));
+                case "STARTED" -> when(f.jobCommands.findByRobotIdAndStateIn(eq(robotId),any()))
+                        .thenReturn(List.of(RobotCommandOutbox.builder().state("STARTED").build()));
+                case "OTHER_HOLD" -> f.link.setFailureReason("Unknown active Pi operation");
+                case "MAPPING" -> when(f.mapping.telemetryMatches(eq(robotId),any())).thenReturn(false);
+            }
+            f.registry.heartbeat(hb);
+            assertFalse(f.link.isDispatchReady(),reason);
+            if (reason.equals("ERROR")) {
+                f.registry.heartbeat(f.heartbeat());
+                assertFalse(f.link.isDispatchReady(),"Pi fault requires reconciliation");
+            }
+        }
+    }
+
+    @Test void staffOverrideAndFailedHandshakeRequireFullReconciliation() {
+        for (boolean staff:List.of(false,true)) {
+            var f=new IntentContextFixture();
+            var j=Job.builder().jobId(UUID.randomUUID()).robot(f.robot).status(JobStatus.CANCELLED)
+                    .stopStatus(JobStopStatus.CONFIRMED).stopConfirmedAt(f.clock.instant()).build();
+            if(!staff) {f.link.setDispatchReady(false);f.link.setFailureReason("Unknown active Pi operation");}
+            when(f.jobCommands.findByJobIdOrderByCreatedAt(j.getJobId())).thenReturn(List.of(
+                    RobotCommandOutbox.builder().sendAttempts(1).commandType("EXECUTE_STEP")
+                          .state(staff?"RESOLVED_BY_STAFF":"COMPLETED").physicalStopConfirmed(!staff).build()));
+            f.control.afterCancellation(j,true);
+            assertTrue(f.link.isClosed());
+            assertFalse(f.link.isDispatchReady());
+        }
+    }
+
     private class IntentContextFixture {
         final MqttWire wire=new MqttWire();final Clock clock=Clock.fixed(Instant.parse("2026-11-23T09:00:00Z"),ZoneOffset.UTC);
         final JobRepository jobs=mock(JobRepository.class);final RobotRepository robots=mock(RobotRepository.class);
@@ -146,14 +213,25 @@ class PatrolPublicationGateTest {
                 .beOrchestrated(true).schemaVersion(3).workflow(Workflow.builder().serviceType("PATROL").build()).build();
         final RobotMqttSession link=new RobotMqttSession();final UUID transport=UUID.randomUUID(),producer=UUID.randomUUID();
         final MqttSessionRegistry registry=mock(MqttSessionRegistry.class,CALLS_REAL_METHODS);
+        final RobotCommandOutboxRepository jobCommands=mock(RobotCommandOutboxRepository.class);
+        final MqttOperationControlService control=mock(MqttOperationControlService.class,CALLS_REAL_METHODS);
+        final com.mediassistrover.backend.mapping.MappingLifecycleService mapping=mock(com.mediassistrover.backend.mapping.MappingLifecycleService.class);
         IntentContextFixture(){
             link.setProducerSessionId(producer);link.setHelloJson(wire.object());link.setDispatchReady(true);
-            var maps=mock(FacilityMapRepository.class);var mapping=mock(com.mediassistrover.backend.mapping.MappingLifecycleService.class);
+            link.setHandshakeAcked(true);
+            var sessionRepo=mock(RobotMqttSessionRepository.class);
+            when(sessionRepo.lock(robotId)).thenReturn(Optional.of(link));
+            doReturn(true).when(registry).owned(link);
+            doReturn(true).when(registry).observationFresh(link);
+            ReflectionTestUtils.setField(control,"registry",registry);
+            ReflectionTestUtils.setField(control,"sessions",sessionRepo);
+            ReflectionTestUtils.setField(control,"commands",jobCommands);
+            var maps=mock(FacilityMapRepository.class);
             when(jobs.lockRobotJobs(eq(robotId),any())).thenReturn(List.of(patrol));when(robots.findByIdForUpdate(robotId)).thenReturn(Optional.of(robot));
             when(maps.findById(currentMap.getMapId())).thenReturn(Optional.of(currentMap));when(mapping.telemetryMatches(eq(robotId),any())).thenReturn(true);
             doReturn(link).when(registry).requireCurrent(robotId,transport);
             Map<String,Object> fields=new HashMap<>();fields.put("jobs",jobs);fields.put("robots",robots);fields.put("maps",maps);fields.put("safety",safety);
-            fields.put("mapping",mapping);fields.put("clock",clock);fields.put("commands",mock(RobotCommandOutboxRepository.class));
+            fields.put("mapping",mapping);fields.put("clock",clock);fields.put("commands",jobCommands);
             fields.put("navigationSessions",mock(com.mediassistrover.backend.service.NavigationSessionService.class));fields.put("navigationProfiles",mock(RobotNavigationProfileRepository.class));
             fields.put("histories",mock(RobotStatusHistoryRepository.class));fields.put("wakeups",mock(com.mediassistrover.backend.service.OrchestrationWorkService.class));
             fields.put("applicationEvents",mock(org.springframework.context.ApplicationEventPublisher.class));

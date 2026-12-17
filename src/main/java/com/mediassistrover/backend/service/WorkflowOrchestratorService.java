@@ -206,6 +206,13 @@ public class WorkflowOrchestratorService {
                 }
             }
             if (route.getToStep()==null) {
+                if (StandaloneMoveFailure.automaticPathFailure(job,selected,route,visits)
+                        && !mapping.open(jobId) && mqttControl.confirmedStandaloneStop(job,selected)) {
+                    event(job,selected,"BE_MOVE_PATH_FAILURE_SETTLED",json.createObjectNode()
+                            .put("errorCode",selected.getErrorCode()).put("physicalStopConfirmed",true));
+                    finish(job,TerminalStatus.FAILED);
+                    return;
+                }
                 if(route.getTerminalStatus()==TerminalStatus.SUCCEEDED && suspension.isPatrol(job)
                         && (job.getPatrolRepeatCount()==0 || job.getPatrolRound()<job.getPatrolRepeatCount())) {
                     job.setPatrolRound(Math.addExact(job.getPatrolRound(),1));job.setPatrolRoundStartedAt(now);

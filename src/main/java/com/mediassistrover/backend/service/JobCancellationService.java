@@ -38,13 +38,14 @@ public class JobCancellationService {
         if(job.getStatus()==JobStatus.CANCELLED && job.getStopStatus()!=null) {
             if(job.stopOutstanding() && recheck) {
                 if(job.getRobot()!=null) robots.findByIdForUpdate(job.getRobot().getRobotId()).orElseThrow();
-                advanceLocked(job,recheck);
+                advanceLocked(job,recheck,false);
             }
             settleObsoleteNonphysicalCancellations(job,actor,reason,metadata);
             return;
         }
         if(Set.of(JobStatus.SUCCEEDED,JobStatus.FAILED).contains(job.getStatus()))
             throw new BusinessRuleException("Job is already terminal");
+        boolean recovering=job.getStatus()==JobStatus.RECOVERY_REQUIRED || job.getStopStatus()==JobStopStatus.RECOVERY_REQUIRED;
         String before=job.getStatus().name();Instant now=clock.instant();
         if(job.getRobot()!=null)robots.findByIdForUpdate(job.getRobot().getRobotId()).orElseThrow();
         job.setStatus(JobStatus.CANCELLED);job.setCancelRequestedAt(now);job.setEndedAt(now);
@@ -77,7 +78,7 @@ public class JobCancellationService {
             if(Set.of(JobTaskStatus.PENDING,JobTaskStatus.RUNNING).contains(task.getStatus())) {
                 task.setStatus(JobTaskStatus.CANCELLED);task.setEndedAt(now);
             }
-        advanceLocked(job,recheck);
+        advanceLocked(job,recheck,recovering);
         audit.record(actor,"JOB_CANCELLED","Job",job.getJobId(),Map.of("status",before),
                 Map.of("status","CANCELLED","reason",reason,"stopStatus",job.getStopStatus().name()),metadata);
         events.publishEvent(new RuntimeChanged(job.getJobId()));
@@ -88,11 +89,11 @@ public class JobCancellationService {
         Job job=jobs.lockById(id).orElseThrow();
         if(job.getStatus()!=JobStatus.CANCELLED || !job.stopOutstanding())return;
         if(job.getRobot()!=null)robots.findByIdForUpdate(job.getRobot().getRobotId()).orElseThrow();
-        advanceLocked(job,false);
+        advanceLocked(job,false,false);
     }
 
-    private void advanceLocked(Job job,boolean recheck) {
-        boolean wasInRecovery = job.getStopStatus()==JobStopStatus.RECOVERY_REQUIRED;
+    private void advanceLocked(Job job,boolean recheck,boolean recovering) {
+        boolean wasInRecovery = recovering || job.getStopStatus()==JobStopStatus.RECOVERY_REQUIRED;
         boolean sent=false, pending=false;
         for(var command:commands.findByJobIdOrderByCreatedAt(job.getJobId())) {
             if(!"EXECUTE_STEP".equals(command.getCommandType()))continue;
@@ -140,8 +141,9 @@ public class JobCancellationService {
             if(job.getRobot()!=null) {
                 var others=jobs.findByRobotRobotIdAndStatusIn(job.getRobot().getRobotId(),JobOccupancyPolicy.EXECUTING);
                 if(others.stream().noneMatch(j->!j.getJobId().equals(job.getJobId()))) {
-                    if (wasInRecovery) control.reconnectAfterRecovery(job);
-                    else if(job.getRobot().getStatus()==RobotStatus.BUSY) job.getRobot().setStatus(RobotStatus.IDLE);
+                    if (job.getRobot().getStatus()==RobotStatus.BUSY) job.getRobot().setStatus(RobotStatus.IDLE);
+                    // A stop ACK may arrive in a later transaction, after the Job became CANCELLED.
+                    if (sent || wasInRecovery) control.afterCancellation(job,wasInRecovery);
                 }
             }
         }

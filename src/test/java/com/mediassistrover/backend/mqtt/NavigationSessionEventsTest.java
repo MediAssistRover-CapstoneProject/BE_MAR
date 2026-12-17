@@ -3,6 +3,7 @@ package com.mediassistrover.backend.mqtt;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.MapStatus;
 import com.mediassistrover.backend.enums.RobotStatus;
+import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.mapping.MapBundleService;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.service.*;
@@ -38,6 +39,60 @@ class NavigationSessionEventsTest {
         when(bundles.navigationSafe(mapId)).thenReturn(true);
         navigation=new NavigationSessionService(rows,null,robots,maps,links,mock(RobotNavigationProfileRepository.class),
                 jobs,commands,null,bundles,wire,clock,null,events);
+    }
+
+    @Test void recoveryDispatchHoldIsIndependentOfPoseAndNeverAllowsMove(){
+        var session=UUID.randomUUID();
+        var link=localizedSession(session);
+        link.setDispatchReady(false);
+        assertTrue(navigation.localized(robotId,link));
+        var blocked=assertThrows(BusinessRuleException.class,()->navigation.requireReadyContext(robotId,session,mapId));
+        assertTrue(blocked.getMessage().startsWith("MQTT_DISPATCH_NOT_READY"));
+        assertFalse(blocked.getMessage().contains("pose"));
+
+        var localization=(com.fasterxml.jackson.databind.node.ObjectNode)link.getHeartbeatJson().at("/telemetry/localization");
+        localization.put("ready",false).put("reason","SCAN_MATCH_LOW");
+        var both=assertThrows(BusinessRuleException.class,()->navigation.requireReadyContext(robotId,session,mapId));
+        assertTrue(both.getMessage().startsWith("MQTT_DISPATCH_NOT_READY"));
+        assertTrue(both.getMessage().contains("pose"));
+        link.setDispatchReady(true);
+        var unverified=assertThrows(BusinessRuleException.class,()->navigation.requireReadyContext(robotId,session,mapId));
+        assertTrue(unverified.getMessage().startsWith("NAVIGATION_SESSION_NOT_LOCALIZED"));
+        localization.put("ready",true).put("reason","LOCALIZED");
+        assertDoesNotThrow(()->navigation.requireReadyContext(robotId,session,mapId));
+    }
+
+    @Test void missingClosedOrExpiredMqttHeartbeatIsNotAPoseError(){
+        var session=UUID.randomUUID();
+        var link=localizedSession(session);
+        org.junit.jupiter.api.function.Executable check=()->navigation.requireReadyContext(robotId,session,mapId);
+        link.setLastHeartbeatAt(clock.instant().minusSeconds(5));
+        assertTrue(assertThrows(BusinessRuleException.class,check).getMessage().startsWith("MQTT_DISPATCH_NOT_READY"));
+        link.setLastHeartbeatAt(clock.instant());
+        link.setClosed(true);
+        assertTrue(assertThrows(BusinessRuleException.class,check).getMessage().startsWith("MQTT_DISPATCH_NOT_READY"));
+        when(links.findById(robotId)).thenReturn(Optional.empty());
+        assertTrue(assertThrows(BusinessRuleException.class,check).getMessage().startsWith("MQTT_DISPATCH_NOT_READY"));
+    }
+
+    private RobotMqttSession localizedSession(UUID session){
+        var row=new RobotNavigationSession();row.setRobotId(robotId);row.setSessionId(session);
+        row.setMap(FacilityMap.builder().mapId(mapId).frameId("map").build());row.setMapAssetHash("b".repeat(64));
+        row.setProducerSessionId(UUID.randomUUID());row.setExpiresAt(clock.instant().plusSeconds(300));
+        row.setInitializationMode("SEED");row.setInitializationRevision(2);
+        when(rows.findById(robotId)).thenReturn(Optional.of(row));
+        var link=new RobotMqttSession();link.setRobotId(robotId);link.setProducerSessionId(row.getProducerSessionId());
+        link.setTransportSessionId(UUID.randomUUID());link.setHandshakeAcked(true);link.setLastHeartbeatAt(clock.instant());
+        link.setDispatchReady(true);
+        var context=navigation.commandContext(robotId,"profile");
+        link.setHelloJson(wire.object().set("navigationSession",context));
+        var beat=wire.object().put("status","IDLE").putNull("activeJobStepId");
+        var telemetry=beat.putObject("telemetry");
+        telemetry.set("localization",context.deepCopy().put("ready",true).put("age_sec",.1));
+        telemetry.putObject("map_pose").put("fresh",true).put("age_sec",.1).putObject("value")
+                .put("navigation_session_id",session.toString()).put("initialization_revision",2);
+        link.setHeartbeatJson(beat);when(links.findById(robotId)).thenReturn(Optional.of(link));
+        return link;
     }
 
     @Test void globalRetryRequiresStoppedCommandAndCannotRepeatOrOverwriteManualSeed(){

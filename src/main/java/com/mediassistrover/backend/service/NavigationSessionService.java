@@ -37,6 +37,7 @@ public class NavigationSessionService {
     private final org.springframework.context.ApplicationEventPublisher updates;
     private static final List<JobStatus> HELD=List.of(JobStatus.QUEUED,JobStatus.ACCEPTED,JobStatus.RUNNING,JobStatus.SUSPENDING,JobStatus.SUSPENDED,JobStatus.RECOVERY_REQUIRED);
     private static final Object ROUTE_READY_RESOURCE=new Object();
+    private static final String MQTT_UNAVAILABLE="MQTT_DISPATCH_NOT_READY: wait for the robot connection and a fresh heartbeat";
     private record RouteReady(UUID robot,UUID session,UUID map,long revision,UUID transport,UUID producer) { }
     public record Create(@NotNull UUID mapId,@Min(60) @Max(28800) int durationSec,
                          @Pattern(regexp="MANUAL|GLOBAL") String initializationMode) {
@@ -248,12 +249,20 @@ public class NavigationSessionService {
     }
     public void requireReadyContext(UUID robotId,UUID id,UUID mapId){
         var row=required(robotId,id);var link=links.findById(robotId).orElse(null);Instant now=Instant.now(clock);
-        boolean checkedInThisLockedRouteTransaction=link!=null&&Objects.equals(
+        if(link==null||link.isClosed())throw new BusinessRuleException(MQTT_UNAVAILABLE);
+        boolean checkedInThisLockedRouteTransaction=Objects.equals(
             TransactionSynchronizationManager.getResource(ROUTE_READY_RESOURCE),
             new RouteReady(robotId,id,mapId,row.getInitializationRevision(),link.getTransportSessionId(),link.getProducerSessionId()));
-        if(!row.getMap().getMapId().equals(mapId)||link==null||link.isClosed()||!link.isDispatchReady()
-                ||!checkedInThisLockedRouteTransaction&&(link.getLastHeartbeatAt()==null
-                ||!link.getLastHeartbeatAt().isAfter(now.minusSeconds(5))||!localized(robotId,link)))
+        if(!checkedInThisLockedRouteTransaction && (link.getLastHeartbeatAt()==null
+                || !link.getLastHeartbeatAt().isAfter(now.minusSeconds(5))))
+            throw new BusinessRuleException(MQTT_UNAVAILABLE);
+        // Recovery can suspend dispatch while Pi continues reporting a valid map pose.
+        boolean poseReady=row.getMap().getMapId().equals(mapId)
+                && (checkedInThisLockedRouteTransaction || localized(robotId,link));
+        if(!link.isDispatchReady())
+            throw new BusinessRuleException("MQTT_DISPATCH_NOT_READY: wait for MQTT command dispatch"
+                    + (poseReady ? "" : " and a verified fresh robot pose in this map"));
+        if(!poseReady)
             throw new BusinessRuleException("NAVIGATION_SESSION_NOT_LOCALIZED: wait for a verified fresh robot pose in this map");
     }
     /** Route caller already holds Robot FOR UPDATE until transaction completion.
@@ -268,7 +277,7 @@ public class NavigationSessionService {
         // (or the transaction's older REPEATABLE_READ snapshot).
         var currentRow=rows.findById(robotId).orElseThrow();
         entityManager.refresh(currentRow,jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
-        var currentLink=links.lock(robotId).orElseThrow();
+        var currentLink=links.lock(robotId).orElseThrow(()->new BusinessRuleException(MQTT_UNAVAILABLE));
         entityManager.refresh(currentLink,jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
         requireReadyContext(robotId,id,mapId);
         if(!TransactionSynchronizationManager.isActualTransactionActive()

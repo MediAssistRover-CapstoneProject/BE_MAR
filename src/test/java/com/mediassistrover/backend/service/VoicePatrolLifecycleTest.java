@@ -39,6 +39,17 @@ class VoicePatrolLifecycleTest {
         verify(events).hold(robot.getRobotId(),"VOICE",id);
         verify(interactions).save(argThat(row->row.getVoiceInteractionId().equals(id)&&row.getStatus()==VoiceInteractionStatus.ACTIVE));
     }
+    @Test void blockedVoiceStartReturnsTheAdmissionReasonWithoutCreatingAnInteraction(){
+        var admission=mock(VoiceAdmissionService.class);
+        ReflectionTestUtils.setField(service,"voiceAdmission",admission);
+        when(admission.current(device,null)).thenReturn(new VoiceAdmissionService.Availability(
+                false,false,null,"BLOCKED","MQTT_DISPATCH_NOT_READY",45));
+        var error=assertThrows(BusinessRuleException.class,()->service.startInteraction(
+                envelope(UUID.randomUUID(),"VOICE_INTERACTION_STARTED",new InteractionStartPayload("vi",now,true)),device));
+        assertEquals("VOICE_WAKE_BLOCKED: MQTT_DISPATCH_NOT_READY",error.getMessage());
+        verifyNoInteractions(events);
+        verify(interactions,never()).save(any());
+    }
     @Test void lateDuplicateStartDoesNotResurrectCompletedConversation(){
         UUID id=UUID.randomUUID();
         when(interactions.findById(id)).thenReturn(Optional.of(VoiceInteraction.builder().voiceInteractionId(id).robot(robot).status(VoiceInteractionStatus.COMPLETED).build()));

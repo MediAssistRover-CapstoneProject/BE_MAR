@@ -84,6 +84,20 @@ class ImmediateJobCancelTest {
         }
     }
 
+    @Test void cancellationRemembersJobRecoveryBeforePendingOverwritesStopState() {
+        var job=job(JobStatus.RECOVERY_REQUIRED);
+        job.getRobot().setStatus(RobotStatus.ERROR);
+        var move=RobotCommandOutbox.builder().jobId(job.getJobId()).jobStepId(UUID.randomUUID())
+                .commandType("EXECUTE_STEP").sendAttempts(1).state("COMPLETED").physicalStopConfirmed(true).build();
+        when(commands.findByJobIdOrderByCreatedAt(job.getJobId())).thenReturn(List.of(move));
+        service.cancel(job.getJobId(),new CancelJobRequest("confirmed stop"),actor,null);
+        service.cancel(job.getJobId(),new CancelJobRequest("again"),actor,null);
+        assertEquals(JobStatus.CANCELLED,job.getStatus());
+        assertEquals(JobStopStatus.CONFIRMED,job.getStopStatus());
+        assertNotNull(job.getStopConfirmedAt());
+        verify(control,times(1)).afterCancellation(job,true);
+    }
+
     @Test void repeatedCancelDoesNotReleaseRobotRunningAnotherJob() {
         var job = job(JobStatus.RUNNING);
         var other = job(JobStatus.RUNNING);
@@ -288,8 +302,10 @@ class ImmediateJobCancelTest {
         assertEquals("JOB_CANCEL",step.getInterruptionReason());
         verify(control,times(1)).handle(job,step);
         verify(audit,times(1)).record(any(),eq("JOB_CANCELLED"),eq("Job"),eq(job.getJobId()),any(),any(),isNull());
+        verify(control,never()).afterCancellation(any(),anyBoolean());
         command.setPhysicalStopConfirmed(true);
         cancellation.advance(job.getJobId());
+        verify(control).afterCancellation(job,false);
         assertEquals(JobStopStatus.CONFIRMED,job.getStopStatus());assertNotNull(job.getStopConfirmedAt());
         assertEquals(RobotStatus.IDLE,job.getRobot().getStatus());
     }
