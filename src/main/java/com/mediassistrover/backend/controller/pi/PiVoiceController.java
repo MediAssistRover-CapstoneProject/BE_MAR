@@ -23,7 +23,9 @@ import java.util.UUID;
 import com.mediassistrover.backend.dto.media.response.MediaObjectResponse;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Schema;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.MediaType;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -74,6 +76,21 @@ public class PiVoiceController {
         return directions.route(interactionId, query, device);
     }
 
+    @GetMapping("/directions/current")
+    @Operation(summary="Get the robot's current walking route for display, or 204 if none is active")
+    public ResponseEntity<VoiceDirectionsService.Answer> currentDirections(@AuthenticationPrincipal DevicePrincipal device) {
+        return directions.current(device)
+                .map(answer -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(answer))
+                .orElseGet(() -> ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build());
+    }
+
+    @DeleteMapping("/interactions/{interactionId}/directions")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Operation(summary="Dismiss this interaction's displayed route without affecting speech or robot movement")
+    public void clearDirections(@PathVariable UUID interactionId, @AuthenticationPrincipal DevicePrincipal device) {
+        directions.clear(interactionId, device);
+    }
+
     @PostMapping("/navigation-requests")
     @Operation(summary="Submit a confirmed voice destination as a NAVIGATION job using the published voice workflow")
     public com.mediassistrover.backend.dto.request.response.ServiceRequestResponses.DeviceRequestDetailResponse navigate(
@@ -94,7 +111,9 @@ public class PiVoiceController {
     public AckResponse complete(@PathVariable UUID interactionId,
                                 @Valid @RequestBody PiEnvelope<InteractionCompletionPayload> envelope,
                                 @AuthenticationPrincipal DevicePrincipal principal) {
-        return service.completeInteraction(interactionId, envelope, principal);
+        var ack = service.completeInteraction(interactionId, envelope, principal);
+        directions.clear(interactionId, principal);
+        return ack;
     }
 
     @PostMapping(value="/interactions/{interactionId}/audio",consumes=MediaType.MULTIPART_FORM_DATA_VALUE)

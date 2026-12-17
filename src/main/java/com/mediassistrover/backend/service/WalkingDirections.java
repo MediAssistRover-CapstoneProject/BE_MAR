@@ -8,10 +8,11 @@ import java.util.*;
 
 /** Positive yaw in the map frame is counterclockwise. Turn before walking each segment. */
 final class WalkingDirections {
+    private static final double SHORT_SEGMENT_M = 0.30;
+
     private WalkingDirections() {}
 
-    static List<Step> steps(SosRouteGrid grid, List<Point> path, double heading) {
-        List<Point> corners = simplify(grid, path);
+    static List<Step> steps(List<Point> corners, double heading) {
         List<Step> steps = new ArrayList<>();
         for (int i = 1; i < corners.size(); i++) {
             Point a = corners.get(i - 1), b = corners.get(i);
@@ -26,14 +27,14 @@ final class WalkingDirections {
             // Only tolerate initial heading noise, never merge across those bends.
             boolean straight = angle == 0 || steps.isEmpty() && angle < 10 && cm * Math.sin(Math.abs(delta)) < 15;
             String direction = straight ? "STRAIGHT" : angle >= 175 ? "UTURN" : turn > 0 ? "LEFT" : "RIGHT";
-            steps.add(new Step(direction, cm, angle));
+            steps.add(new Step(direction, cm));
             heading = bearing;
         }
         return List.copyOf(steps);
     }
 
-    // Remove sub-cell zigzags, but never straighten a bend through a wall or KEEP_OUT cell.
-    private static List<Point> simplify(SosRouteGrid grid, List<Point> path) {
+    // Keep the same corners for the display and speech. A shortcut must be clear on the walking grid.
+    static List<Point> simplify(SosRouteGrid grid, List<Point> path) {
         var result = new ArrayList<Point>();
         var pending = new ArrayDeque<Integer>();
         pending.push(path.size() - 1);
@@ -52,15 +53,31 @@ final class WalkingDirections {
                     error = deviation;
                 }
             }
-            if (last > first + 1 && (error > grid.resolution()
-                    || grid.cell(a) != grid.cell(b) && !grid.hasClearView(a, b))) {
+            if (last > first + 1 && (error > Math.max(grid.resolution(), SHORT_SEGMENT_M)
+                    || !clear(grid, a, b))) {
                 pending.push(last);
                 pending.push(split);
             } else {
-                result.add(b);
+                // A split around one blocked cell can leave a tiny segment on either side.
+                while (result.size() >= 2) {
+                    Point prev = result.get(result.size() - 2), corner = result.getLast();
+                    if (distance(prev, corner) > SHORT_SEGMENT_M && distance(corner, b) > SHORT_SEGMENT_M) break;
+                    if (!clear(grid, prev, b)) break;
+                    result.removeLast();
+                }
+                if (!b.equals(result.getLast())) result.add(b);
                 first = last;
             }
         }
         return result;
+    }
+
+    private static boolean clear(SosRouteGrid grid, Point a, Point b) {
+        return grid.walkable(a) && grid.walkable(b)
+                && (grid.cell(a) == grid.cell(b) || grid.hasClearView(a, b));
+    }
+
+    private static double distance(Point a, Point b) {
+        return Math.hypot(a.x() - b.x(), a.y() - b.y());
     }
 }

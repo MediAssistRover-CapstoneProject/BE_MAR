@@ -1,9 +1,14 @@
 package com.mediassistrover.backend.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.mediassistrover.backend.controller.pi.PiVoiceController;
+import com.mediassistrover.backend.dto.pi.request.PiEnvelope;
+import com.mediassistrover.backend.dto.voice.request.VoiceRequests.InteractionCompletionPayload;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.MapStatus;
+import com.mediassistrover.backend.enums.VoiceInteractionStatus;
 import com.mediassistrover.backend.enums.ZoneType;
 import com.mediassistrover.backend.mapping.MapBundleService;
 import com.mediassistrover.backend.mapping.SosRouteGrid;
@@ -17,6 +22,12 @@ import com.mediassistrover.backend.service.VoiceDirectionsService.Step;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.http.MediaType;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.math.BigDecimal;
 import java.time.*;
@@ -24,6 +35,8 @@ import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class VoiceDirectionsServiceTest {
     final UUID robot = UUID.randomUUID(), interaction = UUID.randomUUID(), nav = UUID.randomUUID();
@@ -39,8 +52,11 @@ class VoiceDirectionsServiceTest {
     final ZoneRepository zones = mock(ZoneRepository.class);
     final VoiceNavigationService catalog = mock(VoiceNavigationService.class);
     final MapBundleService maps = mock(MapBundleService.class);
+    final Clock clock = mock(Clock.class);
     final VoiceDirectionsService service = new VoiceDirectionsService(admission, sessions, links, poses, endpoints,
-            zones, catalog, maps, Clock.fixed(now, ZoneOffset.UTC));
+            zones, catalog, maps, clock);
+    final ObjectMapper json = new ObjectMapper().findAndRegisterModules()
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
     final Query query = new Query(nav, mapId, hash, 1, roomId, null);
     final RobotNavigationSession session = new RobotNavigationSession();
     final RobotMqttSession link = new RobotMqttSession();
@@ -57,6 +73,7 @@ class VoiceDirectionsServiceTest {
     }
 
     @BeforeEach void setup() {
+        when(clock.instant()).thenReturn(now);
         Arrays.fill(grid.free(), true);
         room.setEndpoints(List.of(primary, alternate));
         session.setSessionId(nav);
@@ -82,12 +99,142 @@ class VoiceDirectionsServiceTest {
 
     Answer route() { return service.route(interaction, query, device); }
 
+    @Test void displayHttpContractAndNonRightAngleSpeech() throws Exception {
+        var controller = new PiVoiceController(mock(VoiceService.class), catalog, service, admission,
+                mock(VoiceInteractionLeaseService.class), mock(StaffVoiceQueryService.class));
+        var mvc = MockMvcBuilders.standaloneSetup(controller)
+                .setMessageConverters(new MappingJackson2HttpMessageConverter(json))
+                .setCustomArgumentResolvers(new AuthenticationPrincipalArgumentResolver()).build();
+        var current = "/api/v1/pi/voice/directions/current";
+        var request = "/api/v1/pi/voice/interactions/" + interaction + "/directions";
+        ((ObjectNode) sample.path("pose")).put("yawRad", Math.toRadians(35));
+        var savedPath = json.createObjectNode().put("jobId", "existing");
+        session.setPlannedPathJson(savedPath);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(device, null, device.authorities()));
+        try {
+            mvc.perform(get(current)).andExpect(status().isNoContent());
+            var posted = mvc.perform(post(request).contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(query)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.steps[0].direction").value("RIGHT"))
+                    .andExpect(jsonPath("$.steps[0].distanceCm").value(600))
+                    .andExpect(jsonPath("$.steps[0].turnDegrees").doesNotHaveJsonPath())
+                    .andReturn().getResponse().getContentAsByteArray();
+            var displayed = mvc.perform(get(current)).andExpect(status().isOk())
+                    .andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(jsonPath("$.mapId").value(mapId.toString()))
+                    .andExpect(jsonPath("$.roomId").value(roomId.toString()))
+                    .andExpect(jsonPath("$.interactionId").value(interaction.toString()))
+                    .andExpect(jsonPath("$.pathPoints[0].xM").value(.5))
+                    .andExpect(jsonPath("$.pathPoints[1].xM").value(6.5))
+                    .andExpect(jsonPath("$.pathPoints[1].yM").value(.5))
+                    .andExpect(jsonPath("$.updatedAt").value(now.toString()))
+                    .andExpect(jsonPath("$.expiresAt").value(now.plusSeconds(120).toString()))
+                    .andReturn().getResponse().getContentAsByteArray();
+            assertEquals(json.readTree(posted), json.readTree(displayed));
+            mvc.perform(delete(request)).andExpect(status().isNoContent());
+            mvc.perform(delete(request)).andExpect(status().isNoContent());
+            mvc.perform(get(current)).andExpect(status().isNoContent());
+            verify(maps, times(1)).walkingGrid(eq(mapId), anyList());
+            assertSame(savedPath, session.getPlannedPathJson());
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Test void displayIsScopedToRobotAndCannotBeDismissedByAnotherSession() {
+        var expected = route();
+        var other = new DevicePrincipal(UUID.randomUUID(), "OTHER", 1, "test2", now.plusSeconds(60));
+        assertTrue(service.current(other).isEmpty());
+        service.clear(interaction, other);
+        service.clear(UUID.randomUUID(), device);
+        assertEquals(expected, service.current(device).orElseThrow());
+        var next = service.route(interaction, new Query(nav,mapId,hash,1,null,alternate.getEndpointId()),device);
+        assertEquals(alternate.getEndpointId(), next.endpointId());
+        assertEquals(next, service.current(device).orElseThrow());
+        Arrays.fill(grid.free(), false);
+        assertEquals("ORIGIN_BLOCKED", route().status());
+        assertTrue(service.current(device).isEmpty());
+    }
+
+    @Test void completingAnInteractionClearsOnlyItsOwnDisplay() {
+        var voice = mock(VoiceService.class);
+        var controller = new PiVoiceController(voice, catalog, service, admission,
+                mock(VoiceInteractionLeaseService.class), mock(StaffVoiceQueryService.class));
+        var payload = new InteractionCompletionPayload(VoiceInteractionStatus.COMPLETED, now, null, null, null);
+        var completion = new PiEnvelope<>("1.0", UUID.randomUUID(), "end-voice", interaction, robot, null, null,
+                "VOICE_INTERACTION_COMPLETED", now, link.getProducerSessionId(), 3, payload);
+        route();
+        controller.complete(interaction, completion, device);
+        assertTrue(service.current(device).isEmpty());
+        UUID next = UUID.randomUUID();
+        when(admission.current(device, next)).thenReturn(
+                new VoiceAdmissionService.Availability(true,true,null,"READY",null,45));
+        service.route(next, query, device);
+        controller.complete(interaction, completion, device);
+        assertEquals(next, service.current(device).orElseThrow().interactionId());
+        verify(voice, times(2)).completeInteraction(interaction, completion, device);
+    }
+
+    @Test void closingTheDisplayWhileCalculatingDoesNotBringItBack() {
+        when(maps.walkingGrid(eq(mapId), anyList())).thenAnswer(call -> {
+            service.clear(interaction, device);
+            return grid;
+        });
+        assertEquals("FOUND", route().status());
+        assertTrue(service.current(device).isEmpty());
+    }
+
+    @Test void displayEndsOnExpiryOrLossOfAdmissionLocalizationOrMap() {
+        route();
+        session.setInitializationRevision(2);
+        assertTrue(service.current(device).isEmpty());
+        session.setInitializationRevision(1);
+        assertTrue(service.current(device).isEmpty());
+        route();
+        when(sessions.localized(robot, link)).thenReturn(false);
+        assertTrue(service.current(device).isEmpty());
+        when(sessions.localized(robot, link)).thenReturn(true);
+        route();
+        when(clock.instant()).thenReturn(now.plusSeconds(120));
+        assertTrue(service.current(device).isEmpty());
+        when(clock.instant()).thenReturn(now);
+        route();
+        when(admission.current(device, interaction)).thenReturn(
+                new VoiceAdmissionService.Availability(false,false,null,"BLOCKED","VOICE_SESSION_ENDED",45));
+        assertTrue(service.current(device).isEmpty());
+    }
+
+    @Test void shortZigzagsBecomeOneSegmentWhenLineOfSightIsClear() {
+        var fine = new SosRouteGrid(100, 60, .05, 0, 0, 0, new boolean[6000]);
+        Arrays.fill(fine.free(), true);
+        var path = List.of(new Point(.5,1), new Point(.68,1.1), new Point(1.5,1.1),
+                new Point(1.57,1.17), new Point(1.67,1.17), new Point(3.5,1));
+        var corners = WalkingDirections.simplify(fine, path);
+        assertEquals(List.of(path.getFirst(), path.getLast()), corners);
+        assertEquals(List.of(new Step("STRAIGHT", 300)), WalkingDirections.steps(corners, 0));
+    }
+
+    @Test void evenAShortTurnCannotCrossBlockedCells() {
+        var narrow = new SosRouteGrid(8, 3, .10, 0, 0, 0, new boolean[24]);
+        for (int i : new int[]{0,1,2,3,11,19,20,21,22,23}) narrow.free()[i] = true;
+        var start = new Point(.05,.05);
+        var end = new Point(.75,.25);
+        var path = narrow.shortest(List.of(start), end).orElseThrow().points();
+        var corners = WalkingDirections.simplify(narrow, path);
+        assertEquals(List.of(new Step("STRAIGHT",30),new Step("LEFT",20),new Step("RIGHT",40)),
+                WalkingDirections.steps(corners,0));
+        for (int i = 1; i < corners.size(); i++)
+            assertTrue(narrow.hasClearView(corners.get(i-1), corners.get(i)));
+    }
+
     @Test void preferredRoomPointWinsEvenIfFartherAndNoPlanIsWritten() {
         var result = route();
         assertEquals("FOUND", result.status());
         assertEquals(primary.getEndpointId(), result.endpointId());
         assertEquals(600, result.totalDistanceCm());
-        assertEquals(List.of(new Step("STRAIGHT",600,0)), result.steps());
+        assertEquals(List.of(new Step("STRAIGHT",600)), result.steps());
         assertNull(session.getPlannedPathJson());
         verify(catalog).primaryForDirections(room, mapId);
         verifyNoMoreInteractions(catalog);
@@ -137,9 +284,11 @@ class VoiceDirectionsServiceTest {
     }
 
     @Test void alreadyAtDestinationDoesNotInventATurn() {
+        route();
         primary.setXM(BigDecimal.valueOf(.6));
         assertEquals("AT_DESTINATION", route().status());
         assertTrue(route().steps().isEmpty());
+        assertTrue(service.current(device).isEmpty());
     }
 
     @ParameterizedTest @CsvSource({"0,STRAIGHT","90,RIGHT","-90,LEFT","180,UTURN"})
@@ -149,9 +298,10 @@ class VoiceDirectionsServiceTest {
     }
 
     @Test void turnsUsePreviousWalkingDirection() {
-        var steps = WalkingDirections.steps(grid, List.of(new Point(.5,.5),new Point(1.5,.5),
-                new Point(3.5,.5),new Point(3.5,2.5),new Point(7,2.5)),0);
-        assertEquals(List.of(new Step("STRAIGHT",300,0), new Step("LEFT",200,90), new Step("RIGHT",350,90)), steps);
+        var corners = WalkingDirections.simplify(grid, List.of(new Point(.5,.5),new Point(1.5,.5),
+                new Point(3.5,.5),new Point(3.5,2.5),new Point(7,2.5)));
+        assertEquals(List.of(new Step("STRAIGHT",300), new Step("LEFT",200), new Step("RIGHT",350)),
+                WalkingDirections.steps(corners, 0));
     }
 
     @Test void spokenRouteAroundTwoCornersHasThePiContract() throws Exception {
@@ -162,17 +312,29 @@ class VoiceDirectionsServiceTest {
         for (int x = 3; x <= 6; x++) grid.free()[2 * grid.width() + x] = true;
         primary.setYM(BigDecimal.valueOf(2.5));
         var answer = route();
-        assertEquals(List.of(new Step("STRAIGHT",300,0), new Step("LEFT",200,90),
-                new Step("RIGHT",300,90)), answer.steps());
-        var json = new ObjectMapper();
+        assertEquals(List.of(new Step("STRAIGHT",300), new Step("LEFT",200),
+                new Step("RIGHT",300)), answer.steps());
+        assertEquals(List.of(new NavigationSessionService.PlanPoint(.5,.5), new NavigationSessionService.PlanPoint(3.5,.5),
+                new NavigationSessionService.PlanPoint(3.5,2.5), new NavigationSessionService.PlanPoint(6.5,2.5)),
+                answer.pathPoints());
+        assertEquals(answer, service.current(device).orElseThrow());
         var body = json.valueToTree(query);
         ((ObjectNode)body).remove("endpointId");
         assertEquals(query, json.treeToValue(body, Query.class));
         var response = json.readTree(json.writeValueAsBytes(answer));
         assertEquals(800, response.path("totalDistanceCm").asInt());
+        assertFalse(response.toString().contains("turnDegrees"));
+        assertEquals(mapId.toString(), response.path("mapId").asText());
+        assertEquals(interaction.toString(), response.path("interactionId").asText());
+        assertEquals(.5, response.at("/pathPoints/0/xM").asDouble());
+        assertEquals(2.5, response.at("/pathPoints/3/yM").asDouble());
         assertEquals("LEFT", response.path("steps").get(1).path("direction").asText());
         if (Boolean.getBoolean("mar.voice.exportFixture")) {
-            var fixture = Map.of("interactionId", interaction, "robotId", robot, "query", body, "response", response);
+            ((ObjectNode) sample.path("pose")).put("yawRad", Math.toRadians(35));
+            var oblique = route();
+            assertEquals("RIGHT", oblique.steps().getFirst().direction());
+            var fixture = Map.of("interactionId", interaction, "robotId", robot, "query", body,
+                    "response", response, "oblique", oblique);
             json.writeValue(new java.io.File("target/voice-directions-fixture.json"), fixture);
         }
     }
