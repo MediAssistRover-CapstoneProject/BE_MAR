@@ -99,6 +99,9 @@ function zoneLabel(d){
   }
   if(['INSIDE','OUTSIDE'].includes(d.zone_status)&&(!livePoint(d)||d.map_quality!=='VERIFIED'))
     return zoneStates.get('UNAVAILABLE');
+  if(d.zone_status==='INSIDE'&&d.map_reason==='HIPS')
+    return d.subject==='DOLL'&&d.range_quality==='MEASURED'?'Trong vùng cấm · theo hai hông':zoneStates.get('UNAVAILABLE');
+  if(d.zone_status==='INSIDE'&&d.map_reason==='FEET')return 'Trong vùng cấm · theo hai mắt cá';
   return zoneStates.get(d.zone_status);
 }
 function depthLabel(d){

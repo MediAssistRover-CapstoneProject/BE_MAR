@@ -27,6 +27,8 @@ import java.util.*;
 /** One shared EC2 inference supplies both floor suspicion and registered ground anchors. */
 @Service @RequiredArgsConstructor
 public class RestrictedZoneEventService {
+    static final String KEN_BODY_PAIR = "KEN_BODY_PAIR";
+
     /** Patrol sends both identifiers. Independent monitoring omits both and never borrows another job's step. */
     @Schema(name="RestrictedZoneObservationRequest")
     public record Request(@NotNull UUID eventId,UUID jobId,UUID jobStepId,
@@ -34,9 +36,15 @@ public class RestrictedZoneEventService {
                           @NotNull @DecimalMin("0.5") @DecimalMax("1") BigDecimal confidence,
                           @NotNull UUID zoneId,@NotNull @PositiveOrZero Long trackId,
                           @NotNull @Valid PatientLocation personLocation,
-                          @Schema(description="KEN_BODY and KEN_BOX can only be sent to restricted-zone-observations",
-                                  allowableValues={"FEET","KEN_BODY","KEN_BOX"},defaultValue="FEET")
-                          @Pattern(regexp="FEET|KEN_BODY|KEN_BOX") String locationSource) {
+                          @Schema(description="FEET uses both ankles. KEN_BODY and KEN_BOX are preview only. "
+                                  + "KEN_BODY_PAIR is event only and requires two samples, each measuring both hips. "
+                                  + "Shoulders or a single hip do not qualify.",
+                                  allowableValues={"FEET","KEN_BODY","KEN_BOX",KEN_BODY_PAIR},defaultValue="FEET")
+                          @Pattern(regexp="FEET|KEN_BODY|KEN_BOX|KEN_BODY_PAIR") String locationSource,
+                          @Schema(description="Earlier hip sample for KEN_BODY_PAIR, up to 1 s and 0.10 m from personLocation")
+                          @Valid PatientLocation previousBodyLocation,
+                          @Schema(description="Confidence of previousBodyLocation for KEN_BODY_PAIR")
+                          @DecimalMin("0.75") @DecimalMax("1") BigDecimal previousConfidence) {
         // Older Pi releases only sent paired feet.
         public Request {
             if(locationSource==null) locationSource="FEET";
@@ -44,6 +52,25 @@ public class RestrictedZoneEventService {
         public Request(UUID eventId,UUID jobId,UUID jobStepId,Instant detectedAt,String algorithm,
                        BigDecimal confidence,UUID zoneId,Long trackId,PatientLocation personLocation) {
             this(eventId,jobId,jobStepId,detectedAt,algorithm,confidence,zoneId,trackId,personLocation,null);
+        }
+        public Request(UUID eventId,UUID jobId,UUID jobStepId,Instant detectedAt,String algorithm,
+                       BigDecimal confidence,UUID zoneId,Long trackId,PatientLocation personLocation,String locationSource) {
+            this(eventId,jobId,jobStepId,detectedAt,algorithm,confidence,zoneId,trackId,personLocation,locationSource,null,null);
+        }
+
+        private void requireSource(boolean formal) {
+            if(KEN_BODY_PAIR.equals(locationSource)) {
+                if(!formal || previousBodyLocation==null || previousConfidence==null)
+                    throw new BusinessRuleException("KEN_BODY_PAIR requires a formal event with two hip measurements");
+            } else {
+                if(previousBodyLocation!=null || previousConfidence!=null)
+                    throw new BusinessRuleException("Previous hip evidence is only valid for KEN_BODY_PAIR");
+                if("FEET".equals(locationSource))return;
+                if(formal || !("KEN_BODY".equals(locationSource) || "KEN_BOX".equals(locationSource)))
+                    throw new BusinessRuleException("Only paired ankles or confirmed hip measurements can raise an intrusion");
+            }
+            if(!RobotFallEventService.kenModel(algorithm))
+                throw new BusinessRuleException("Ken location source requires a Ken model");
         }
     }
     @Schema(name="RestrictedZoneEventResult")
@@ -98,6 +125,7 @@ public class RestrictedZoneEventService {
     @Transactional(readOnly=true, isolation=Isolation.READ_COMMITTED)
     public boolean observe(Request request, DevicePrincipal device) {
         var robot=scope.requireCurrentDevice(device);
+        request.requireSource(false);
         var job=patrol(request,device,false);
         var now=clock.instant();
         if(!request.detectedAt().isAfter(now.minusSeconds(5)))
@@ -120,8 +148,7 @@ public class RestrictedZoneEventService {
     @Transactional(isolation=Isolation.READ_COMMITTED)
     public Result record(Request request,DevicePrincipal device) {
         var authenticated=scope.requireCurrentDevice(device);
-        if(!"FEET".equals(request.locationSource()))
-            throw new BusinessRuleException("Estimated positions are restricted to observations");
+        request.requireSource(true);
         var job=patrol(request,device,true);
         var robot=robots.findByIdForUpdate(authenticated.getRobotId()).orElseThrow();
         var payload=wire.object().put("event_id",request.eventId().toString()).put("zone_id",request.zoneId().toString())
@@ -129,6 +156,11 @@ public class RestrictedZoneEventService {
                 .put("algorithm",request.algorithm()).put("confidence",request.confidence());
         if(job!=null)payload.put("job_id",request.jobId().toString()).put("job_step_id",request.jobStepId().toString());
         payload.set("person_location",PatrolFallEventService.patientPayload(request.personLocation(),wire));
+        // Preserve the original FEET receipt hash across upgrades. Bind both hip samples to a paired event.
+        if(KEN_BODY_PAIR.equals(request.locationSource())) {
+            payload.put("location_source",KEN_BODY_PAIR).put("previous_confidence",request.previousConfidence());
+            payload.set("previous_body_location",PatrolFallEventService.patientPayload(request.previousBodyLocation(),wire));
+        }
         var replay=receipts.duplicateRestrictedZone(request.eventId(),robot,payload);
         if(replay.isPresent())return new Result(UUID.fromString(replay.get().path("detection_event_id").asText()),
                 UUID.fromString(replay.get().path("alert_id").asText()),true);
@@ -138,7 +170,8 @@ public class RestrictedZoneEventService {
         var step=job==null?null:job.getSelectedJobStep();
         var person=request.personLocation();
         if(detections.existsById(request.eventId()))throw new ConflictException("Detection event ID already exists");
-        var data=payload.deepCopy().put("source","SHARED_POSE_RGBD").put("map_id",map.getMapId().toString());
+        var data=payload.deepCopy().put("source","SHARED_POSE_RGBD").put("map_id",map.getMapId().toString())
+                .put("location_source",request.locationSource());
         var detection=detections.saveAndFlush(DetectionEvent.builder().detectionEventId(request.eventId()).robot(robot)
                 .map(map).zone(zone).eventType(DetectionEventType.RESTRICTED_INTRUSION).locationBasis(DetectionLocationBasis.OBJECT)
                 .xM(person.xM()).yM(person.yM()).confidenceScore(request.confidence().setScale(4,RoundingMode.HALF_UP))
@@ -175,23 +208,41 @@ public class RestrictedZoneEventService {
         // have no such dispatch, so verify the live map and zone catalogue here.
         if(job==null && !profiles.currentProfileAcknowledged(robot,link))
             throw new BusinessRuleException("Restricted observation requires the current acknowledged navigation profile");
-        var person=PatrolFallEventService.verifiedPatientLocation(request.detectedAt(),request.personLocation(),session,map,
-                locationEvidence.viewpoint(session,request.detectedAt()));
+        var viewpoint=locationEvidence.viewpoint(session,request.detectedAt());
+        var person=PatrolFallEventService.verifiedPatientLocation(request.detectedAt(),request.personLocation(),session,map,viewpoint);
+        requirePosition(zone,person,request.locationSource(),request.confidence());
+        if(KEN_BODY_PAIR.equals(request.locationSource())) {
+            var previous=request.previousBodyLocation();
+            var at=previous.capturedAt();
+            if(at==null || !at.isBefore(person.capturedAt()) || at.isBefore(person.capturedAt().minusSeconds(1)))
+                throw new BusinessRuleException("Hip samples must be ordered and at most one second apart");
+            // The same live viewpoint must be within the two-second pose window of both exposures.
+            if(viewpoint.capturedAt().isAfter(at.plusSeconds(2)))
+                throw new BusinessRuleException("Robot viewpoint is too late for the previous hip sample");
+            var first=PatrolFallEventService.verifiedPatientLocation(at,previous,session,map,viewpoint);
+            requirePosition(zone,first,KEN_BODY_PAIR,request.previousConfidence());
+            double dx=person.xM().doubleValue()-first.xM().doubleValue();
+            double dy=person.yM().doubleValue()-first.yM().doubleValue();
+            if(Math.hypot(dx,dy)>.10+1e-9)
+                throw new BusinessRuleException("Hip positions must be within 0.10 m of each other");
+        }
+        return zone;
+    }
+
+    private static void requirePosition(Zone zone,PatientLocation person,String source,BigDecimal confidence) {
         if(person==null || person.floorHeightM()==null || person.floorHeightM().abs().compareTo(new BigDecimal("0.30"))>0
                 || !inside(zone.getPolygonJson(),person.xM().doubleValue(),person.yM().doubleValue()))
             throw new BusinessRuleException("Restricted observation requires a valid position inside the zone");
-        if(!"FEET".equals(request.locationSource())) {
-            boolean body="KEN_BODY".equals(request.locationSource());
-            if((!body && !"KEN_BOX".equals(request.locationSource()))
-                    || !RobotFallEventService.kenModel(request.algorithm())
-                    || request.confidence().compareTo(BigDecimal.valueOf(body ? .75 : .80))<0
+        if(!"FEET".equals(source)) {
+            boolean body=!"KEN_BOX".equals(source);
+            if(confidence==null || confidence.compareTo(BigDecimal.valueOf(body ? .75 : .80))<0
+                    || confidence.compareTo(BigDecimal.ONE)>0
                     || person.rangeM().compareTo(BigDecimal.valueOf(4))>0
                     || person.floorHeightM().compareTo(BigDecimal.valueOf(-.08))<0
                     || !clearOfBoundary(zone.getPolygonJson(),person.xM().doubleValue(),
                                         person.yM().doubleValue(),body ? .05 : .07))
                 throw new BusinessRuleException("Ken estimate lacks sufficient depth quality or zone clearance");
         }
-        return zone;
     }
     // Recheck the Pi's metric margin against every edge, including concave corners.
     private static boolean clearOfBoundary(JsonNode polygon,double x,double y,double margin) {

@@ -184,6 +184,12 @@ test('live positions reuse a verified map and track the latest point independent
   assert.deepEqual(v.markers,[['circle','#075da8']]);
   v.send();
   assert.match(v.el('liveDetails').textContent,/Trong vùng cấm.*X 0,00 m/);
+  v.send({map_reason:'HIPS',range_quality:'MEASURED'});
+  assert.match(v.el('liveDetails').textContent,/Trong vùng cấm · theo hai hông/);
+  v.send({map_reason:'FEET'});
+  assert.match(v.el('liveDetails').textContent,/Trong vùng cấm · theo hai mắt cá/);
+  v.send({map_reason:'HIPS',range_quality:'ESTIMATED'});
+  assert.doesNotMatch(v.el('liveDetails').textContent,/Trong vùng cấm/);
   v.send({map_quality:'ESTIMATED',zone_status:'INSIDE'});
   assert.match(v.el('liveDetails').textContent,/Vị trí ước tính.*Chưa xác minh vùng cấm/);
   assert.deepEqual(v.markers,[['diamond','#7c3aed']]);

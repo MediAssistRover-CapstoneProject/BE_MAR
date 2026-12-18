@@ -91,14 +91,19 @@ public class RestrictedIntrusionAlertService {
                 .put("location_basis", event.getLocationBasis().name());
         if (event.getEventPayloadJson().has("person_location"))
             data.set("person_location", event.getEventPayloadJson().path("person_location").deepCopy());
+        String source = event.getEventPayloadJson().path("location_source").asText(null);
+        if (source != null) data.put("location_source", source);
         if (event.getEventPayloadJson().has("track_id"))
             data.set("track_id", event.getEventPayloadJson().path("track_id"));
         var requested = json.createArrayNode();
         if (responder != null) requested.add(responder.getAccountId().toString());
 
+        String message = "Phát hiện người trong vùng cấm " + zone.getZoneName();
+        if (RestrictedZoneEventService.KEN_BODY_PAIR.equals(source))
+            message += " (dựa trên hai lần đo cả hai bên hông)";
         Alert alert = alerts.saveAndFlush(Alert.builder().detectionEvent(event).jobStep(step).zone(zone)
                 .notificationType(TYPE).severity(AlertSeverity.WARNING).status(AlertStatus.OPEN)
-                .message("Phát hiện người trong vùng cấm " + zone.getZoneName())
+                .message(message)
                 .dataJson(data).requestedRecipientsJson(requested).requireAck(true).ackPolicy(AlertAckPolicy.ANY)
                 .operationKey(TYPE + ":" + event.getDetectionEventId()).createdAt(now).build());
         if (responder != null) {
