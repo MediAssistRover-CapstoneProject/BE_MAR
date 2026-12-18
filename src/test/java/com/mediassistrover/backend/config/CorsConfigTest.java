@@ -11,12 +11,35 @@ import org.springframework.web.filter.CorsFilter;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class CorsConfigTest {
     private final CorsFilter filter = new CorsFilter(new CorsConfig(new CorsProperties(List.of("http://localhost:5173")))
             .corsConfigurationSource());
+
+    @Test
+    void productionAllowsIncidentLocationsFromAdminButNotOtherVercelProjects() throws Exception {
+        var production = new Properties();
+        try (var input = getClass().getResourceAsStream("/application-prod.properties")) {
+            production.load(input);
+        }
+        var origins = production.getProperty("app.cors.allowed-origins")
+                .replace("${CORS_ALLOWED_ORIGINS}", "https://configured.example").split(",");
+        var cors = new CorsFilter(new CorsConfig(new CorsProperties(List.of(origins))).corsConfigurationSource());
+        String admin = "https://mar-alpha-three.vercel.app";
+        for (String origin : List.of(admin, "https://unapproved.vercel.app")) {
+            var request = new MockHttpServletRequest("OPTIONS", "/api/v1/emergency-incidents/id/location");
+            request.addHeader("Origin", origin);
+            request.addHeader("Access-Control-Request-Method", "GET");
+            request.addHeader("Access-Control-Request-Headers", "authorization");
+            var response = new MockHttpServletResponse();
+            cors.doFilter(request, response, new MockFilterChain());
+            assertEquals(admin.equals(origin) ? 200 : 403, response.getStatus());
+            assertEquals(admin.equals(origin) ? admin : null, response.getHeader("Access-Control-Allow-Origin"));
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(strings = {"/api/v1/maps/map-id/force", "/api/v1/rooms/room-id/force"})
