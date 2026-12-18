@@ -62,9 +62,9 @@ public class SosResponseRouteService {
 
     public Response preview(UUID id, AccountPrincipal actor) {
         EmergencyIncident incident = incidentForView(id, actor);
-        if (!incident.isSuspectedFall() || !Set.of(EmergencyIncidentStatus.OPEN,
-                EmergencyIncidentStatus.ACKNOWLEDGED, EmergencyIncidentStatus.IN_PROGRESS).contains(incident.getStatus()))
-            throw new BusinessRuleException("An active suspected fall incident is required");
+        // Recorded observations remain available in history even when no response route was found.
+        if (!incident.isSuspectedFall())
+            throw new BusinessRuleException("A suspected fall incident is required");
         FacilityMap map = incident.getMap();
         if (map == null) return unavailable(null, null, "MAP_MISSING");
         Destination destination = destination(incident, map);

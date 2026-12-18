@@ -4,10 +4,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
+import com.mediassistrover.backend.exception.ResourceNotFoundException;
 import com.mediassistrover.backend.mapping.*;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.validation.StaffOperationalScopePolicy;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.*;
@@ -15,6 +18,55 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class SosResponseRouteServiceTest {
+    @ParameterizedTest
+    @EnumSource(value = EmergencyIncidentStatus.class, names = {"RESOLVED", "CLOSED", "FALSE_ALARM"})
+    void pastFallsShowOnlyRecordedLocationsAndCannotRequestDirections(EmergencyIncidentStatus status) {
+        var incidents = mock(EmergencyIncidentRepository.class);
+        var scope = mock(StaffOperationalScopePolicy.class);
+        var maps = mock(MapBundleService.class);
+        var service = new SosResponseRouteService(incidents, scope, mock(RuntimeSettingService.class),
+                mock(RoomRepository.class), mock(EndpointRepository.class), maps);
+        var map = FacilityMap.builder().mapId(UUID.randomUUID()).assetHash("recorded-hash").build();
+        var robot = Robot.builder().robotId(UUID.randomUUID()).build();
+        var observed = Instant.parse("2026-12-18T03:40:15Z");
+        var evidence = new ObjectMapper().createObjectNode().put("source", "CONTINUOUS_VISION_AI");
+        evidence.putObject("robot_viewpoint").put("x_m", .25).put("y_m", .50)
+                .put("captured_at", observed.toString()).put("map_asset_hash", map.getAssetHash());
+        var detection = DetectionEvent.builder().robot(robot).map(map).detectedAt(observed)
+                .eventType(DetectionEventType.SUSPECTED_FALL).locationBasis(DetectionLocationBasis.UNKNOWN)
+                .eventPayloadJson(evidence).build();
+        var id = UUID.randomUUID();
+        var incident = EmergencyIncident.builder().incidentId(id).incidentType(EmergencyIncident.SUSPECTED_FALL_TYPE)
+                .status(status).map(map).robot(robot).detectionEvent(detection).build();
+        when(incidents.findById(id)).thenReturn(Optional.of(incident));
+
+        var preview = service.preview(id, null);
+        verify(scope).requireIncidentAccess(incident, null);
+        assertEquals("PREVIEW", preview.status());
+        assertEquals("ROBOT_VIEWPOINT", preview.destinationBasis());
+        assertEquals(new SosResponseRouteService.Point(25, 50), preview.robotObservationLocation());
+        assertNull(preview.patientLocation());
+        assertNull(preview.estimatedPatientLocation());
+        assertTrue(preview.points().isEmpty());
+        assertThrows(BusinessRuleException.class, () -> service.route(id, null));
+        verifyNoInteractions(maps);
+    }
+
+    @Test void previewStillRejectsOtherIncidentTypesAndArchivedFalls() {
+        var incidents = mock(EmergencyIncidentRepository.class);
+        var service = new SosResponseRouteService(incidents, mock(StaffOperationalScopePolicy.class),
+                mock(RuntimeSettingService.class), mock(RoomRepository.class), mock(EndpointRepository.class),
+                mock(MapBundleService.class));
+        var id = UUID.randomUUID();
+        var incident = EmergencyIncident.builder().incidentId(id).incidentType(EmergencyIncident.SOS_TYPE)
+                .status(EmergencyIncidentStatus.CLOSED).build();
+        when(incidents.findById(id)).thenReturn(Optional.of(incident));
+        assertThrows(BusinessRuleException.class, () -> service.preview(id, null));
+        incident.setIncidentType(EmergencyIncident.SUSPECTED_FALL_TYPE);
+        incident.setArchivedAt(Instant.parse("2026-12-18T04:00:00Z"));
+        assertThrows(ResourceNotFoundException.class, () -> service.preview(id, null));
+    }
+
     @Test void kenEstimateIsVisibleOnPreviewAndRouteButNeverUsedForDirections() {
         var incidents = mock(EmergencyIncidentRepository.class);
         var settings = mock(RuntimeSettingService.class);
@@ -190,6 +242,9 @@ class SosResponseRouteServiceTest {
         assertTrue(preview.points().isEmpty());
         assertNull(preview.origin());
         assertNull(preview.robotApproach());
+        assertThrows(BusinessRuleException.class, () -> service.route(incident.getIncidentId(), null));
+        incident.setStatus(EmergencyIncidentStatus.CLOSED);
+        assertEquals(preview, service.preview(incident.getIncidentId(), null));
         verifyNoInteractions(maps);
         assertThrows(BusinessRuleException.class, () -> service.route(incident.getIncidentId(), null));
         incident.setStatus(EmergencyIncidentStatus.IN_PROGRESS);
