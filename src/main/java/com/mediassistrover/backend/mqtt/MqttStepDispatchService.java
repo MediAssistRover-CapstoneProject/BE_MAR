@@ -260,9 +260,11 @@ public class MqttStepDispatchService {
                 command.set("navigationContext",context);
                 // Opt in per frozen operation only after this Pi process has
                 // advertised support. Old Pi/BE peers keep the two-event flow.
-                for(var capability:session.getHelloJson().path("capabilities"))
-                    if("move-start-commit-v1".equals(capability.asText())){command.put("startMode","ACCEPT_AND_START");break;}
+                if(hasCapability(session.getHelloJson(),"move-start-commit-v1"))command.put("startMode","ACCEPT_AND_START");
             }
+        } else if ("INTERACT".equals(step.getStepTypeSnapshot()) && "SPEAK".equals(params.path("action").asText())
+                && hasCapability(session.getHelloJson(),"speak-start-commit-v1")) {
+            command.put("startMode","ACCEPT_AND_START");
         }
         contracts.command(command);
         // A resumed MOVE rechecks localization and hold ownership after the

@@ -31,6 +31,8 @@ class RestrictedZoneEventServiceTest {
     final DetectionEventRepository detections = mock(DetectionEventRepository.class);
     final RestrictedIntrusionAlertService alerts = mock(RestrictedIntrusionAlertService.class);
     final MonitoringReceiptService receipts = mock(MonitoringReceiptService.class);
+    final org.springframework.context.ApplicationEventPublisher notices=mock(org.springframework.context.ApplicationEventPublisher.class);
+    final AlertRepository inbox=mock(AlertRepository.class);
     final FacilityMap map = FacilityMap.builder().mapId(UUID.randomUUID()).assetHash("a".repeat(64))
             .originXM(ZERO).originYM(ZERO).originYawRad(ZERO).widthM(TEN).heightM(TEN).build();
     final Robot robot = Robot.builder().robotId(UUID.randomUUID()).currentMap(map).status(RobotStatus.IDLE).build();
@@ -51,7 +53,8 @@ class RestrictedZoneEventServiceTest {
         var registry = mock(MqttSessionRegistry.class);
         service = new RestrictedZoneEventService(scope, jobs, robots, zones, links, sessions, registry,
                 navigation, profiles, locations, detections, alerts, receipts, mock(RobotCommandOutboxRepository.class),
-                wire, Clock.fixed(now, ZoneOffset.UTC));
+                wire, Clock.fixed(now, ZoneOffset.UTC),notices,inbox);
+        when(zones.findById(zone.getZoneId())).thenReturn(Optional.of(zone));
         ObjectNode hello = wire.object().put("simulation", false);
         hello.putArray("capabilities").add("continuous-restricted-v1");
         link.setHelloJson(hello);
@@ -75,6 +78,28 @@ class RestrictedZoneEventServiceTest {
         var point = new PatrolFallEventService.PatientLocation(ONE,ONE,valueOf(1.28),now,session.getSessionId(),
                 map.getMapId(),map.getAssetHash(),2L,ONE,ZERO);
         return new RestrictedZoneEventService.Request(event, job, step, now, "ken", valueOf(.9), zone.getZoneId(),3L,point);
+    }
+
+    @Test void previewUsesSameGeometryButCannotCreateAnAlertOrHoldPatrol() {
+        assertTrue(service.observe(request(null,null),device));
+        var eventCaptor=ArgumentCaptor.forClass(com.mediassistrover.backend.service.RestrictedObservations.Hint.class);
+        verify(notices).publishEvent(eventCaptor.capture());
+        assertEquals(event,eventCaptor.getValue().observationId());
+        assertEquals(now.plusSeconds(5),eventCaptor.getValue().expiresAt());
+        session.setInitializationRevision(3);
+        assertThrows(BusinessRuleException.class,()->service.observe(request(null,null),device));
+        session.setInitializationRevision(2);
+        zone.setPolygonJson(new ObjectMapper().valueToTree(new int[][]{{2,2},{2,3},{3,3},{3,2}}));
+        assertThrows(BusinessRuleException.class,()->service.observe(request(null,null),device));
+        verifyNoMoreInteractions(notices);
+        verifyNoInteractions(receipts,alerts,detections,jobs);
+    }
+
+    @Test void existingAlertSuppressesPreviewAndWrongJobIsRejected() {
+        when(inbox.findActiveRestrictedByRobotId(robot.getRobotId())).thenReturn(List.of(Alert.builder().zone(zone).build()));
+        assertFalse(service.observe(request(null,null),device));
+        assertThrows(BusinessRuleException.class,()->service.observe(request(null,UUID.randomUUID()),device));
+        verifyNoInteractions(receipts,alerts,detections,notices);
     }
 
     @Test void idleMonitoringPersistsVerifiedPointWithoutInventingAJob() {

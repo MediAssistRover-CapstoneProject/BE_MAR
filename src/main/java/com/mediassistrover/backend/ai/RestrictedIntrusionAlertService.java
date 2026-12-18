@@ -14,6 +14,8 @@ import com.mediassistrover.backend.repository.AlertRecipientRepository;
 import com.mediassistrover.backend.repository.AlertRepository;
 import com.mediassistrover.backend.service.SosResponderRouting;
 import com.mediassistrover.backend.service.PatrolInterruptionEvents;
+import com.mediassistrover.backend.service.RestrictedObservations;
+import org.springframework.context.ApplicationEventPublisher;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
@@ -35,6 +37,7 @@ public class RestrictedIntrusionAlertService {
     private final ObjectMapper json;
     private final Clock clock;
     private final PatrolInterruptionEvents interruptions;
+    private final ApplicationEventPublisher notices;
 
     public static boolean isRestrictedAlert(Alert alert) {
         return alert != null && TYPE.equalsIgnoreCase(alert.getNotificationType());
@@ -104,6 +107,9 @@ public class RestrictedIntrusionAlertService {
                     .deliveryStatus(AlertDeliveryStatus.PENDING).createdAt(now).build());
         }
         interruptions.hold(event.getRobot().getRobotId(), "RESTRICTED_ALERT", alert.getAlertId());
+        notices.publishEvent(new RestrictedObservations.Confirmed(event.getRobot().getRobotId(),
+                event.getMap().getMapId(),zone.getZoneId(),alert.getAlertId(),
+                responder==null?null:responder.getAccountId(),now));
         return alert;
     }
 }

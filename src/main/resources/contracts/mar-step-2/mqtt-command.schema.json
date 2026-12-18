@@ -274,18 +274,32 @@
             ]
           },
           "then": {
-            "required": [
-              "navigationContext"
-            ],
-            "properties": {
-              "step": {
+            "oneOf": [
+              {
+                "required": ["navigationContext"],
                 "properties": {
-                  "stepType": {
-                    "const": "MOVE"
+                  "step": {
+                    "properties": {
+                      "stepType": { "const": "MOVE" }
+                    }
+                  }
+                }
+              },
+              {
+                "not": { "required": ["navigationContext"] },
+                "properties": {
+                  "step": {
+                    "properties": {
+                      "stepType": { "const": "INTERACT" },
+                      "params": {
+                        "required": ["action"],
+                        "properties": { "action": { "const": "SPEAK" } }
+                      }
+                    }
                   }
                 }
               }
-            }
+            ]
           }
         }
       ]

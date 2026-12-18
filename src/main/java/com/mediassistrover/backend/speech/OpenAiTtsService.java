@@ -68,14 +68,10 @@ public class OpenAiTtsService implements AutoCloseable {
     }
     public synchronized Result request(String text,String language,int speedWpm) {
         var profile=profile();String revision=profile.revision();
-        if(!enabled)return new Result("FAILED","TTS_DISABLED",null,revision);
-        if(apiKey.isBlank())return new Result("FAILED","TTS_API_KEY_MISSING",null,revision);
-        if(!Set.of("vi","en").contains(language))return new Result("FAILED","TTS_LANGUAGE_UNSUPPORTED",null,revision);
-        if(text==null||text.isBlank()||text.length()<1||text.length()>500)
-            return new Result("FAILED","TTS_TEXT_INVALID",null,revision);
-        if(speedWpm<80||speedWpm>220)return new Result("FAILED","TTS_SPEED_INVALID",null,revision);
-        double renderSpeed=Math.max(0.25,Math.min(4.0,profile.speedMultiplier()*speedWpm/150.0));
-        String id=sha256(("openai\n"+model+"\n"+profile.voice()+"\n"+renderSpeed+"\n"+language+"\n"+profile.instructions()+"\n"+text).getBytes(StandardCharsets.UTF_8));
+        String error=invalid(text,language,speedWpm);
+        if(error!=null)return new Result("FAILED",error,null,revision);
+        double renderSpeed=renderSpeed(profile,speedWpm);
+        String id=audioId(profile,text,language,renderSpeed);
         Path file=directory.resolve(id+".wav");
         try {
             if(Files.isRegularFile(file)) {
@@ -97,17 +93,67 @@ public class OpenAiTtsService implements AutoCloseable {
                 // A cache lookup is not a prerequisite for speaking. In
                 // particular, S3 HEAD may return 403 for an absent object when
                 // the credentials do not have ListBucket permission.
-                if(s3!=null&&now>=storageRetryAfter)try{
-                    byte[] audio=s3.get(cacheKey(id),MAX_BYTES);
-                    if(wav(audio)){cacheLocal(file,audio);return new Result("READY",null,audio,revision);}
-                }catch(com.mediassistrover.backend.exception.ResourceNotFoundException ignored){}
-                catch(com.mediassistrover.backend.exception.StorageUnavailableException unavailable){cacheUnavailable();}
+                byte[] audio=fromStorage(id,file);
+                if(audio!=null)return new Result("READY",null,audio,revision);
                 if(pending.size()>=128)return new Result("FAILED","TTS_BUSY",null,revision);
                 try {pending.put(id,new Work(executor.submit(()->generate(text,language,file,renderSpeed,profile)),now));}
                 catch(RejectedExecutionException e){return new Result("FAILED","TTS_BUSY",null,revision);}
             }
             return new Result("PENDING",null,null,revision);
         } catch(IOException e){return new Result("FAILED","TTS_CACHE_ERROR",null,revision);}
+    }
+    private String invalid(String text,String language,int speedWpm) {
+        if(!enabled)return "TTS_DISABLED";
+        if(apiKey.isBlank())return "TTS_API_KEY_MISSING";
+        if(!"vi".equals(language)&&!"en".equals(language))return "TTS_LANGUAGE_UNSUPPORTED";
+        if(text==null||text.isBlank()||text.length()>500)return "TTS_TEXT_INVALID";
+        if(speedWpm<80||speedWpm>220)return "TTS_SPEED_INVALID";
+        return null;
+    }
+    private double renderSpeed(SpeechSettingsService.Profile profile,int speedWpm) {
+        return Math.max(0.25,Math.min(4.0,profile.speedMultiplier()*speedWpm/150.0));
+    }
+    private String audioId(SpeechSettingsService.Profile profile,String text,String language,double renderSpeed) {
+        return sha256(("openai\n"+model+"\n"+profile.voice()+"\n"+renderSpeed+"\n"+language+"\n"+profile.instructions()+"\n"+text).getBytes(StandardCharsets.UTF_8));
+    }
+    private byte[] fromStorage(String id,Path file)throws IOException {
+        if(s3!=null&&System.currentTimeMillis()>=storageRetryAfter)try{
+            byte[] audio=s3.get(cacheKey(id),MAX_BYTES);
+            if(wav(audio)){cacheLocal(file,audio);return audio;}
+        }catch(com.mediassistrover.backend.exception.ResourceNotFoundException ignored){}
+        catch(com.mediassistrover.backend.exception.StorageUnavailableException unavailable){cacheUnavailable();}
+        return null;
+    }
+
+    /** Called only on the bounded arrival worker. Share the foreground cache key
+     * and in-flight marker, but never occupy a foreground synthesis slot or hold
+     * the TTS monitor during speculative network I/O. A failed hint is forgotten
+     * before a real Pi request can consume it as a failed synthesis. */
+    String prewarm(String text,String language,int speedWpm) {
+        String error=invalid(text,language,speedWpm);
+        if(error!=null)return error;
+        var profile=profile();
+        double speed=renderSpeed(profile,speedWpm);
+        String id=audioId(profile,text,language,speed);
+        Path file=directory.resolve(id+".wav");
+        if(Files.isRegularFile(file))return "CACHED";
+        var task=new FutureTask<byte[]>(()->{
+            try {
+                byte[] audio=fromStorage(id,file);
+                return audio!=null?audio:generate(text,language,file,speed,profile);
+            } finally {
+                synchronized(this){pending.remove(id);}
+            }
+        });
+        synchronized(this){
+            if(pending.containsKey(id)||Files.isRegularFile(file))return "SHARED";
+            if(pending.size()>=128||!executor.getQueue().isEmpty())return "TTS_BUSY";
+            pending.put(id,new Work(task,System.currentTimeMillis()));
+        }
+        task.run();
+        try {task.get();return "READY";}
+        catch(InterruptedException e){Thread.currentThread().interrupt();return "INTERRUPTED";}
+        catch(ExecutionException e){return safeCode(e);}
     }
     private byte[] generate(String text,String language,Path file,double renderSpeed,SpeechSettingsService.Profile profile) throws Exception {
         var body=json.createObjectNode().put("model",model).put("voice",profile.voice()).put("input",text)

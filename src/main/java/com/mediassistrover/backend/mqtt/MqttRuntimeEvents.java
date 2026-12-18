@@ -141,6 +141,8 @@ public class MqttRuntimeEvents {
                 }
             }
             case "STEP_STARTED" -> {
+                if ("ACCEPT_AND_START".equals(command.getPayloadJson().path("startMode").asText()))
+                    throw new BusinessRuleException("Combined command cannot request STEP_STARTED separately");
                 if(step.getInterruptionReason()!=null || job.getCancelRequestedAt()!=null && !step.isMappingCleanup())throw new BusinessRuleException("STEP_STARTED after cancellation intent");
                 if ((job.getStatus()!=JobStatus.RUNNING && !(job.getStatus()==JobStatus.CANCELLED && step.isMappingCleanup())) || step.getStatus()!=JobStepStatus.PENDING || !"ACKNOWLEDGED".equals(command.getState())) throw new BusinessRuleException("STEP_STARTED requires accepted command and PENDING selected step");
                 if (!step.getStepTypeSnapshot().equals(p.path("stepType").asText()) || !command.getPayloadJson().path("step").path("params").equals(p.path("resolvedInputs")))
@@ -159,6 +161,11 @@ public class MqttRuntimeEvents {
                 .producerType(JobEventProducerType.ROBOT).producerSessionId(e.producerSessionId()).sequenceNo(e.sequenceNo()).eventType(e.messageType())
                 .correlationKey(e.correlationId().toString()).attemptNo(1).previousStatus(previous).newStatus(step.getStatus().name()).statusScope("JOB_STEP")
                 .eventDataJson(p.deepCopy()).occurredAt(e.time()).receivedAt(now).persistedAt(now).build());
+        // Includes both the negotiated combined ACK and legacy STEP_STARTED.
+        // Only a committed first start can enqueue a cache hint, never a replay.
+        if ("PENDING".equals(previous) && step.getStatus()==JobStepStatus.RUNNING
+                && "MOVE".equals(step.getStepTypeSnapshot()) && !p.path("replayed").asBoolean())
+            updates.publishEvent(new com.mediassistrover.backend.speech.ArrivalSpeechPrewarmer.MoveStarted(step.getJobStepId()));
         updates.publishEvent(new com.mediassistrover.backend.service.RuntimeChanged(job.getJobId()));
     }
     private static boolean acceptedExecuteAck(MqttWire.Envelope envelope) {
@@ -177,17 +184,22 @@ public class MqttRuntimeEvents {
         // A rejection or historical journal replay does not request new physical
         // execution and keeps its existing stop/reconciliation path.
         if(!frozen||!accepted||replayed)return false;
+        JsonNode frozenStep=command.getPayloadJson().path("step");
+        String type=step.getStepTypeSnapshot();
+        boolean move="MOVE".equals(type) && command.getPayloadJson().path("navigationContext").isObject();
+        boolean speak="INTERACT".equals(type) && "SPEAK".equals(frozenStep.path("params").path("action").asText())
+                && !command.getPayloadJson().has("navigationContext");
         if(!start||!payload.path("start").isObject()||!"START_REQUESTED".equals(payload.path("status").asText())
-                ||!"EXECUTE_STEP".equals(command.getCommandType())||!"MOVE".equals(step.getStepTypeSnapshot())
-                ||!command.getPayloadJson().path("navigationContext").isObject())
-            throw new BusinessRuleException("Combined MOVE start metadata is required");
+                ||!"EXECUTE_STEP".equals(command.getCommandType())||!type.equals(frozenStep.path("stepType").asText())
+                ||!(move||speak))
+            throw new BusinessRuleException("Combined start requires a negotiated MOVE or INTERACT/SPEAK");
         if(job.getStatus()!=JobStatus.RUNNING||step.getStatus()!=JobStepStatus.PENDING
                 ||job.getCancelRequestedAt()!=null||step.getInterruptionReason()!=null
                 ||!Set.of("PENDING","PUBLISHING","PUBLISHED","ACKNOWLEDGED").contains(command.getState()))
-            throw new BusinessRuleException("Combined start requires an uncancelled PENDING selected MOVE");
+            throw new BusinessRuleException("Combined start requires an uncancelled PENDING selected step");
         JsonNode requested=payload.path("start");
-        if(requested.path("attemptNo").asInt(-1)!=1||!"MOVE".equals(requested.path("stepType").asText())
-                ||!command.getPayloadJson().path("step").path("params").equals(requested.path("resolvedInputs")))
+        if(requested.path("attemptNo").asInt(-1)!=1||!type.equals(requested.path("stepType").asText())
+                ||!frozenStep.path("params").equals(requested.path("resolvedInputs")))
             throw new BusinessRuleException("Combined start differs from frozen command params");
         return true;
     }

@@ -9,6 +9,10 @@ import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.security.DevicePrincipal;
 import com.mediassistrover.backend.service.*;
 import com.mediassistrover.backend.entity.DetectionEvent;
+import com.mediassistrover.backend.entity.Job;
+import com.mediassistrover.backend.entity.Robot;
+import com.mediassistrover.backend.entity.Zone;
+import org.springframework.context.ApplicationEventPublisher;
 import com.mediassistrover.backend.validation.DeviceResourceScopePolicy;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -45,6 +49,8 @@ public class RestrictedZoneEventService {
     private final RobotCommandOutboxRepository commands;
     private final MqttWire wire;
     private final Clock clock;
+    private final ApplicationEventPublisher notices;
+    private final AlertRepository inbox;
 
     @Transactional(readOnly=true)
     public JsonNode profile(UUID zoneId,DevicePrincipal device) {
@@ -63,15 +69,43 @@ public class RestrictedZoneEventService {
         return frozen.deepCopy();
     }
 
-    @Transactional(isolation=Isolation.READ_COMMITTED)
-    public Result record(Request request,DevicePrincipal device) {
-        var authenticated=scope.requireCurrentDevice(device);
+    private Job patrol(Request request, DevicePrincipal device, boolean lock) {
         if((request.jobId()==null)!=(request.jobStepId()==null))
             throw new BusinessRuleException("jobId and jobStepId must both be supplied or both omitted");
-        var job=request.jobId()==null?null:jobs.lockById(request.jobId())
+        var job=request.jobId()==null?null:(lock ? jobs.lockById(request.jobId()) : jobs.findById(request.jobId()))
                 .orElseThrow(()->new ResourceNotFoundException("Patrol job not found"));
         if(job!=null && (job.getRobot()==null || !device.robotId().equals(job.getRobot().getRobotId())))
             throw new org.springframework.security.access.AccessDeniedException("Patrol is outside this Device scope");
+        return job;
+    }
+
+    /** A first valid exposure is informational only. Never acquire mission write locks here. */
+    @Transactional(readOnly=true, isolation=Isolation.READ_COMMITTED)
+    public boolean observe(Request request, DevicePrincipal device) {
+        var robot=scope.requireCurrentDevice(device);
+        var job=patrol(request,device,false);
+        var now=clock.instant();
+        if(!request.detectedAt().isAfter(now.minusSeconds(5)))
+            throw new BusinessRuleException("Restricted preview expired");
+        var zone=verify(request,robot,job,now,false);
+        if(inbox.findActiveRestrictedByRobotId(robot.getRobotId()).stream().anyMatch(a ->
+                a.getZone()!=null && request.zoneId().equals(a.getZone().getZoneId())))return false;
+        notices.publishEvent(new RestrictedObservations.Hint(request.eventId(),robot.getRobotId(),
+                zone.getMap().getMapId(),zone.getZoneId(),zone.getZoneName(),request.trackId(),
+                "SUSPECTED",request.detectedAt(),request.detectedAt().isAfter(now)
+                        ? now.plusSeconds(5) : request.detectedAt().plusSeconds(5)));
+        return true;
+    }
+
+    @Transactional(readOnly=true)
+    public void clearObservation(UUID id, DevicePrincipal device) {
+        notices.publishEvent(new RestrictedObservations.Cleared(scope.requireCurrentDevice(device).getRobotId(),id));
+    }
+
+    @Transactional(isolation=Isolation.READ_COMMITTED)
+    public Result record(Request request,DevicePrincipal device) {
+        var authenticated=scope.requireCurrentDevice(device);
+        var job=patrol(request,device,true);
         var robot=robots.findByIdForUpdate(authenticated.getRobotId()).orElseThrow();
         var payload=wire.object().put("event_id",request.eventId().toString()).put("zone_id",request.zoneId().toString())
                 .put("track_id",request.trackId()).put("detected_at",request.detectedAt().toString())
@@ -82,6 +116,23 @@ public class RestrictedZoneEventService {
         if(replay.isPresent())return new Result(UUID.fromString(replay.get().path("detection_event_id").asText()),
                 UUID.fromString(replay.get().path("alert_id").asText()),true);
         Instant now=clock.instant();
+        var zone=verify(request,robot,job,now,true);
+        var map=zone.getMap();
+        var step=job==null?null:job.getSelectedJobStep();
+        var person=request.personLocation();
+        if(detections.existsById(request.eventId()))throw new ConflictException("Detection event ID already exists");
+        var data=payload.deepCopy().put("source","SHARED_POSE_RGBD").put("map_id",map.getMapId().toString());
+        var detection=detections.saveAndFlush(DetectionEvent.builder().detectionEventId(request.eventId()).robot(robot)
+                .map(map).zone(zone).eventType(DetectionEventType.RESTRICTED_INTRUSION).locationBasis(DetectionLocationBasis.OBJECT)
+                .xM(person.xM()).yM(person.yM()).confidenceScore(request.confidence().setScale(4,RoundingMode.HALF_UP))
+                .modelVersion(request.algorithm()).eventPayloadJson(data).detectedAt(request.detectedAt()).receivedAt(now).build());
+        var alert=alerts.recordTracked(detection,step);
+        receipts.recordRestrictedZone(request.eventId(),robot,payload,wire.object()
+                .put("detection_event_id",detection.getDetectionEventId().toString()).put("alert_id",alert.getAlertId().toString()));
+        return new Result(detection.getDetectionEventId(),alert.getAlertId(),false);
+    }
+
+    private Zone verify(Request request, Robot robot, Job job, Instant now, boolean lock) {
         var step=job==null?null:job.getSelectedJobStep();
         if(job!=null && (!JobOccupancyPolicy.patrol(job) || job.getStatus()!=JobStatus.RUNNING || job.getCancelRequestedAt()!=null
                 || step==null || !request.jobStepId().equals(step.getJobStepId())
@@ -96,7 +147,8 @@ public class RestrictedZoneEventService {
                 || !hasCapability(link.getHelloJson().path("capabilities"),"continuous-restricted-v1"))
             throw new BusinessRuleException("Restricted observation requires a live opted-in Pi");
         var map=job==null?robot.getCurrentMap():job.getMap();
-        var zone=zones.lockById(request.zoneId()).orElseThrow(()->new ResourceNotFoundException("Zone not found"));
+        var zone=(lock ? zones.lockById(request.zoneId()) : zones.findById(request.zoneId()))
+                .orElseThrow(()->new ResourceNotFoundException("Zone not found"));
         if(map==null || robot.getCurrentMap()==null || !map.getMapId().equals(robot.getCurrentMap().getMapId())
                 || !zone.isActive() || zone.getZoneType()!=ZoneType.KEEP_OUT || !map.getMapId().equals(zone.getMap().getMapId()))
             throw new BusinessRuleException("Restricted zone must be active in the robot's current map");
@@ -111,16 +163,7 @@ public class RestrictedZoneEventService {
         if(person==null || person.floorHeightM()==null || person.floorHeightM().abs().compareTo(new BigDecimal("0.30"))>0
                 || !inside(zone.getPolygonJson(),person.xM().doubleValue(),person.yM().doubleValue()))
             throw new BusinessRuleException("Restricted person requires verified ground position inside the zone");
-        if(detections.existsById(request.eventId()))throw new ConflictException("Detection event ID already exists");
-        var data=payload.deepCopy().put("source","SHARED_POSE_RGBD").put("map_id",map.getMapId().toString());
-        var detection=detections.saveAndFlush(DetectionEvent.builder().detectionEventId(request.eventId()).robot(robot)
-                .map(map).zone(zone).eventType(DetectionEventType.RESTRICTED_INTRUSION).locationBasis(DetectionLocationBasis.OBJECT)
-                .xM(person.xM()).yM(person.yM()).confidenceScore(request.confidence().setScale(4,RoundingMode.HALF_UP))
-                .modelVersion(request.algorithm()).eventPayloadJson(data).detectedAt(request.detectedAt()).receivedAt(now).build());
-        var alert=alerts.recordTracked(detection,step);
-        receipts.recordRestrictedZone(request.eventId(),robot,payload,wire.object()
-                .put("detection_event_id",detection.getDetectionEventId().toString()).put("alert_id",alert.getAlertId().toString()));
-        return new Result(detection.getDetectionEventId(),alert.getAlertId(),false);
+        return zone;
     }
     private static boolean hasCapability(JsonNode values,String value) {
         for(var entry:values)if(value.equals(entry.asText()))return true;
