@@ -187,6 +187,12 @@ test('live positions reuse a verified map and track the latest point independent
   v.send({map_quality:'ESTIMATED',zone_status:'INSIDE'});
   assert.match(v.el('liveDetails').textContent,/Vị trí ước tính.*Chưa xác minh vùng cấm/);
   assert.deepEqual(v.markers,[['diamond','#7c3aed']]);
+  v.send({map_quality:'ESTIMATED',map_reason:'JOINT',zone_status:'VERIFYING'});
+  assert.match(v.el('liveDetails').textContent,/Nghi vào vùng cấm · theo thân/);
+  v.send({map_quality:'ESTIMATED',map_reason:'BOX',zone_status:'VERIFYING'});
+  assert.match(v.el('liveDetails').textContent,/Nghi vào vùng cấm · theo khung/);
+  v.send({map_quality:'ESTIMATED',map_id:null,map_reason:'BOX',zone_status:'VERIFYING'});
+  assert.doesNotMatch(v.el('liveDetails').textContent,/Nghi vào vùng cấm/);
   v.send({map_quality:'UNAVAILABLE',map_reason:'NO_POSE'});
   assert.equal(v.el('liveMap').hidden,true);
   assert.match(v.el('liveDetails').textContent,/Chờ vị trí robot/);

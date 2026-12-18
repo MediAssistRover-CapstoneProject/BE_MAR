@@ -47,7 +47,7 @@ class StaffNoticeStreamTest {
                 stream.subscribe(actor,true);
                 stream.subscribe(actor,false);
                 var hint=new RestrictedObservations.Hint(UUID.randomUUID(),robot,map,zone,"area",5,
-                        "SUSPECTED",now,now.plusSeconds(5));
+                        "SUSPECTED",now,now.plusSeconds(5),"KEN_BODY");
                 tx.executeWithoutResult(status->ctx.publishEvent(hint));
                 verify(scope,timeout(2000)).restrictedAlertMapIds(staff,now);
                 var event=new RestrictedObservations.Confirmed(robot,map,zone,UUID.randomUUID(),staff,now);

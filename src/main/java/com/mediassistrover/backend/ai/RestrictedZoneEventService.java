@@ -14,6 +14,7 @@ import com.mediassistrover.backend.entity.Robot;
 import com.mediassistrover.backend.entity.Zone;
 import org.springframework.context.ApplicationEventPublisher;
 import com.mediassistrover.backend.validation.DeviceResourceScopePolicy;
+import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import lombok.RequiredArgsConstructor;
@@ -27,11 +28,25 @@ import java.util.*;
 @Service @RequiredArgsConstructor
 public class RestrictedZoneEventService {
     /** Patrol sends both identifiers. Independent monitoring omits both and never borrows another job's step. */
+    @Schema(name="RestrictedZoneObservationRequest")
     public record Request(@NotNull UUID eventId,UUID jobId,UUID jobStepId,
                           @NotNull Instant detectedAt,@NotBlank @Size(max=100) String algorithm,
                           @NotNull @DecimalMin("0.5") @DecimalMax("1") BigDecimal confidence,
                           @NotNull UUID zoneId,@NotNull @PositiveOrZero Long trackId,
-                          @NotNull @Valid PatientLocation personLocation) { }
+                          @NotNull @Valid PatientLocation personLocation,
+                          @Schema(description="KEN_BODY and KEN_BOX can only be sent to restricted-zone-observations",
+                                  allowableValues={"FEET","KEN_BODY","KEN_BOX"},defaultValue="FEET")
+                          @Pattern(regexp="FEET|KEN_BODY|KEN_BOX") String locationSource) {
+        // Older Pi releases only sent paired feet.
+        public Request {
+            if(locationSource==null) locationSource="FEET";
+        }
+        public Request(UUID eventId,UUID jobId,UUID jobStepId,Instant detectedAt,String algorithm,
+                       BigDecimal confidence,UUID zoneId,Long trackId,PatientLocation personLocation) {
+            this(eventId,jobId,jobStepId,detectedAt,algorithm,confidence,zoneId,trackId,personLocation,null);
+        }
+    }
+    @Schema(name="RestrictedZoneEventResult")
     public record Result(UUID detectionEventId,UUID alertId,boolean duplicate) { }
     private final DeviceResourceScopePolicy scope;
     private final JobRepository jobs;
@@ -93,7 +108,7 @@ public class RestrictedZoneEventService {
         notices.publishEvent(new RestrictedObservations.Hint(request.eventId(),robot.getRobotId(),
                 zone.getMap().getMapId(),zone.getZoneId(),zone.getZoneName(),request.trackId(),
                 "SUSPECTED",request.detectedAt(),request.detectedAt().isAfter(now)
-                        ? now.plusSeconds(5) : request.detectedAt().plusSeconds(5)));
+                        ? now.plusSeconds(5) : request.detectedAt().plusSeconds(5),request.locationSource()));
         return true;
     }
 
@@ -105,6 +120,8 @@ public class RestrictedZoneEventService {
     @Transactional(isolation=Isolation.READ_COMMITTED)
     public Result record(Request request,DevicePrincipal device) {
         var authenticated=scope.requireCurrentDevice(device);
+        if(!"FEET".equals(request.locationSource()))
+            throw new BusinessRuleException("Estimated positions are restricted to observations");
         var job=patrol(request,device,true);
         var robot=robots.findByIdForUpdate(authenticated.getRobotId()).orElseThrow();
         var payload=wire.object().put("event_id",request.eventId().toString()).put("zone_id",request.zoneId().toString())
@@ -162,8 +179,32 @@ public class RestrictedZoneEventService {
                 locationEvidence.viewpoint(session,request.detectedAt()));
         if(person==null || person.floorHeightM()==null || person.floorHeightM().abs().compareTo(new BigDecimal("0.30"))>0
                 || !inside(zone.getPolygonJson(),person.xM().doubleValue(),person.yM().doubleValue()))
-            throw new BusinessRuleException("Restricted person requires verified ground position inside the zone");
+            throw new BusinessRuleException("Restricted observation requires a valid position inside the zone");
+        if(!"FEET".equals(request.locationSource())) {
+            boolean body="KEN_BODY".equals(request.locationSource());
+            if((!body && !"KEN_BOX".equals(request.locationSource()))
+                    || !RobotFallEventService.kenModel(request.algorithm())
+                    || request.confidence().compareTo(BigDecimal.valueOf(body ? .75 : .80))<0
+                    || person.rangeM().compareTo(BigDecimal.valueOf(4))>0
+                    || person.floorHeightM().compareTo(BigDecimal.valueOf(-.08))<0
+                    || !clearOfBoundary(zone.getPolygonJson(),person.xM().doubleValue(),
+                                        person.yM().doubleValue(),body ? .05 : .07))
+                throw new BusinessRuleException("Ken estimate lacks sufficient depth quality or zone clearance");
+        }
         return zone;
+    }
+    // Recheck the Pi's metric margin against every edge, including concave corners.
+    private static boolean clearOfBoundary(JsonNode polygon,double x,double y,double margin) {
+        var points=polygon.isObject()?polygon.path("points"):polygon;
+        for(int i=0,j=points.size()-1;i<points.size();j=i++) {
+            var a=points.get(j);var b=points.get(i);
+            double ax=a.get(0).asDouble(),ay=a.get(1).asDouble();
+            double dx=b.get(0).asDouble()-ax,dy=b.get(1).asDouble()-ay;
+            double lengthSquared=dx*dx+dy*dy;
+            double t=lengthSquared==0 ? 0 : Math.clamp(((x-ax)*dx+(y-ay)*dy)/lengthSquared,0.,1.);
+            if(!(Math.hypot(x-ax-t*dx,y-ay-t*dy)+1e-9>=margin))return false;
+        }
+        return true;
     }
     private static boolean hasCapability(JsonNode values,String value) {
         for(var entry:values)if(value.equals(entry.asText()))return true;

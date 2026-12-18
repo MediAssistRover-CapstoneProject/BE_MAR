@@ -80,11 +80,54 @@ class RestrictedZoneEventServiceTest {
         return new RestrictedZoneEventService.Request(event, job, step, now, "ken", valueOf(.9), zone.getZoneId(),3L,point);
     }
 
+    private RestrictedZoneEventService.Request estimated(String source, double x, double confidence) {
+        var point=new PatrolFallEventService.PatientLocation(valueOf(x),ONE,valueOf(1.05),now,session.getSessionId(),
+                map.getMapId(),map.getAssetHash(),2L,ONE,valueOf(.16));
+        return new RestrictedZoneEventService.Request(event,null,null,now,"yolov8n-pose-ken-fall-v2",
+                valueOf(confidence),zone.getZoneId(),3L,point,source);
+    }
+
+    @Test void kenHintsUseMeasuredHeightAndNeverWriteIncidents() {
+        for(var source:List.of("KEN_BODY","KEN_BOX")) {
+            var input=estimated(source,source.equals("KEN_BODY") ? .05 : .07,.91);
+            assertTrue(service.observe(input,device));
+            assertThrows(BusinessRuleException.class,()->service.record(input,device));
+        }
+        var hints=ArgumentCaptor.forClass(com.mediassistrover.backend.service.RestrictedObservations.Hint.class);
+        verify(notices,times(2)).publishEvent(hints.capture());
+        assertEquals(List.of("KEN_BODY","KEN_BOX"),hints.getAllValues().stream().map(h->h.locationSource()).toList());
+        assertTrue(hints.getAllValues().stream().allMatch(h->"SUSPECTED".equals(h.status())));
+        verifyNoInteractions(receipts,alerts,detections,jobs);
+    }
+
+    @Test void observationWireFormatSupportsOldPiAndExposesItsOwnSchema() throws Exception {
+        var mapper=new ObjectMapper().findAndRegisterModules();
+        var type=RestrictedZoneEventService.Request.class;
+        ObjectNode input=mapper.valueToTree(estimated("KEN_BODY",1,.91));
+        assertTrue(service.observe(mapper.treeToValue(input,type),device));
+        input.remove("locationSource");
+        assertEquals("FEET",mapper.treeToValue(input,type).locationSource());
+        var schema=io.swagger.v3.core.converter.ModelConverters.getInstance().read(type)
+                .get("RestrictedZoneObservationRequest");
+        assertNotNull(schema);
+        assertTrue(schema.getProperties().keySet().containsAll(List.of("zoneId","locationSource","personLocation")));
+    }
+
+    @Test void noEstimatesFromNearEdgeWeakOrStaleMeasurements() {
+        for(var input:List.of(estimated("KEN_BODY",.049,.91),estimated("KEN_BOX",.069,.91),
+                estimated("KEN_BODY",1,.74),estimated("KEN_BOX",1,.79),estimated("UNKNOWN",1,.95)))
+            assertThrows(BusinessRuleException.class,()->service.observe(input,device));
+        session.setInitializationRevision(3);
+        assertThrows(BusinessRuleException.class,()->service.observe(estimated("KEN_BODY",1,.91),device));
+        verifyNoInteractions(receipts,alerts,detections,notices);
+    }
+
     @Test void previewUsesSameGeometryButCannotCreateAnAlertOrHoldPatrol() {
         assertTrue(service.observe(request(null,null),device));
         var eventCaptor=ArgumentCaptor.forClass(com.mediassistrover.backend.service.RestrictedObservations.Hint.class);
         verify(notices).publishEvent(eventCaptor.capture());
         assertEquals(event,eventCaptor.getValue().observationId());
+        assertEquals("FEET",eventCaptor.getValue().locationSource());
         assertEquals(now.plusSeconds(5),eventCaptor.getValue().expiresAt());
         session.setInitializationRevision(3);
         assertThrows(BusinessRuleException.class,()->service.observe(request(null,null),device));

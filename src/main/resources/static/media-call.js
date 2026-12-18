@@ -92,6 +92,11 @@ function livePoint(d){
     &&typeof d.map_asset_hash==='string'&&/^[a-f0-9]{64}$/i.test(d.map_asset_hash);
 }
 function zoneLabel(d){
+  if(d.zone_status==='VERIFYING'&&d.map_quality==='ESTIMATED'){
+    if(!livePoint(d)||d.subject!=='DOLL'||!['JOINT','BOX'].includes(d.map_reason))
+      return zoneStates.get('UNAVAILABLE');
+    return d.map_reason==='BOX'?'Nghi vào vùng cấm · theo khung':'Nghi vào vùng cấm · theo thân';
+  }
   if(['INSIDE','OUTSIDE'].includes(d.zone_status)&&(!livePoint(d)||d.map_quality!=='VERIFIED'))
     return zoneStates.get('UNAVAILABLE');
   return zoneStates.get(d.zone_status);

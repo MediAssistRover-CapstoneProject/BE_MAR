@@ -18,7 +18,7 @@ class RestrictedObservationsTest {
     private final AccountPrincipal actor=mock(AccountPrincipal.class);
     private final UUID robot=UUID.randomUUID(),zone=UUID.randomUUID(),map=UUID.randomUUID(),staff=UUID.randomUUID();
     private final RestrictedObservations.Hint hint=new RestrictedObservations.Hint(UUID.randomUUID(),robot,map,zone,
-            "area",4,"SUSPECTED",now,now.plusSeconds(5));
+            "area",4,"SUSPECTED",now,now.plusSeconds(5),"FEET");
     RestrictedObservationsTest(){
         when(clock.instant()).thenReturn(now);
         when(actor.accountId()).thenReturn(staff);

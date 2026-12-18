@@ -14,8 +14,9 @@ import java.util.*;
 /** Short-lived preview for the current BE instance. Only confirmed alerts are durable. */
 @Service @RequiredArgsConstructor
 public class RestrictedObservations {
+    @io.swagger.v3.oas.annotations.media.Schema(name="RestrictedZoneObservationHint")
     public record Hint(UUID observationId,UUID robotId,UUID mapId,UUID zoneId,String zoneName,
-                       long trackId,String status,Instant observedAt,Instant expiresAt) {}
+                       long trackId,String status,Instant observedAt,Instant expiresAt,String locationSource) {}
     public record Cleared(UUID robotId,UUID observationId) {}
     public record Confirmed(UUID robotId,UUID mapId,UUID zoneId,UUID alertId,UUID responderId,Instant createdAt) {}
     public record Changed(boolean refreshInbox) {}
