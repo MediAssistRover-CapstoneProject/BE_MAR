@@ -68,10 +68,10 @@ public class FallObservationService {
 
     @Transactional
     public Result request(Request input,DevicePrincipal device) {
-        UUID robotId=deviceScope.requireCurrentDevice(device).getRobotId();
+        UUID robotId=deviceScope.requireUnexpiredDeviceId(device);
         // Preserve the orchestration lock order: Job -> Robot -> source row.
         Job job=jobs.lockById(input.jobId()).orElseThrow(()->new ResourceNotFoundException("Job not found"));
-        Robot robot=robots.findByIdForUpdate(robotId).orElseThrow();
+        Robot robot=deviceScope.requireCurrentDeviceForUpdate(device);
         requireOwner(job,robotId);
         var replay=observations.lock(input.observationId()).orElse(null);
         if(replay!=null){requireReplay(replay,input,robotId);refresh(replay,job);return result(replay);}
@@ -115,22 +115,32 @@ public class FallObservationService {
         return result(observation);
     }
 
-    @Transactional public Result get(UUID id,DevicePrincipal device) {
-        UUID robotId=deviceScope.requireCurrentDevice(device).getRobotId();
-        var initial=observations.findById(id).orElseThrow(()->new ResourceNotFoundException("Fall observation not found"));
+    private record LockedObservation(Job job, FallObservation observation) {}
+
+    private LockedObservation lockForDevice(UUID id,DevicePrincipal device) {
+        UUID robotId=deviceScope.requireUnexpiredDeviceId(device);
+        // Look up only scalar IDs. Concurrent MQTT heartbeats and the observation
+        // reconciler may change either version while we wait for the Job lock.
+        var initial=observations.findOwner(id).orElseThrow(()->new ResourceNotFoundException("Fall observation not found"));
         if(!initial.getRobotId().equals(robotId))throw new AccessDeniedException("Fall observation is outside Device scope");
         var job=jobs.lockById(initial.getJobId()).orElseThrow();
-        robots.findByIdForUpdate(robotId).orElseThrow();
-        var observation=observations.lock(id).orElseThrow();refresh(observation,job);return result(observation);
+        deviceScope.requireCurrentDeviceForUpdate(device);
+        var observation=observations.lock(id).orElseThrow();
+        if(!robotId.equals(observation.getRobotId()) || !job.getJobId().equals(observation.getJobId()))
+            throw new AccessDeniedException("Fall observation is outside Device scope");
+        refresh(observation,job);
+        return new LockedObservation(job,observation);
+    }
+
+    @Transactional public Result get(UUID id,DevicePrincipal device) {
+        return result(lockForDevice(id,device).observation());
     }
 
     @Transactional public Result complete(UUID id,Complete input,DevicePrincipal device) {
-        UUID robotId=deviceScope.requireCurrentDevice(device).getRobotId();
-        var initial=observations.findById(id).orElseThrow(()->new ResourceNotFoundException("Fall observation not found"));
-        if(!initial.getRobotId().equals(robotId))throw new AccessDeniedException("Fall observation is outside Device scope");
-        var job=jobs.lockById(initial.getJobId()).orElseThrow();
-        robots.findByIdForUpdate(robotId).orElseThrow();
-        var observation=observations.lock(id).orElseThrow();refresh(observation,job);
+        var locked=lockForDevice(id,device);
+        var job=locked.job();
+        var observation=locked.observation();
+        UUID robotId=observation.getRobotId();
         State target=State.valueOf(input.outcome().name());
         if(!FallObservation.ACTIVE.contains(observation.getState())) {
             if(observation.getState()==target && Objects.equals(observation.getIncidentId(),input.incidentId()))return result(observation);
@@ -185,7 +195,7 @@ public class FallObservationService {
             try {
                 var tx=new TransactionTemplate(transactions);tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
                 tx.executeWithoutResult(status->{
-                    var initial=observations.findById(id).orElse(null);if(initial==null)return;
+                    var initial=observations.findOwner(id).orElse(null);if(initial==null)return;
                     var job=jobs.lockById(initial.getJobId()).orElse(null);if(job==null)return;
                     if(robots.findByIdForUpdate(initial.getRobotId()).isEmpty())return;
                     var observation=observations.lock(id).orElseThrow();refresh(observation,job);

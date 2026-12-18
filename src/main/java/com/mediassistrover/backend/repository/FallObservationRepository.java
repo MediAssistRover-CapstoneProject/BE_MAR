@@ -9,6 +9,9 @@ import java.time.Instant;
 import java.util.*;
 
 public interface FallObservationRepository extends JpaRepository<FallObservation,UUID> {
+    interface Owner { UUID getRobotId(); UUID getJobId(); }
+    @Query("select o.robotId as robotId, o.jobId as jobId from FallObservation o where o.observationId=:id")
+    Optional<Owner> findOwner(@Param("id") UUID id);
     @Lock(LockModeType.PESSIMISTIC_WRITE) @Query("select o from FallObservation o where o.observationId=:id")
     Optional<FallObservation> lock(@Param("id") UUID id);
     Optional<FallObservation> findFirstByRobotIdOrderByCreatedAtDesc(UUID robotId);

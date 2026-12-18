@@ -35,10 +35,9 @@ public class MqttRuntimeEvents {
     private final com.mediassistrover.backend.service.DeliveryReleasePolicy deliveryRelease;
 
     public void apply(Job job,MqttWire.Envelope e) {
-        if (job==null || !job.isBeOrchestrated() || job.getSchemaVersion()!=3 || job.getRobot()==null || !job.getRobot().getRobotId().equals(e.robotId()))
+        if (job==null || !job.isBeOrchestrated() || job.getSchemaVersion()!=3 || job.getRobot()==null
+                || !job.getRobot().getRobotId().equals(e.robotId()) || e.correlationId()==null)
             throw new BusinessRuleException("MQTT event is outside orchestrated Job/Robot scope");
-        if(job.getStatus()==JobStatus.CANCELLED && job.getStopStatus()==null && !acceptedExecuteAck(e))
-            throw new BusinessRuleException("Job is already cancelled");
         UUID acknowledged="COMMAND_ACK".equals(e.messageType())?UUID.fromString(e.payload().path("commandId").asText()):e.correlationId();
         RobotCommandOutbox correlated=commands.lock(acknowledged).orElseThrow(()->new BusinessRuleException("No command for MQTT event"));
         boolean cancelAck="COMMAND_ACK".equals(e.messageType()) && "CANCEL_STEP".equals(correlated.getCommandType());
@@ -50,10 +49,29 @@ public class MqttRuntimeEvents {
             throw new BusinessRuleException("Backend-owned step cannot accept MQTT runtime events");
         if (!correlated.getJobId().equals(job.getJobId()) || !correlated.getRobotId().equals(e.robotId())
                 || !correlated.getCommandId().equals(e.correlationId()) || correlated.getSendAttempts()==0
-                || !nullCancel && (!job.getJobId().equals(e.jobId()) || !step.getJobStepId().equals(e.jobStepId()) || !e.operationKey().equals(step.getOperationKey())))
+                || !cancelAck && !"EXECUTE_STEP".equals(correlated.getCommandType())
+                || !step.getJobStepId().equals(correlated.getJobStepId()) || !step.getOperationKey().equals(correlated.getOperationKey())
+                || !nullCancel && (!job.getJobId().equals(e.jobId()) || !step.getJobStepId().equals(e.jobStepId()) || !step.getOperationKey().equals(e.operationKey())))
             throw new BusinessRuleException("MQTT operation scope mismatch / event does not match a published command");
         RobotCommandOutbox command=correlated;
-        if(cancelAck){command=commands.findByJobStepId(step.getJobStepId()).orElseThrow();command=commands.lock(command.getCommandId()).orElseThrow();}
+        if(cancelAck){
+            command=commands.findByJobStepId(step.getJobStepId()).orElseThrow();command=commands.lock(command.getCommandId()).orElseThrow();
+            if(!MqttJobSafety.sameOperation(command,correlated) || !"CANCEL_STEP".equals(e.payload().path("commandType").asText()))
+                throw new BusinessRuleException("Cancel acknowledgement is outside the published operation");
+        }
+        boolean move="MOVE".equals(step.getStepTypeSnapshot());
+        if(move && (cancelAck || "STEP_ERROR".equals(e.messageType()))) {
+            // The winning receipt can be followed by a stale rejection or the other stop receipt.
+            // ACK it without overwriting the evidence or recovering a new foreground job.
+            if("RESOLVED_BY_STAFF".equals(command.getState())
+                    || "COMPLETED".equals(command.getState()) && Boolean.TRUE.equals(command.getPhysicalStopConfirmed()))return;
+            if(nullCancel && e.payload().path("accepted").booleanValue())
+                throw new BusinessRuleException("MOVE stop requires job, step and operation identity");
+            if(!cancelAck && !MqttJobSafety.matchesStopRecheck(command,e.payload()))
+                throw new BusinessRuleException("MOVE stop recheck does not match its previous unconfirmed error");
+        }
+        if(job.getStatus()==JobStatus.CANCELLED && job.getStopStatus()==null && !acceptedExecuteAck(e))
+            throw new BusinessRuleException("Job is already cancelled");
         // A delayed acceptance receipt can be delivered after the matching stop
         // completed, with a different MQTT messageId. The inbox still commits
         // and ACKs it, but it must never request another start, overwrite the
@@ -76,6 +94,13 @@ public class MqttRuntimeEvents {
                 var p=e.payload();
                 if(p.has("stepType") && !step.getStepTypeSnapshot().equals(p.path("stepType").asText()))
                     throw new BusinessRuleException("Stop evidence StepType mismatch");
+                if(move && "STEP_ERROR".equals(e.messageType()) && "RECOVERY_REQUIRED".equals(p.path("status").asText())
+                        && job.stopOutstanding()) {
+                    // The worker waits for a durable ACK of the first uncertain report before sending proof.
+                    remember(command,e);
+                    safety.recovery(job,"Cancelled MOVE awaits physical stop evidence");
+                    return;
+                }
                 if(!Set.of("SUCCEEDED","FAILED","TIMED_OUT","CANCELLED").contains(p.path("status").asText()))
                     throw new BusinessRuleException("Stop evidence requires a terminal operation");
                 // Later duplicates cannot replace committed stop evidence or put a released robot back in recovery.
@@ -88,11 +113,14 @@ public class MqttRuntimeEvents {
                     step.setErrorCode(p.path("errorCode").asText(null));
                     control.retireSpeechCancellation(command);
                     wakeups.request(job);
-                } else if(p.path("physicalStopConfirmed").asBoolean()) {
+                } else if(p.path("physicalStopConfirmed").booleanValue()) {
                     command.setPhysicalStopConfirmed(true);command.setState("COMPLETED");remember(command,e);
                     step.setStatus(JobStepStatus.CANCELLED);step.setEndedAt(clock.instant());
                     control.completeStopped(job,step,command,"JOB_CANCEL");
-                } else safety.recovery(job,"Cancelled operation has no physical stop evidence");
+                } else {
+                    if(move && "STEP_ERROR".equals(e.messageType()))remember(command,e);
+                    safety.recovery(job,"Cancelled operation has no physical stop evidence");
+                }
             } else if(acceptedExecuteAck(e) || "STEP_STARTED".equals(e.messageType())) {
                 // Reject permission to start, but retain the outstanding cancellation for the Pi.
                 throw new BusinessRuleException("Execution forbidden after job cancellation");
@@ -153,8 +181,17 @@ public class MqttRuntimeEvents {
                 step.setStatus(JobStepStatus.RUNNING);step.setStartedAt(now);step.setAttemptNo(1);command.setState("STARTED");
             }
             case "STEP_RESULT" -> {if(!lateTerminal && selected)control.handle(job,step);remember(command,e);result(job,step,command,p,e.time());}
-            case "STEP_ERROR" -> {if(!lateTerminal && selected)control.handle(job,step);remember(command,e);error(job,step,command,p,p.path("status").asText());}
-            case "OPERATOR_RECONCILED" -> {command.setResultEnvelopeJson(wireNode(e));command.setState("RECOVERY_REQUIRED");safety.recovery(job,"Pi operator reconciliation requires BE staff review");}
+            case "STEP_ERROR" -> {
+                // Never enqueue a timeout cancellation while consuming the late MOVE proof.
+                if(!lateTerminal && selected && !(move && job.getStatus()==JobStatus.RECOVERY_REQUIRED))control.handle(job,step);
+                remember(command,e);
+                error(job,step,command,p,p.path("status").asText());
+            }
+            case "OPERATOR_RECONCILED" -> {
+                command.setResultEnvelopeJson(wireNode(e));command.setState("RECOVERY_REQUIRED");
+                safety.recovery(job,"Pi operator reconciliation requires BE staff review");
+                if(move && "MQTT_RECOVERY_REQUIRED".equals(job.getErrorCode()))job.setErrorCode("OPERATOR_REVIEW_REQUIRED");
+            }
             default -> throw new BusinessRuleException("Unsupported durable runtime event");
         }
         entityManager.persist(JobEvent.builder().jobEventId(e.messageId()).job(job).robot(job.getRobot()).jobTask(step.getJobTask()).jobStep(step)
@@ -229,8 +266,21 @@ public class MqttRuntimeEvents {
         finishInterrupted(job,step,command,p);
     }
     private void error(Job job,JobStep step,RobotCommandOutbox command,JsonNode p,String status) {
+        boolean recoveringMove=job.getStatus()==JobStatus.RECOVERY_REQUIRED && "MOVE".equals(step.getStepTypeSnapshot());
+        if(recoveringMove && Set.of("FAILED","TIMED_OUT","CANCELLED").contains(status)
+                && p.path("physicalStopConfirmed").booleanValue()) {
+            // A journal replay inside an EXECUTE_STEP ACK cannot replace the durable terminal event.
+            if(command.getResultEnvelopeJson()==null || !"STEP_ERROR".equals(command.getResultEnvelopeJson().path("messageType").asText())
+                    || !p.equals(command.getResultEnvelopeJson().path("payload")))return;
+            step.setErrorDetailsJson(p.deepCopy());
+            step.setErrorCode(p.path("errorCode").asText("MOVE_FAILED"));
+            logMoveStop(job,step,p);
+            command.setPhysicalStopConfirmed(true);
+            control.completeStopped(job,step,command,step.getInterruptionReason());
+            return;
+        }
         if (!Set.of(JobStepStatus.PENDING,JobStepStatus.RUNNING).contains(step.getStatus())) {
-            if(job.getStatus()==JobStatus.RECOVERY_REQUIRED && Set.of("FAILED","TIMED_OUT","CANCELLED").contains(status) && p.path("physicalStopConfirmed").asBoolean()) {
+            if(!recoveringMove && job.getStatus()==JobStatus.RECOVERY_REQUIRED && Set.of("FAILED","TIMED_OUT","CANCELLED").contains(status) && p.path("physicalStopConfirmed").asBoolean()) {
                 // The shared recovery guard verifies every command before closing a stopped Job.
                 command.setPhysicalStopConfirmed(true);command.setState("COMPLETED");
                 if(!mapping.open(job.getJobId()))safety.failSettledRecovery(job);
@@ -246,6 +296,7 @@ public class MqttRuntimeEvents {
         if (p.path("result").isObject()) step.setResultJson(p.path("result").deepCopy());
         command.setState(next==JobStepStatus.RECOVERY_REQUIRED?"RECOVERY_REQUIRED":"COMPLETED");
         command.setPhysicalStopConfirmed(p.path("physicalStopConfirmed").isBoolean()?p.path("physicalStopConfirmed").asBoolean():null);
+        if(next==JobStepStatus.RECOVERY_REQUIRED && "MOVE".equals(step.getStepTypeSnapshot()))command.setPhysicalStopConfirmed(false);
         if (next==JobStepStatus.RECOVERY_REQUIRED || physical(step) && !p.path("physicalStopConfirmed").asBoolean()) {
             command.setInterruptionReason("PHYSICAL_STOP_UNCONFIRMED");
             safety.recovery(job,"Pi error/restart lacks confirmed physical stop");
@@ -293,19 +344,24 @@ public class MqttRuntimeEvents {
     }
     private void cancelAck(Job job,JobStep step,RobotCommandOutbox execute,RobotCommandOutbox cancel,JsonNode p,MqttWire.Envelope e,boolean lateTerminal) {
         if(!"CANCEL_STEP".equals(p.path("commandType").asText()))throw new BusinessRuleException("Cancel COMMAND_ACK type mismatch");
-        if("RESOLVED_BY_STAFF".equals(cancel.getState()))return;
+        if(Set.of("RESOLVED_BY_STAFF","STOP_CONFIRMED").contains(cancel.getState()))return;
         remember(cancel,e);cancel.setAcknowledgedAt(Instant.now(clock));
         if(!p.path("accepted").asBoolean()) {
-            if("STOP_CONFIRMED".equals(cancel.getState()))return; // A late rejection cannot undo committed stop evidence.
             cancel.setState("REJECTED");safety.recovery(job,"Pi rejected cancellation");return;
         }
         String status=p.path("result").path("status").asText(p.path("status").asText());
-        boolean stopped=p.path("physicalStopConfirmed").asBoolean() || p.path("result").path("physicalStopConfirmed").asBoolean();
-        if(stopped && Set.of("CANCELLED","FAILED","TIMED_OUT","SUCCEEDED").contains(status)) {
+        if(MqttJobSafety.terminalCancelStop(p)) {
             cancel.setPhysicalStopConfirmed(true);cancel.setState("STOP_CONFIRMED");execute.setPhysicalStopConfirmed(true);
             if(job.getStatus()==JobStatus.CANCELLED && job.getStopStatus()!=null) {
                 step.setStatus(JobStepStatus.CANCELLED);step.setEndedAt(clock.instant());
                 control.completeStopped(job,step,execute,"JOB_CANCEL");return;
+            }
+            if(job.getStatus()==JobStatus.RECOVERY_REQUIRED && "MOVE".equals(step.getStepTypeSnapshot())) {
+                // An ACK proves standstill only. Do not replay a successful arrival or resume this workflow.
+                step.setErrorDetailsJson(p.deepCopy());
+                step.setErrorCode(step.getInterruptionReason()==null?"MOVE_FAILED":"BE_"+step.getInterruptionReason());
+                control.completeStopped(job,step,execute,step.getInterruptionReason());
+                return;
             }
             if(!Set.of(JobStepStatus.SUCCEEDED,JobStepStatus.FAILED,JobStepStatus.TIMED_OUT,JobStepStatus.CANCELLED,JobStepStatus.RECOVERY_REQUIRED).contains(step.getStatus())) {
                 if("SUCCEEDED".equals(status)) {
@@ -321,8 +377,7 @@ public class MqttRuntimeEvents {
                 step.setErrorCode("BE_"+step.getInterruptionReason());step.setErrorDetailsJson(p.deepCopy());
             }
             if(!lateTerminal)control.completeStopped(job,step,execute,step.getInterruptionReason());
-        } else if("STOP_CONFIRMED".equals(cancel.getState()))return;
-        else if(Set.of("CANCELLED","FAILED","TIMED_OUT","SUCCEEDED","RECOVERY_REQUIRED").contains(status)) {
+        } else if(Set.of("CANCELLED","FAILED","TIMED_OUT","SUCCEEDED","RECOVERY_REQUIRED").contains(status)) {
             cancel.setState("RECOVERY_REQUIRED");safety.recovery(job,"Cancel ACK has terminal state without confirmed stop");
         } else cancel.setState("ACKNOWLEDGED");
     }

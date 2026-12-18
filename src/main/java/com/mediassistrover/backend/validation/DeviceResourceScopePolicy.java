@@ -13,6 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.UUID;
 
 @Component
 @RequiredArgsConstructor
@@ -22,13 +23,31 @@ public class DeviceResourceScopePolicy {
     private final Clock clock;
 
     public Robot requireCurrentDevice(DevicePrincipal principal) {
-        if (principal == null || principal.expiresAt() == null
+        Robot robot = robotRepository.findById(requireUnexpiredDeviceId(principal))
+                .orElseThrow(() -> new AccessDeniedException("Robot is unavailable"));
+        return verifyDevice(robot, principal);
+    }
+
+    /** Routing only. The token must still be verified against the locked robot. */
+    public UUID requireUnexpiredDeviceId(DevicePrincipal principal) {
+        if (principal == null || principal.robotId() == null || principal.expiresAt() == null
                 || !principal.expiresAt().isAfter(Instant.now(clock))) {
             throw new AccessDeniedException("A current Device session is required");
         }
-        Robot robot = robotRepository.findById(principal.robotId())
+        return principal.robotId();
+    }
+
+    /** Called after the Job lock, without loading a stale managed Robot before the write lock. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public Robot requireCurrentDeviceForUpdate(DevicePrincipal principal) {
+        Robot robot = robotRepository.findByIdForUpdate(requireUnexpiredDeviceId(principal))
                 .orElseThrow(() -> new AccessDeniedException("Robot is unavailable"));
-        if (!robot.getRobotCode().equals(principal.robotCode())
+        requireUnexpiredDeviceId(principal); // The lock may have waited past token expiry.
+        return verifyDevice(robot, principal);
+    }
+
+    private Robot verifyDevice(Robot robot, DevicePrincipal principal) {
+        if (!principal.robotId().equals(robot.getRobotId()) || !robot.getRobotCode().equals(principal.robotCode())
                 || robot.getDeviceSecretHash() == null
                 || robot.getDeviceTokenVersion() != principal.tokenVersion()) {
             throw new AccessDeniedException("Device session is no longer valid");

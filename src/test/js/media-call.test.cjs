@@ -10,17 +10,20 @@ const incident={incidentId:'a',robotId:'r',mapId:'m',status:'OPEN',rowVersion:1,
 const located={...incident,xM:0,yM:-1.2,rowVersion:2};
 function viewer(){
   const elements={},intervals={},calls=[],labels=[],markers=[],strokes=[];
-  let closed=0,now=1000;
-  const ctx={clearRect(){},drawImage(){markers.length=0;strokes.length=0;},beginPath(){this.shape='path'},
+  const timers=new Map();
+  let closed=0,now=1000,timerId=0,boxes=0;
+  const ctx={clearRect(){boxes=0;},drawImage(){markers.length=0;strokes.length=0;},beginPath(){this.shape='path'},
     arc(){this.shape='circle'},closePath(){this.shape='diamond'},fill(){markers.push([this.shape,this.fillStyle])},
     moveTo(){},lineTo(){},stroke(){strokes.push(this.strokeStyle)},
-    save(){},restore(){},setTransform(){},strokeRect(){},fillRect(){},measureText(s){return {width:s.length*7}},
+    save(){},restore(){},setTransform(){},strokeRect(){boxes++;},fillRect(){},measureText(s){return {width:s.length*7}},
     fillText(text){labels.push(text)}};
   const el=id=>elements[id]??={value:'',checked:true,clientWidth:640,clientHeight:480,videoWidth:640,videoHeight:480,
     addEventListener(){},setAttribute(k,v){this[k]=v;},removeAttribute(k){delete this[k]},getContext:()=>ctx};
   const env={
     RobotDataCatalog:{create:()=>({})},location:{search:''},URLSearchParams,AbortSignal,TextDecoder,
     performance:{now:()=>now},ResizeObserver:class{observe(){}},setInterval:(fn,ms)=>intervals[ms]=fn,
+    setTimeout(fn,ms){timers.set(++timerId,{fn,at:now+ms});return timerId;},
+    clearTimeout(id){timers.delete(id);},
     document:{getElementById:el,addEventListener(){}},
     window:{addEventListener(){},SavedMapNavigation:{geometry:()=>({}),mapToPixel:(_,x,y)=>({u:x,v:y})}},
     createImageBitmap:async()=>({width:199,height:207,close(){closed++}}),
@@ -41,11 +44,15 @@ function viewer(){
   // Export only inside the isolated test VM. The shipped script exposes no test hooks.
   vm.runInNewContext(source.replace(/\}\)\(\);\s*$/, `
     accessToken='offline';room={};lastFrame=performance.now();
-    window.api={selectFall,drawResponseRoute,syncFallReview,clearReview,receiveOverlay,drawOverlay};
+    window.api={selectFall,drawResponseRoute,syncFallReview,clearReview,receiveOverlay,drawOverlay,resetOverlaySource};
     window.api.listAs=staff=>{room=null;staffSignedIn=staff;return refresh()};
     window.api.setStaff=staff=>{staffSignedIn=staff};
   })();`),env);
-  return {...env.window.api,el,labels,markers,strokes,intervals,calls,env,closed:()=>closed,advance:t=>{now+=t}};
+  return {...env.window.api,el,labels,markers,strokes,intervals,calls,env,closed:()=>closed,boxes:()=>boxes,
+    advance(t){
+      now+=t;
+      for(const [id,timer] of [...timers])if(timer.at<=now&&timers.delete(id))timer.fn();
+    }};
 }
 
 test('admin can open an authenticated photo arriving after the map, without unlocking confirmation',async()=>{
@@ -168,12 +175,63 @@ function liveViewer(){
     range_quality:'MEASURED',depth_m:1.28,map_quality:'VERIFIED',map_id,map_asset_hash,
     map_x_m:0,map_y_m:-4.33,zone_status:'INSIDE'};
   let seq=0;
-  return {...v,send:(fields={},status='OK')=>{
+  return {...v,send:(fields={},status='OK',timing={})=>{
     const payload=Buffer.from(JSON.stringify({v:1,media_session_id:'s',seq:++seq,width:640,height:480,
-      status,detections:fields?[{...detection,...fields}]:[]}));
+      status,detections:fields?[{...detection,...fields}]:[],...timing}));
     v.receiveOverlay(payload,{identity:'robot-r'},'mar.ai.overlay.v1',session);
   }};
 }
+
+test('a missing next result clears the camera and live position within 1s without polling',()=>{
+  const v=liveViewer();
+  v.send({map_quality:'UNAVAILABLE'});
+  v.advance(999);
+  assert.equal(v.boxes(),1);
+  assert.equal(v.el('livePositions').hidden,false);
+  v.advance(1);
+  assert.equal(v.boxes(),0);
+  assert.equal(v.el('livePositions').hidden,true);
+  assert.equal(v.calls.length,0);
+});
+
+test('frame age spent on Pi reduces time left to draw without comparing viewer and Pi clocks',()=>{
+  const v=liveViewer();
+  const send=(frame_age_ms,second)=>v.send({map_quality:'UNAVAILABLE'},'OK',
+    {captured_at:'2001-01-01T12:00:0'+second+'Z',frame_age_ms});
+  send(1200,1);
+  v.advance(299);assert.equal(v.boxes(),1);
+  v.advance(1);assert.equal(v.boxes(),0);
+  for(const age of [1500,2000,-1,0.5,'3',null]){
+    send(age,2);assert.equal(v.boxes(),0);
+  }
+  send(100,3);
+  v.advance(1000);assert.equal(v.boxes(),0);
+  assert.equal(v.calls.length,0);
+});
+
+test('depth corrections cannot renew, revive or reorder boxes, while a new stream can restart',()=>{
+  const v=liveViewer(),fields={map_quality:'UNAVAILABLE'};
+  const first={captured_at:'2026-12-18T10:01:00.000Z'},second={captured_at:'2026-12-18T10:01:00.125Z'};
+  v.send(fields,'OK',first);
+  v.advance(800);
+  v.send({...fields,depth_m:.88},'OK',first);
+  assert.match(v.el('liveDetails').textContent,/0,88 m/);
+  v.advance(200);assert.equal(v.boxes(),0);
+  v.send(fields,'OK',first);assert.equal(v.boxes(),0);
+  v.send(fields,'OK',second);assert.equal(v.boxes(),1);
+  v.send(null,'OK',second);assert.equal(v.boxes(),0);
+  assert.equal(v.el('livePositions').hidden,true);
+  for(const stamp of [first,second,{captured_at:'invalid'}]){
+    v.send(fields,'OK',stamp);assert.equal(v.boxes(),0);
+  }
+  v.resetOverlaySource();
+  v.send(fields,'OK',{...first,seq:1});assert.equal(v.boxes(),1);
+  v.advance(600);
+  v.send(fields,'OK',{...second,seq:2});
+  v.advance(400);assert.equal(v.boxes(),1);
+  v.send(null,'PAUSED',{seq:3});assert.equal(v.boxes(),0);
+  assert.equal(v.calls.length,0);
+});
 
 test('live positions reuse a verified map and track the latest point independently of SOS',async()=>{
   const v=liveViewer();

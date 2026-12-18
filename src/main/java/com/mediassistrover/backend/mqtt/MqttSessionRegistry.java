@@ -44,21 +44,33 @@ public class MqttSessionRegistry {
         return (RECOVERY_HOLD + job.getJobId()).equals(link.getFailureReason());
     }
 
-    /** Only the cancellation transaction can arm this transition, after all of its stop checks. */
+    /** Arm only in the locked transaction that verifies stop and closes the held job. */
     static void waitForIdleAfterStop(RobotMqttSession link, Instant confirmedAt) {
         link.setDispatchReady(false);
         link.setFailureReason(WAIT_IDLE + confirmedAt);
+    }
+
+    private static boolean waitingForIdle(RobotMqttSession link) {
+        return link.getFailureReason()!=null && link.getFailureReason().startsWith(WAIT_IDLE);
     }
 
     private void reconcileDispatch(RobotMqttSession link, MqttWire.Envelope e, List<Job> active,
                                    RobotStatus next, boolean mappingOpen, boolean commandsActive, Instant now) {
         var payload=e.payload();
         String reason=link.getFailureReason();
-        boolean waiting=reason!=null && reason.startsWith(WAIT_IDLE);
+        boolean waiting=waitingForIdle(link);
         if (next==RobotStatus.ERROR) {
-            // A Pi fault or an unrelated session failure must never become a recoverable BE-only hold.
+            // The worker also reports ERROR while this specific MOVE is waiting for physical proof.
+            // Only a matching stop transaction may later arm the IDLE gate. Preserve unrelated faults.
             if ("ERROR".equals(payload.path("status").asText())) {
-                if (reason==null || waiting || reason.startsWith(RECOVERY_HOLD)) link.setFailureReason("PI_REPORTED_ERROR");
+                Job uncertain=active.stream().filter(j->j.getSelectedJobStep()!=null
+                        && "MOVE".equals(j.getSelectedJobStep().getStepTypeSnapshot())
+                        && (j.getStopStatus()==JobStopStatus.RECOVERY_REQUIRED
+                            || j.getStatus()==JobStatus.RECOVERY_REQUIRED && "MQTT_RECOVERY_REQUIRED".equals(j.getErrorCode())))
+                        .findFirst().orElse(null);
+                if(uncertain!=null && (heldForRecovery(link,uncertain) || link.isDispatchReady() && reason==null))
+                    link.setFailureReason(RECOVERY_HOLD+uncertain.getJobId());
+                else if (reason==null || waiting || reason.startsWith(RECOVERY_HOLD)) link.setFailureReason("PI_REPORTED_ERROR");
             } else if (link.isDispatchReady() && reason==null) {
                 active.stream().filter(j->j.getStatus()==JobStatus.RECOVERY_REQUIRED
                                 || j.getStopStatus()==JobStopStatus.RECOVERY_REQUIRED)
@@ -117,6 +129,7 @@ public class MqttSessionRegistry {
         boolean sameTransport=prior!=null && owned(prior) && prior.getTransportSessionId().equals(e.transportSessionId());
         if (sameTransport && !prior.getProducerSessionId().equals(e.producerSessionId())) throw new BusinessRuleException("New Pi process requires a new transport session");
         RobotMqttSession session=prior==null?new RobotMqttSession():prior;
+        String idleGate=waitingForIdle(session)?session.getFailureReason():null;
         boolean reconciled=true;String reason=null;
         JsonNode hello=e.payload();
         navigationSessions.hello(e.robotId(),e.producerSessionId(),hello.path("navigationSession"));
@@ -152,7 +165,11 @@ public class MqttSessionRegistry {
         }
         for (Job job : active) {
             if (prior!=null && (prior.isClosed() || mappingProcessChanged) && job.getStatus()==JobStatus.RECOVERY_REQUIRED
-                    && !mapping.open(job.getJobId())) safety.failSettledRecovery(job);
+                    && !mapping.open(job.getJobId())) {
+                safety.failSettledRecovery(job);
+                if(job.getStatus()!=JobStatus.RECOVERY_REQUIRED && job.getSelectedJobStep()!=null
+                        && "MOVE".equals(job.getSelectedJobStep().getStepTypeSnapshot()))idleGate=WAIT_IDLE+job.getReconciledAt();
+            }
             if (!job.isBeOrchestrated() || job.getStatus()==JobStatus.RECOVERY_REQUIRED) {
                 reconciled=false;reason="Robot is held by a legacy or recovery Job";
             }
@@ -166,7 +183,8 @@ public class MqttSessionRegistry {
                 || mappingProcessChanged)) {
             reconciled=false;reason="Unknown or foreign open mapping session";active.stream().filter(MqttSessionRegistry::holdsPhysicalScope).forEach(j->safety.recovery(j,"Unknown or foreign open mapping session"));robot.setStatus(RobotStatus.ERROR);
         }
-        session.setDispatchReady(reconciled);session.setFailureReason(reason);
+        // Replaying HELLO cannot substitute for a post-stop heartbeat.
+        session.setDispatchReady(reconciled && idleGate==null);session.setFailureReason(reconciled?idleGate:reason);
         session.setHelloJson(hello.deepCopy());session.setHelloReceivedAt(Instant.now(clock));
         if (!sameTransport) {session.setLastHeartbeatAt(null);session.setHeartbeatJson(null);}
         robot.setRuntimeVersion(hello.path("runtimeVersion").asText());robot.setProtocolVersion(1);robot.setCapabilitiesJson(hello.path("capabilities").deepCopy());
@@ -219,6 +237,9 @@ public class MqttSessionRegistry {
         boolean recovery=active.stream().anyMatch(j->j.getStatus()==JobStatus.RECOVERY_REQUIRED || j.getStopStatus()==JobStopStatus.RECOVERY_REQUIRED);
         RobotStatus next=recovery || "ERROR".equals(p.path("status").asText())?RobotStatus.ERROR:
                 held || "BUSY".equals(p.path("status").asText()) || mappingOpen?RobotStatus.BUSY:RobotStatus.IDLE;
+        boolean previouslyReady=session.isDispatchReady();
+        reconcileDispatch(session,e,active,next,mappingOpen,!inFlight.isEmpty(),now);
+        if(next==RobotStatus.IDLE && waitingForIdle(session))next=RobotStatus.STARTING;
         robot.setStatus(next);robot.setLastHeartbeatAt(now);robot.setRuntimeVersion(p.path("runtimeVersion").asText());robot.setCurrentMap(map);
         robot.setMapAssetHash(mappingOpen || p.path("mapAssetHash").isNull()?null:p.path("mapAssetHash").asText().toLowerCase(Locale.ROOT));robot.setCapabilitiesJson(p.path("capabilities").deepCopy());
         JsonNode telemetry=p.path("telemetry"),battery=telemetry.path("battery");
@@ -252,8 +273,6 @@ public class MqttSessionRegistry {
         JsonNode previousHeartbeat=session.getHeartbeatJson();
         ObjectNode heartbeat=(ObjectNode)p.deepCopy();heartbeat.put("occurredAt",e.occurredAt());session.setHeartbeatJson(heartbeat);session.setLastHeartbeatAt(now);
         if(session.isDispatchReady()&&mappingOpen)for(var job:active)mappingCompletion.observe(job,p.path("mappingSession"),telemetry);
-        boolean previouslyReady=session.isDispatchReady();
-        reconcileDispatch(session,e,active,next,mappingOpen,!inFlight.isEmpty(),now);
         for (Job job:active) if (job.isBeOrchestrated() && job.getStatus()!=JobStatus.RECOVERY_REQUIRED) {
             var selected=job.getSelectedJobStep();
             boolean stablePhysical=selected!=null&&(selected.getStatus()==JobStepStatus.RUNNING
@@ -323,7 +342,8 @@ public class MqttSessionRegistry {
     }
     private void close(RobotMqttSession session,List<Job> active) {
         applicationEvents.publishEvent(new NavigationLivePoseService.Closed(session.getRobotId()));
-        session.setClosed(true);session.setDispatchReady(false);session.setFailureReason("MQTT session offline");
+        session.setClosed(true);session.setDispatchReady(false);
+        if(!waitingForIdle(session))session.setFailureReason("MQTT session offline");
         if (!active.isEmpty()) {
             var inFlight=commands.findByRobotIdAndStateIn(session.getRobotId(),List.of("PUBLISHING","PUBLISHED","ACKNOWLEDGED","STARTED"));
             for (Job job : active) {
@@ -331,6 +351,9 @@ public class MqttSessionRegistry {
                     safety.recovery(job,"MQTT disconnected with an in-flight operation");
                 } else {
                     safety.failSettledRecovery(job);
+                    if(job.getReconciledAt()!=null && job.getSelectedJobStep()!=null
+                            && "MOVE".equals(job.getSelectedJobStep().getStepTypeSnapshot()))
+                        waitForIdleAfterStop(session,job.getReconciledAt());
                 }
             }
         }

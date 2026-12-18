@@ -11,11 +11,11 @@ let patrolAlertsPending=false,fallAlertsPending=false;
 let fallIncident=null,reviewPending=false,fallPatientLocated=null;
 let evidencePath='',evidenceUrl='',evidenceEpoch=0;
 let reviewMap=null,routeLoading=null,routeReady=false,checkingIncident=false,fastCheckUntil=0;
-let aiOverlay=null,overlaySequence=0,overlayAt=0;
+let aiOverlay=null,overlaySequence=0,overlayAt=0,overlayCapture=null,overlayUntil=0,overlayTimer=null;
 let liveMap=null,livePacket=null;
-// Sender and viewer clocks need not agree. Expire optional drawing only by
-// elapsed time since this browser received the latest authenticated packet.
-const overlayIdleMs=3000;
+// Only compare timestamps from the same camera. Pi reports its own elapsed
+// capture-to-send time, and the viewer uses a monotonic clock after receipt.
+const overlayIdleMs=1000,overlayFrameBudgetMs=1500;
 const overlayStates=new Set(['PERSON','OBSERVING','SUSPECTED_FALL','PERSON_ON_FLOOR']);
 const cocoBones=[[0,1],[0,2],[1,3],[2,4],[3,5],[4,6],[5,6],[5,7],[7,9],[6,8],[8,10],
   [5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]];
@@ -44,10 +44,15 @@ function drawJoints(ctx,joints,ox,oy,vw,vh,mirrored){
   return points.size;
 }
 function clearOverlay(text='Chưa có dữ liệu nhận diện.'){
+  clearTimeout(overlayTimer);overlayTimer=null;
   aiOverlay=null;overlayAt=0;
   hideLivePositions();
   const canvas=$('aiOverlay');canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
   $('overlayStatus').textContent=text;
+}
+function resetOverlaySource(text){
+  overlaySequence=0;overlayCapture=null;overlayUntil=0;
+  clearOverlay(text);
 }
 function receiveOverlay(payload,participant,topic,session){
   if(topic!=='mar.ai.overlay.v1'||participant?.identity!=='robot-'+session.robotId
@@ -64,7 +69,23 @@ function receiveOverlay(payload,participant,topic,session){
         ||!overlayStates.has(d.state)||(d.track_id!==null&&(!Number.isSafeInteger(d.track_id)||d.track_id<0||d.track_id>1e9))
         ||d.distance_m!==undefined&&(typeof d.distance_m!=='number'||!Number.isFinite(d.distance_m)||d.distance_m<=0))return;
     }
-    overlaySequence=value.seq;overlayAt=performance.now();
+    const captured=value.captured_at===undefined?null:Date.parse(value.captured_at);
+    if(captured!==null&&(!Number.isFinite(captured)||typeof value.captured_at!=='string'))return;
+    if(value.frame_age_ms!==undefined&&(!Number.isSafeInteger(value.frame_age_ms)||value.frame_age_ms<0))return;
+    const hasBoxes=value.status==='OK'&&value.detections.length>0;
+    if(overlayCapture!==null&&(captured===null?hasBoxes:captured<overlayCapture))return;
+    const sameFrame=captured!==null&&captured===overlayCapture;
+    // A second packet may supply corrected depth. Never let it restore a
+    // removed box, or give the same camera exposure another full second.
+    if(sameFrame&&hasBoxes&&(!aiOverlay?.detections.length||aiOverlay.status!=='OK'))return;
+    const now=performance.now();
+    const until=now+Math.min(overlayIdleMs,overlayFrameBudgetMs-(value.frame_age_ms??0));
+    overlayUntil=sameFrame?Math.min(overlayUntil,until):until;
+    if(captured!==null)overlayCapture=captured;
+    if(!sameFrame)overlayAt=now;
+    overlaySequence=value.seq;
+    clearTimeout(overlayTimer);
+    overlayTimer=setTimeout(drawOverlay,Math.ceil(Math.max(0,overlayUntil-now)));
     aiOverlay=value;drawOverlay();
   }catch{/* A malformed optional display packet never interrupts the call. */}
 }
@@ -200,8 +221,8 @@ function drawOverlay(){
   }
   ctx.setTransform(scale,0,0,scale,0,0);ctx.clearRect(0,0,w,h);
   if(!aiOverlay)return;
-  const age=performance.now()-overlayAt;
-  if(age>overlayIdleMs){clearOverlay('Đang chờ kết quả AI mới; video vẫn hoạt động.');return;}
+  const now=performance.now(),age=now-overlayAt;
+  if(now>=overlayUntil){clearOverlay('Đang chờ kết quả AI mới; video vẫn hoạt động.');return;}
   if(!liveVideo()){clearOverlay('Chờ camera và kết quả AI mới.');return;}
   if(aiOverlay.status!=='OK'){
     hideLivePositions();
@@ -612,7 +633,7 @@ async function signIn(loadToken){
 }
 async function leave(){
   ++connectionGeneration;
-  clearOverlay();releaseLiveMap();overlaySequence=0;
+  resetOverlaySource();releaseLiveMap();
   const previous=room;room=null;current=null;clearInterval(refreshTimer);refreshTimer=null;
   if(frameHandle!=null&&$('video').cancelVideoFrameCallback)$('video').cancelVideoFrameCallback(frameHandle);frameHandle=null;
   if(previous){previous.removeAllListeners();await previous.disconnect();}
@@ -650,20 +671,20 @@ async function connect(openSession){
       :await api('/api/v1/media-sessions/'+session.sessionId+'/join-token',{});
     if(generation!==connectionGeneration)throw Error('Đã ngừng kết nối camera.');
     current=session;lastFrame=0;const active=new sdk.Room({adaptiveStream:true,dynacast:true});room=active;
-    overlaySequence=0;clearOverlay();
+    resetOverlaySource();
     active.on(sdk.RoomEvent.DataReceived,(payload,participant,kind,topic)=>{
       if(room===active)receiveOverlay(payload,participant,topic,session);
     });
     active.on(sdk.RoomEvent.TrackSubscribed,(track,publication,participant)=>{
       if(participant.identity!=='robot-'+session.robotId)return;
-      if(track.kind===sdk.Track.Kind.Video){track.attach($('video'));message('Đã nhận camera robot.');}
+      if(track.kind===sdk.Track.Kind.Video){resetOverlaySource();track.attach($('video'));message('Đã nhận camera robot.');}
       else if(session.mode==='ASSIST'&&track.kind===sdk.Track.Kind.Audio){const el=track.attach();el.autoplay=true;$('audio').appendChild(el);}
     });
     active.on(sdk.RoomEvent.TrackUnsubscribed,track=>track.detach().forEach(el=>{
       if(el===$('video')){lastFrame=0;clearOverlay('Chờ camera và kết quả AI mới.');reviewButtons();}
       else el.remove();
     }));
-    active.on(sdk.RoomEvent.Reconnecting,()=>{lastFrame=0;clearOverlay('Đang kết nối lại; khung AI đã xóa.');reviewButtons();message('Đang kết nối lại cuộc gọi…');});
+    active.on(sdk.RoomEvent.Reconnecting,()=>{lastFrame=0;resetOverlaySource('Đang kết nối lại; khung AI đã xóa.');reviewButtons();message('Đang kết nối lại cuộc gọi…');});
     active.on(sdk.RoomEvent.Reconnected,()=>message('Đã kết nối lại.'));
     active.on(sdk.RoomEvent.Disconnected,()=>{if(room===active){leave().catch(()=>{});message('Cuộc gọi đã ngắt. Kiểm tra trạng thái phiên trước khi mở lại.');}});
     message('Đang kết nối WebRTC; chờ camera robot…');buttons();

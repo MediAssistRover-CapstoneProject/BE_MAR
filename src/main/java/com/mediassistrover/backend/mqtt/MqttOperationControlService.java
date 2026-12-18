@@ -174,20 +174,26 @@ public class MqttOperationControlService {
         var session=sessions.lock(robot.getRobotId()).orElse(null);
         if (!registry.owned(session)) return;
         boolean held=MqttSessionRegistry.heldForRecovery(session,job);
-        if (!wasInRecovery && !held) return;
+        // Cancellation and its stop can both commit before the first recovery heartbeat.
+        boolean move=job.getSelectedJobStep()!=null && "MOVE".equals(job.getSelectedJobStep().getStepTypeSnapshot());
+        if (!wasInRecovery && !held && !(move && job.getStopStatus()==JobStopStatus.CONFIRMED)) return;
         if (job.getStatus()!=JobStatus.CANCELLED || job.stopOutstanding()) return;
+        awaitIdle(job,session,job.getStopStatus()==JobStopStatus.CONFIRMED && verifiedStop(job)?job.getStopConfirmedAt():null);
+    }
+
+    private void awaitIdle(Job job,RobotMqttSession session,Instant confirmedAt) {
         // Never promote a staff override, an old HELLO denial or a Pi fault to a verified Pi stop.
-        if (job.getStopStatus()==JobStopStatus.CONFIRMED && job.getStopConfirmedAt()!=null
-                && (held || (session.isDispatchReady() && session.getFailureReason()==null))
-                && registry.observationFresh(session) && verifiedStop(job)) {
-            MqttSessionRegistry.waitForIdleAfterStop(session,job.getStopConfirmedAt());
+        if (confirmedAt!=null && (MqttSessionRegistry.heldForRecovery(session,job)
+                || (session.isDispatchReady() && session.getFailureReason()==null)) && registry.observationFresh(session)) {
+            MqttSessionRegistry.waitForIdleAfterStop(session,confirmedAt);
         } else {
             // Closing stops server heartbeats and makes the same worker re-handshake its journal.
             session.setDispatchReady(false);
             session.setClosed(true);
-            session.setFailureReason("Recovery closed; new HELLO/heartbeat required before dispatch");
+            if(confirmedAt!=null)MqttSessionRegistry.waitForIdleAfterStop(session,confirmedAt);
+            else session.setFailureReason("Recovery closed; new HELLO/heartbeat required before dispatch");
         }
-        robot.setStatus(RobotStatus.STARTING);
+        job.getRobot().setStatus(RobotStatus.STARTING);
     }
 
     private boolean verifiedStop(Job job) {
@@ -204,15 +210,32 @@ public class MqttOperationControlService {
 
     public void completeStopped(Job job,JobStep step,RobotCommandOutbox execute,String reason) {
         var cancel=commands.findByJobStepIdAndCommandType(step.getJobStepId(),"CANCEL_STEP").orElse(null);
-        if(cancel!=null) {cancel.setState("STOP_CONFIRMED");cancel.setPhysicalStopConfirmed(true);}
+        boolean move="MOVE".equals(step.getStepTypeSnapshot());
+        if(cancel!=null && !Set.of("STOP_CONFIRMED","RESOLVED_BY_STAFF").contains(cancel.getState())) {
+            if(move) {
+                // An EXECUTE_STEP receipt supersedes a pending or rejected cancel. It is not a cancel ACK.
+                if(execute!=null && Boolean.TRUE.equals(execute.getPhysicalStopConfirmed()) && MqttJobSafety.sameOperation(execute,cancel)) {
+                    cancel.setState("ABANDONED");
+                    cancel.setInterruptionReason(null);
+                }
+            } else {cancel.setState("STOP_CONFIRMED");cancel.setPhysicalStopConfirmed(true);}
+        }
         if(execute!=null && !Set.of("ABANDONED","RESOLVED_BY_STAFF").contains(execute.getState()))execute.setState("COMPLETED");
         if(job.getStatus()==JobStatus.CANCELLED && job.getStopStatus()!=null) {
             if(execute!=null)execute.setPhysicalStopConfirmed(true);
             wakeups.request(job);updates.publishEvent(new RuntimeChanged(job.getJobId()));return;
         }
-        // An existing recovery decision is never silently undone by late ACK/result.
-        if(job.getStatus()==JobStatus.RECOVERY_REQUIRED)return;
         boolean selected=job.getSelectedJobStep()!=null && job.getSelectedJobStep().getJobStepId().equals(step.getJobStepId());
+        if(job.getStatus()==JobStatus.RECOVERY_REQUIRED) {
+            if(move && selected && !mapping.open(job.getJobId())) {
+                safety.failSettledRecovery(job);
+                if(job.getStatus()!=JobStatus.RECOVERY_REQUIRED) {
+                    var session=sessions.lock(job.getRobot().getRobotId()).orElse(null);
+                    if(registry.owned(session))awaitIdle(job,session,job.getReconciledAt());
+                }
+            }
+            return;
+        }
         if("JOB_SUSPEND".equals(reason) && selected && job.getCancelRequestedAt()!=null)reason="JOB_CANCEL";
         if("JOB_SUSPEND".equals(reason)) {
             // Late evidence for an older resumed visit must never suspend the current operation again.

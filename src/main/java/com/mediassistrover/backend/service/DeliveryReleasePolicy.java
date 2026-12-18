@@ -83,7 +83,8 @@ public class DeliveryReleasePolicy {
             throw new BusinessRuleException("Delivery recovery requires fresh stationary odometry");
         for(var command:commands.findByJobIdOrderByCreatedAt(job.getJobId())) {
             if ("CANCEL_STEP".equals(command.getCommandType()) && "ABANDONED".equals(command.getState())
-                    && commands.findByJobStepId(command.getJobStepId()).filter(MqttJobSafety::settledSpeech).isPresent()) continue;
+                    && commands.findByJobStepId(command.getJobStepId()).filter(execute->MqttJobSafety.settledSpeech(execute)
+                        || MqttJobSafety.supersededMoveCancel(command,execute)).isPresent()) continue;
             boolean resolved="RESOLVED_BY_STAFF".equals(command.getState());
             if(!resolved && (Set.of("PENDING","PUBLISHING","PUBLISHED","ACKNOWLEDGED","STARTED","RECOVERY_REQUIRED").contains(command.getState())
                     || command.getSendAttempts()>0 && !Boolean.TRUE.equals(command.getPhysicalStopConfirmed())
