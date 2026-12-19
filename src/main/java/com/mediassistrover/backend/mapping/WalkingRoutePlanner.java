@@ -1,7 +1,6 @@
 package com.mediassistrover.backend.mapping;
 
 import com.mediassistrover.backend.dto.facility.MapPresentationContracts.Document;
-import com.mediassistrover.backend.dto.facility.MapPresentationContracts.FeatureType;
 import com.mediassistrover.backend.mapping.SosRouteGrid.Point;
 import com.mediassistrover.backend.mapping.SosRouteGrid.Route;
 
@@ -13,21 +12,15 @@ public final class WalkingRoutePlanner {
     private static final double OPEN_CLEARANCE_M = 1.50;
     private static final double COST_OFFSET_M = .20;
     private static final double MAX_DEVIATION_M = .30;
+    private static final double SHORT_STEP_M = .30;
 
     private final SosRouteGrid grid;
-    private final List<Door> doors;
+    private final List<WalkingDoor> doors;
     private final float[] clearance;
 
     public WalkingRoutePlanner(SosRouteGrid scan, Optional<Document> plan, List<Point> starts, Point destination) {
         grid = plan.map(p -> WalkingFloorPlan.apply(scan, p, starts, destination)).orElse(scan);
-        doors = plan.stream().flatMap(p -> p.features().stream())
-                .filter(f -> f.type() == FeatureType.DOOR)
-                .map(f -> {
-                    // Only the first two points span the threshold. Ignore the swing and display rotation.
-                    var a = f.points().get(0);
-                    var b = f.points().get(1);
-                    return new Door(grid.mapPoint(a.x(), a.y()), grid.mapPoint(b.x(), b.y()));
-                }).toList();
+        doors = plan.map(p -> WalkingDoor.thresholds(grid, p)).orElse(List.of());
         clearance = distances(grid);
     }
 
@@ -78,27 +71,6 @@ public final class WalkingRoutePlanner {
         return 1 + penalty + .25 * penalty * penalty;
     }
 
-    private record Door(Point a, Point b) {
-        private int side(Point p) {
-            double cross = (b.x() - a.x()) * (p.y() - a.y()) - (b.y() - a.y()) * (p.x() - a.x());
-            return Math.abs(cross) < 1e-9 ? 0 : cross < 0 ? -1 : 1;
-        }
-
-        boolean crosses(List<Point> path, int i) {
-            Point from = path.get(i - 1), to = path.get(i);
-            int before = side(from);
-            if (before == 0 || !Line2D.linesIntersect(from.x(), from.y(), to.x(), to.y(),
-                    a.x(), a.y(), b.x(), b.y())) return false;
-            // Touching a threshold, or finishing on it, is not a traversal.
-            while (i < path.size() && side(path.get(i)) == 0) i++;
-            return i < path.size() && side(path.get(i)) != before;
-        }
-
-        Point middle() {
-            return new Point((a.x() + b.x()) / 2, (a.y() + b.y()) / 2);
-        }
-    }
-
     /** Anchor crossed thresholds before reducing the path, keeping the actual start and end. */
     Route simplify(List<Point> raw) {
         if (raw.size() <= 2) return Route.along(raw);
@@ -111,6 +83,7 @@ public final class WalkingRoutePlanner {
         if (last > 1 && grid.cell(path.getLast()) == grid.cell(path.get(last - 1))
                 && clear(path.get(last - 2), path.getLast())) path.remove(last - 1);
         var result = new ArrayList<Point>();
+        var anchors = new HashSet<Point>();
         var leg = new ArrayList<Point>();
         leg.add(path.getFirst());
         result.add(path.getFirst());
@@ -121,6 +94,7 @@ public final class WalkingRoutePlanner {
                 Point middle = door.middle();
                 // A partially blocked threshold must retain its reachable opening.
                 if (!clear(a, middle) || !clear(middle, b)) continue;
+                anchors.add(middle);
                 leg.add(middle);
                 appendLeg(leg, result);
                 leg.clear();
@@ -130,7 +104,7 @@ public final class WalkingRoutePlanner {
             leg.add(b);
         }
         appendLeg(leg, result);
-        return Route.along(result);
+        return Route.along(mergeShortTurns(result, anchors));
     }
 
     // Reduce grid stair-steps. A shortcut must both stay on free cells and track the
@@ -179,12 +153,75 @@ public final class WalkingRoutePlanner {
         if (result.size() >= 2) {
             Point prev = result.get(result.size() - 2);
             double tolerance = 1e-8;
-            if (!corner.equals(anchor) && Math.min(distance(prev, corner), distance(corner, point)) <= .30)
+            if (!corner.equals(anchor) && Math.min(distance(prev, corner), distance(corner, point)) <= SHORT_STEP_M)
                 tolerance = Math.min(grid.resolution(), .05);
             if (Line2D.ptSegDist(prev.x(), prev.y(), point.x(), point.y(), corner.x(), corner.y()) < tolerance
                     && clear(prev, point)) result.removeLast();
         }
         result.add(point);
+    }
+
+    // Replace a short diagonal B-C by one turn at the intersection of A-B and C-D.
+    // The replacement legs still have to pass through every anchored door.
+    private List<Point> mergeShortTurns(List<Point> points, Set<Point> anchors) {
+        if (points.size() < 4) return points;
+        var merged = new ArrayList<Point>();
+        merged.add(points.getFirst());
+        for (int i = 1; i < points.size() - 1; i++) {
+            Point b = points.get(i), c = points.get(i + 1);
+            Point turn = i + 2 < points.size()
+                    ? joinedTurn(merged.getLast(), b, c, points.get(i + 2), anchors) : null;
+            merged.add(turn == null ? b : turn);
+            if (turn != null) i++;
+        }
+        merged.add(points.getLast());
+        return merged;
+    }
+
+    private Point joinedTurn(Point a, Point b, Point c, Point d, Set<Point> anchors) {
+        boolean doorB = anchors.contains(b), doorC = anchors.contains(c);
+        double span = distance(b, c);
+        if (span > SHORT_STEP_M && !(doorB && distance(a, b) <= SHORT_STEP_M)
+                && !(doorC && distance(c, d) <= SHORT_STEP_M)) return null;
+        double ux = b.x() - a.x(), uy = b.y() - a.y();
+        double vx = d.x() - c.x(), vy = d.y() - c.y();
+        double det = ux * vy - uy * vx;
+        if (Math.abs(det) < 1e-10) return null;
+        double dx = c.x() - b.x(), dy = c.y() - b.y();
+        double t = (dx * vy - dy * vx) / det;
+        double s = (ux * dy - uy * dx) / det;
+        // Usually both rays extend. A small correction on the approach to a
+        // doorway may shorten the other leg, but cannot cut off its threshold.
+        if (t <= -1 || s <= -1 || (t <= 0 && s <= 0)) return null;
+        if (t < 0 && (!doorC || doorB)) return null;
+        if (s < 0 && (!doorB || doorC)) return null;
+        Point turn = new Point(b.x() + t * ux, b.y() + t * uy);
+        double limit = Math.clamp(span, SHORT_STEP_M, 2 * SHORT_STEP_M);
+        if (distance(b, turn) > limit || distance(c, turn) > limit
+                || distance(b, turn) + distance(c, turn) > span + SHORT_STEP_M
+                || distance(a, turn) < SHORT_STEP_M || distance(turn, d) < SHORT_STEP_M
+                || !clear(a, turn) || !clear(turn, d)) return null;
+        if (t < 0 && cutsOffDoor(turn, b, anchors) || s < 0 && cutsOffDoor(turn, c, anchors)) return null;
+        // Avoid exchanging an easy-to-follow bend for a turn against a wall.
+        double minimum = .75 * Math.min(clearance[grid.cell(b)], clearance[grid.cell(c)]);
+        if (!keepsClearance(b, turn, minimum) || !keepsClearance(c, turn, minimum)) return null;
+        return turn;
+    }
+
+    // A previous join can leave an earlier midpoint inside a straight segment.
+    private static boolean cutsOffDoor(Point turn, Point end, Set<Point> anchors) {
+        return anchors.stream().anyMatch(p ->
+                Line2D.ptSegDist(turn.x(), turn.y(), end.x(), end.y(), p.x(), p.y()) < 1e-7);
+    }
+
+    private boolean keepsClearance(Point a, Point b, double minimum) {
+        int steps = (int) Math.ceil(2 * distance(a, b) / grid.resolution());
+        for (int i = 1; i <= steps; i++) {
+            double t = (double) i / steps;
+            int cell = grid.cell(new Point(a.x() + t * (b.x() - a.x()), a.y() + t * (b.y() - a.y())));
+            if (cell < 0 || clearance[cell] < minimum) return false;
+        }
+        return true;
     }
 
     private static double distance(Point a, Point b) {

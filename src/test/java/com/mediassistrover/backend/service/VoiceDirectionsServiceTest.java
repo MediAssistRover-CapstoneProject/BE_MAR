@@ -263,6 +263,49 @@ class VoiceDirectionsServiceTest {
         assertEquals("NO_PATH", route().status());
     }
 
+    @Test void receptionToOrthopaedicsUsesUnmarkedDoorCentresAndSpeaksTheMergedPolyline() {
+        var scan = new SosRouteGrid(160, 144, .025, 0, 0, 0, new boolean[160 * 144]);
+        Arrays.fill(scan.free(), true);
+        // The scan supplied to voice already excludes the keep-out area west of the pharmacy.
+        for (int row = 54; row < 90; row++) Arrays.fill(scan.free(), row * 160 + 5, row * 160 + 27, false);
+        when(maps.walkingGrid(eq(mapId), anyList())).thenReturn(scan);
+        // The reception threshold meets the side wall. The destination threshold
+        // meets a partition at a T. Neither opening has a DOOR feature.
+        var plan = new MapPresentationContracts.Document(1, "#ffffff", List.of(
+                drawing(FeatureType.ROOM, .05,0, 1.1,0, 1.1,.72, .05,.72),
+                drawing(FeatureType.WALL, .05,0, .05,3.6),
+                drawing(FeatureType.WALL, 1.1,0, 1.1,.74, .75,.74),
+                drawing(FeatureType.ROOM, .75,1.34, 1.575,1.34, 1.575,2.25, .75,2.25),
+                drawing(FeatureType.ROOM, 2.225,1.34, 3.05,1.34, 3.05,2.25, 2.225,2.25),
+                drawing(FeatureType.ROOM, 1.78,2.84, 2.88,2.84, 2.88,3.6, 1.78,3.6),
+                drawing(FeatureType.WALL, 1.78,3.6, 1.78,2.84),
+                drawing(FeatureType.WALL, 2.88,3.6, 2.88,2.84, 2.5,2.84)));
+        when(presentations.walkingFloorPlan(map)).thenReturn(Optional.of(plan));
+        when(catalog.primaryForDirections(room, mapId)).thenReturn(null);
+        when(endpoints.findByMapMapIdOrderByEndpointCodeAsc(mapId)).thenReturn(List.of(primary));
+        ((ObjectNode) sample.path("pose")).put("xM", .42).put("yM", .48).put("yawRad", Math.PI / 2);
+        primary.setXM(BigDecimal.valueOf(2.15));
+        primary.setYM(BigDecimal.valueOf(3.16));
+        var answer = route();
+        assertEquals("FOUND", answer.status());
+        var path = answer.pathPoints().stream().map(p -> new Point(p.xM(), p.yM())).toList();
+        assertEquals(new Point(.42,.48), path.getFirst());
+        assertEquals(new Point(2.15,3.16), path.getLast());
+        for (Point centre : List.of(new Point(.4,.74), new Point(2.14,2.84))) {
+            double closest = Double.POSITIVE_INFINITY;
+            for (int i = 1; i < path.size(); i++) {
+                Point a = path.get(i - 1), b = path.get(i);
+                closest = Math.min(closest, java.awt.geom.Line2D.ptSegDist(
+                        a.x(), a.y(), b.x(), b.y(), centre.x(), centre.y()));
+            }
+            assertEquals(0, closest, 1e-7, path.toString());
+        }
+        assertTrue(answer.steps().stream().allMatch(s -> s.distanceCm() >= 30), answer.steps().toString());
+        assertEquals(WalkingDirections.steps(path, Math.PI / 2), answer.steps());
+        assertEquals(answer.steps().stream().mapToLong(Step::distanceCm).sum(), answer.totalDistanceCm());
+        assertEquals(answer, service.current(device).orElseThrow());
+    }
+
     @Test void openFloorDoesNotInventExtraTurns() {
         var fine = new SosRouteGrid(100, 60, .05, 0, 0, 0, new boolean[6000]);
         Arrays.fill(fine.free(), true);

@@ -81,6 +81,59 @@ class SosFallWalkingMapTest {
         throw new AssertionError("Route does not cross x=" + x + ": " + route);
     }
 
+    @Test void aGapBetweenWallSegmentsCentresTheWalkInBothDirectionsWithoutADoorFeature() {
+        var drawing = new Document(1, "#ffffff", List.of(
+                feature(WALL, 4,2, 4,1, 4,0), feature(WALL, 4,6, 4,3)));
+        var start = new Point(1.05, .85);
+        var end = new Point(6.85, 1.65);
+        var planner = new WalkingRoutePlanner(scan(), Optional.of(drawing), List.of(start), end);
+        var forward = checkRoute(planner.grid(), start, end, planner.route(List.of(start), end).orElseThrow());
+        var reverse = checkRoute(planner.grid(), end, start, planner.route(List.of(end), start).orElseThrow());
+        assertEquals(2.5, yAt(forward, 4), 1e-8);
+        assertEquals(2.5, yAt(new Route(reverse.points().reversed(), reverse.distance()), 4), 1e-8);
+    }
+
+    @Test void inferredSideWallAndAngledEntrancesFollowMapYawAndIgnoreDisplayRotation() {
+        var grid = new SosRouteGrid(80, 60, .1, 10, -3, Math.PI / 2, scan().free());
+        var drawing = new Document(1, "#ffffff", List.of(
+                feature(ROOM, 1,1, 3,1, 3,2.02, 1,2.02),
+                feature(WALL, 1,0, 1,5), feature(WALL, 3,2, 1.8,2),
+                feature(ROOM, 5,1, 7,1, 7,3, 5.5,3, 5,2.5),
+                feature(WALL, 5,1, 5,2.5), feature(WALL, 5.5,3, 7,3)), -48.);
+        var doors = WalkingDoor.thresholds(grid, drawing);
+        assertEquals(2, doors.size());
+        for (Point mid : List.of(grid.mapPoint(1.4, 2), grid.mapPoint(5.25, 2.75)))
+            assertTrue(doors.stream().map(WalkingDoor::middle)
+                    .anyMatch(p -> Math.hypot(p.x() - mid.x(), p.y() - mid.y()) < 1e-8));
+    }
+
+    @Test void nearbyWallsOfDifferentRoomsDoNotCreateADoorAcrossTheHall() {
+        var drawing = new Document(1, "#ffffff", List.of(
+                feature(ROOM, 1,1, 3,1, 3,3, 1,3), feature(WALL, 1,1, 3,1),
+                feature(ROOM, 4,1, 6,1, 6,3, 4,3), feature(WALL, 4,1, 6,1)));
+        assertTrue(WalkingDoor.thresholds(scan(), drawing).isEmpty());
+    }
+
+    @Test void explicitThresholdWinsAndAClosedScanStaysClosedEvenWithAnInferredGap() {
+        var lower = feature(WALL, 4,0, 4,2);
+        var upper = feature(WALL, 4,3, 4,6);
+        var drawn = new Document(1, "#ffffff", List.of(lower, upper, feature(DOOR, 4,2.1, 4,2.7)));
+        var doors = WalkingDoor.thresholds(scan(), drawn);
+        assertEquals(1, doors.size());
+        assertEquals(2.4, doors.getFirst().middle().y(), 1e-8);
+        var gap = new Document(1, "#ffffff", List.of(lower, upper));
+        var floor = scan();
+        var start = new Point(1,1);
+        var end = new Point(7,1);
+        for (int row = 20; row < 30; row++) floor.free()[row * floor.width() + 40] = row == 27;
+        var planner = new WalkingRoutePlanner(floor, Optional.of(gap), List.of(start), end);
+        var route = checkRoute(planner.grid(), start, end, planner.route(List.of(start), end).orElseThrow());
+        assertEquals(2.75, yAt(route, 4.05), .05);
+        floor.free()[27 * floor.width() + 40] = false;
+        var closed = new WalkingRoutePlanner(floor, Optional.of(gap), List.of(start), end);
+        assertTrue(closed.route(List.of(start), end).isEmpty());
+    }
+
     @Test void scanAlonePullsBothDirectionsAwayFromTheWallButKeepsTheEndpoints() {
         var grid = scan();
         for (int i = 0; i < grid.free().length; i++) {
@@ -133,6 +186,26 @@ class SosFallWalkingMapTest {
         var a = new Point(.5,2.5);
         var b = new Point(7.5,2.5);
         assertEquals(List.of(a,b), planner.route(List.of(a), b).orElseThrow().points());
+    }
+
+    @Test void shortDiagonalsMergeAtTheTurnUnlessTheExtendedCornerIsBlocked() {
+        for (double cm : new double[]{18, 24}) {
+            var grid = new SosRouteGrid(100, 100, .025, 0, 0, 0, new boolean[10000]);
+            Arrays.fill(grid.free(), true);
+            Point start = new Point(.1, .2), target = new Point(1.4, 1.6);
+            double offset = cm / (100 * Math.sqrt(2));
+            var path = List.of(start, new Point(.15, .2), new Point(1.4 - offset, .2),
+                    new Point(1.4, .2 + offset), new Point(1.4, 1.55), target);
+            var planner = new WalkingRoutePlanner(grid, Optional.empty(), List.of(start), target);
+            var route = checkRoute(grid, start, target, planner.simplify(path));
+            assertEquals(3, route.points().size());
+            assertEquals(1.4, route.points().get(1).x(), 1e-8);
+            assertEquals(.2, route.points().get(1).y(), 1e-8);
+            grid.free()[grid.cell(new Point(1.4, .2))] = false;
+            var blocked = new WalkingRoutePlanner(grid, Optional.empty(), List.of(start), target);
+            var detour = checkRoute(grid, start, target, blocked.simplify(path));
+            assertTrue(detour.points().size() >= 4);
+        }
     }
 
     @Test void shortZigzagsBecomeOneSegmentWhenLineOfSightIsClear() {
