@@ -8,7 +8,7 @@ import org.hibernate.type.SqlTypes;
 import java.time.Instant;
 import java.util.UUID;
 
-/** Display geometry only: never used by navigation or the occupancy grid. */
+/** Published geometry also constrains staff walking routes to falls. It never modifies the robot map. */
 @Entity @Table(name="MapPresentation") @Getter @Setter @NoArgsConstructor
 public class MapPresentation {
     @Id @Column(name="map_id", columnDefinition="BINARY(16)") private UUID mapId;

@@ -31,6 +31,7 @@ public class SosResponseRouteService {
     private final RoomRepository rooms;
     private final EndpointRepository endpoints;
     private final MapBundleService maps;
+    private final MapPresentationService presentations;
 
     public record Point(double xCm, double yCm) {
         static Point centimetres(SosRouteGrid.Point point) {
@@ -101,18 +102,25 @@ public class SosResponseRouteService {
                 .filter(endpoint -> endpoint.isActive() && endpoint.isAccessible()
                         && endpoint.getMap().getMapId().equals(map.getMapId())).toList();
         if (candidates.isEmpty()) return unavailable(map, destination, "ORIGIN_ENDPOINT_MISSING_ON_MAP");
+        var starts = candidates.stream()
+                .filter(endpoint -> endpoint.getXM() != null && endpoint.getYM() != null)
+                .map(SosResponseRouteService::endpointPoint).toList();
         SosRouteGrid grid;
         try {
-            grid = maps.responseRouteGrid(map.getMapId());
+            if (incident.isSuspectedFall()) {
+                var scan = maps.walkingGrid(map.getMapId(), List.of());
+                grid = presentations.fallFloorPlan(map)
+                        .map(plan -> FallWalkingMap.apply(scan, plan, starts, destination.point()))
+                        .orElse(scan);
+            } else {
+                grid = maps.responseRouteGrid(map.getMapId());
+            }
         } catch (BusinessRuleException | ResourceNotFoundException error) {
             return unavailable(map, destination, "MAP_DATA_UNAVAILABLE");
         }
         if (grid.cell(destination.point()) < 0) return unavailable(map, destination,
                 destination.patient() == null ? "SOS_POSITION_OUTSIDE_MAP" : "PATIENT_POSITION_OUTSIDE_MAP");
-        List<SosRouteGrid.Point> origins = candidates.stream()
-                .filter(endpoint -> endpoint.getXM() != null && endpoint.getYM() != null)
-                .map(SosResponseRouteService::endpointPoint)
-                .filter(grid::walkable).toList();
+        var origins = starts.stream().filter(grid::walkable).toList();
         if (origins.isEmpty()) return unavailable(map, destination, "ORIGIN_POSITION_NOT_FREE");
         var approach = approach(map, grid, destination);
         var target = destination.point();
@@ -132,6 +140,7 @@ public class SosResponseRouteService {
             return response("UNAVAILABLE", reason, map, null, Point.centimetres(destination.point()), List.of(), null,
                     destination.basis(), destination, approach);
         }
+        if (incident.isSuspectedFall()) route = FallWalkingMap.simplify(grid, route);
         List<Point> points = route.points().stream().map(Point::centimetres).toList();
         return response("FOUND", null, map, points.getFirst(), Point.centimetres(target), points,
                 route.distance() * 100, basis, destination, approach);

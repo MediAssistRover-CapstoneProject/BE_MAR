@@ -1,6 +1,7 @@
 package com.mediassistrover.backend.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mediassistrover.backend.dto.facility.MapPresentationContracts.*;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
@@ -18,6 +19,88 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class SosResponseRouteServiceTest {
+    private final MapPresentationService presentations = mock(MapPresentationService.class);
+
+    @Test void confirmedFallUsesPublishedDoorAndReportsTheWalkToTheExactPatientInCentimetres() {
+        var incidents = mock(EmergencyIncidentRepository.class);
+        var settings = mock(RuntimeSettingService.class);
+        var rooms = mock(RoomRepository.class);
+        var endpoints = mock(EndpointRepository.class);
+        var maps = mock(MapBundleService.class);
+        var rows = mock(MapPresentationRepository.class);
+        var json = new ObjectMapper();
+        var drawings = new MapPresentationService(rows, mock(FacilityMapRepository.class), endpoints, rooms,
+                mock(SavedMapImageService.class), json, mock(jakarta.persistence.EntityManager.class),
+                java.time.Clock.systemUTC(), mock(SosMonitoringRoomService.class));
+        var service = new SosResponseRouteService(incidents, mock(StaffOperationalScopePolicy.class),
+                settings, rooms, endpoints, maps, drawings);
+        var floor = Floor.builder().floorId(UUID.randomUUID()).active(true).build();
+        var map = FacilityMap.builder().mapId(UUID.randomUUID()).floor(floor).status(MapStatus.ACTIVE)
+                .assetHash("recorded-scan").build();
+        var room = Room.builder().roomId(UUID.randomUUID()).floor(floor).active(true).build();
+        var origin = Endpoint.builder().map(map).room(room).active(true).accessible(true)
+                .xM(BigDecimal.valueOf(.5)).yM(BigDecimal.valueOf(.5)).build();
+        room.getEndpoints().add(origin);
+        when(settings.getString(SosResponderRouting.MONITORING_ROOM_SETTING, "")).thenReturn(room.getRoomId().toString());
+        when(rooms.findById(room.getRoomId())).thenReturn(Optional.of(room));
+        when(endpoints.findByRoomRoomIdOrderByEndpointCodeAsc(room.getRoomId())).thenReturn(List.of(origin));
+        var robot = Robot.builder().robotId(UUID.randomUUID()).build();
+        var time = Instant.parse("2026-12-18T04:00:00Z");
+        var data = json.createObjectNode().put("source", "CONTINUOUS_VISION_AI");
+        data.putObject("patient_location").put("basis", "PATIENT_RGBD").put("x_m", 3.37).put("y_m", .52)
+                .put("range_m", .82).put("captured_at", time.toString())
+                .put("map_id", map.getMapId().toString()).put("map_asset_hash", map.getAssetHash());
+        var detection = DetectionEvent.builder().robot(robot).map(map).detectedAt(time)
+                .eventType(DetectionEventType.SUSPECTED_FALL).locationBasis(DetectionLocationBasis.OBJECT)
+                .eventPayloadJson(data).build();
+        var id = UUID.randomUUID();
+        var incident = EmergencyIncident.builder().incidentId(id).map(map).robot(robot).detectionEvent(detection)
+                .incidentType(EmergencyIncident.SUSPECTED_FALL_TYPE).status(EmergencyIncidentStatus.IN_PROGRESS)
+                .xM(BigDecimal.valueOf(3.37)).yM(BigDecimal.valueOf(.52)).build();
+        when(incidents.findById(id)).thenReturn(Optional.of(incident));
+        var cells = new boolean[40 * 40];
+        Arrays.fill(cells, true);
+        when(maps.walkingGrid(map.getMapId(), List.of()))
+                .thenReturn(new SosRouteGrid(40, 40, .1, 0, 0, 0, cells));
+        var wall = new Feature("wall", FeatureType.WALL, "", "#334455",
+                List.of(new Point(2., 0.), new Point(2., 4.)), .04, .1, null);
+        var door = new Feature("door", FeatureType.DOOR, "", "#334455",
+                List.of(new Point(2., 2.), new Point(2., 3.)), .02, .1, null);
+        var row = new MapPresentation();
+        row.setMapId(map.getMapId());
+        row.setSourceAssetHash(map.getAssetHash());
+        row.setDraftJson(json.valueToTree(new Document(1, "#ffffff", List.of(wall))));
+        when(rows.findById(map.getMapId())).thenReturn(Optional.of(row));
+
+        // A draft alone cannot block a route on a clear scan.
+        assertEquals("FOUND", service.route(id, null).status());
+        row.setPublishedJson(json.valueToTree(new Document(1, "#ffffff", List.of(wall, door))));
+        var result = service.route(id, null);
+        assertEquals("FOUND", result.status());
+        assertEquals("PATIENT_RGBD", result.destinationBasis());
+        assertEquals("cm", result.unit());
+        assertEquals(result.origin(), result.points().getFirst());
+        assertEquals(result.patientLocation(), result.points().getLast());
+        assertEquals(result.patientLocation(), result.destination());
+        assertEquals(337., result.destination().xCm(), 1e-9);
+        assertEquals(52., result.destination().yCm(), 1e-9);
+        assertTrue(result.points().stream().anyMatch(p -> p.yCm() >= 200));
+        double cm = 0;
+        for (int i = 1; i < result.points().size(); i++) {
+            var a = result.points().get(i - 1);
+            var b = result.points().get(i);
+            cm += Math.hypot(a.xCm() - b.xCm(), a.yCm() - b.yCm());
+        }
+        assertTrue(cm > 400);
+        assertEquals(cm, result.distanceCm(), 1e-8);
+        row.setPublishedJson(row.getDraftJson());
+        var closed = service.route(id, null);
+        assertEquals("NO_PATH", closed.reason());
+        assertTrue(closed.points().isEmpty());
+        row.setSourceAssetHash("different-scan");
+        assertEquals("MAP_DATA_UNAVAILABLE", service.route(id, null).reason());
+    }
+
     @ParameterizedTest
     @EnumSource(value = EmergencyIncidentStatus.class, names = {"RESOLVED", "CLOSED", "FALSE_ALARM"})
     void pastFallsShowOnlyRecordedLocationsAndCannotRequestDirections(EmergencyIncidentStatus status) {
@@ -25,7 +108,7 @@ class SosResponseRouteServiceTest {
         var scope = mock(StaffOperationalScopePolicy.class);
         var maps = mock(MapBundleService.class);
         var service = new SosResponseRouteService(incidents, scope, mock(RuntimeSettingService.class),
-                mock(RoomRepository.class), mock(EndpointRepository.class), maps);
+                mock(RoomRepository.class), mock(EndpointRepository.class), maps, presentations);
         var map = FacilityMap.builder().mapId(UUID.randomUUID()).assetHash("recorded-hash").build();
         var robot = Robot.builder().robotId(UUID.randomUUID()).build();
         var observed = Instant.parse("2026-12-18T03:40:15Z");
@@ -56,7 +139,7 @@ class SosResponseRouteServiceTest {
         var incidents = mock(EmergencyIncidentRepository.class);
         var service = new SosResponseRouteService(incidents, mock(StaffOperationalScopePolicy.class),
                 mock(RuntimeSettingService.class), mock(RoomRepository.class), mock(EndpointRepository.class),
-                mock(MapBundleService.class));
+                mock(MapBundleService.class), presentations);
         var id = UUID.randomUUID();
         var incident = EmergencyIncident.builder().incidentId(id).incidentType(EmergencyIncident.SOS_TYPE)
                 .status(EmergencyIncidentStatus.CLOSED).build();
@@ -72,7 +155,7 @@ class SosResponseRouteServiceTest {
         var settings = mock(RuntimeSettingService.class);
         var maps = mock(MapBundleService.class);
         var service = new SosResponseRouteService(incidents, mock(StaffOperationalScopePolicy.class),
-                settings, mock(RoomRepository.class), mock(EndpointRepository.class), maps);
+                settings, mock(RoomRepository.class), mock(EndpointRepository.class), maps, presentations);
         var map = FacilityMap.builder().mapId(UUID.randomUUID()).status(MapStatus.ACTIVE).assetHash("test-hash").build();
         var robot = Robot.builder().robotId(UUID.randomUUID()).build();
         var observed = Instant.parse("2026-11-15T15:00:00Z");
@@ -125,7 +208,7 @@ class SosResponseRouteServiceTest {
         var rooms = mock(RoomRepository.class);
         var endpoints = mock(EndpointRepository.class);
         var maps = mock(MapBundleService.class);
-        var service = new SosResponseRouteService(incidents,scope,settings,rooms,endpoints,maps);
+        var service = new SosResponseRouteService(incidents,scope,settings,rooms,endpoints,maps,presentations);
         var floor = Floor.builder().floorId(UUID.randomUUID()).active(true).build();
         var map = FacilityMap.builder().mapId(UUID.randomUUID()).floor(floor).status(MapStatus.ACTIVE).assetHash("test-hash").build();
         var room = Room.builder().roomId(UUID.randomUUID()).floor(floor).active(true).build();
@@ -144,6 +227,7 @@ class SosResponseRouteServiceTest {
         assertEquals("cm",response.unit());
         assertEquals(25,response.destination().xCm(),1e-9);
         assertEquals(20,response.distanceCm(),1e-9);
+        verifyNoInteractions(presentations);
         verify(scope).requireIncidentAccess(incident,null);
         incident.setXM(null);
         assertEquals("SOS_POSITION_MISSING",service.route(incident.getIncidentId(),null).reason());
@@ -198,7 +282,7 @@ class SosResponseRouteServiceTest {
         var endpoints = mock(EndpointRepository.class);
         var maps = mock(MapBundleService.class);
         var service = new SosResponseRouteService(incidents, mock(StaffOperationalScopePolicy.class),
-                settings, rooms, endpoints, maps);
+                settings, rooms, endpoints, maps, presentations);
         var floor = Floor.builder().floorId(UUID.randomUUID()).active(true).build();
         var map = FacilityMap.builder().mapId(UUID.randomUUID()).floor(floor).status(MapStatus.ACTIVE).assetHash("depth-hash").build();
         var room = Room.builder().roomId(UUID.randomUUID()).floor(floor).active(true).build();
@@ -231,7 +315,7 @@ class SosResponseRouteServiceTest {
         when(endpoints.findByMapMapIdOrderByEndpointCodeAsc(map.getMapId())).thenReturn(List.of(tooClose, approach));
         var open = new boolean[12];
         Arrays.fill(open, true);
-        when(maps.responseRouteGrid(map.getMapId())).thenReturn(new SosRouteGrid(12, 1, .25, 0, 0, 0, open));
+        when(maps.walkingGrid(map.getMapId(), List.of())).thenReturn(new SosRouteGrid(12, 1, .25, 0, 0, 0, open));
 
         incident.setStatus(EmergencyIncidentStatus.OPEN);
         var preview = service.preview(incident.getIncidentId(), null);
@@ -256,6 +340,8 @@ class SosResponseRouteServiceTest {
         assertEquals(1.9, direct.cameraRangeM(), 1e-9);
         assertEquals(approach.getEndpointId(), direct.robotApproach().endpointId());
         assertEquals(direct.patientLocation(), direct.destination());
+        assertEquals(direct.patientLocation(), direct.points().getLast());
+        assertEquals(205., direct.distanceCm(), 1e-9);
         evidence.put("source", "CONTINUOUS_VISION_AI");
         assertEquals("PATIENT_RGBD", service.route(incident.getIncidentId(), null).destinationBasis());
 

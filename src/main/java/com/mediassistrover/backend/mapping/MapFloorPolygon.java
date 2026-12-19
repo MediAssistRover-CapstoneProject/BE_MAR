@@ -1,6 +1,7 @@
 package com.mediassistrover.backend.mapping;
 
 import com.mediassistrover.backend.mapping.SosRouteGrid.Point;
+import java.awt.Shape;
 import java.awt.geom.Path2D;
 import java.util.Arrays;
 import java.util.List;
@@ -17,6 +18,11 @@ final class MapFloorPolygon {
             else path.lineTo(p.x(), p.y());
         }
         path.closePath();
+        excludeCells(grid, path);
+    }
+
+    /** Coordinates in grid cells, including fractional cells. */
+    static void excludeCells(SosRouteGrid grid, Shape path) {
         var bounds = path.getBounds2D();
         int x0 = Math.max(0, (int) Math.floor(bounds.getMinX()));
         int y0 = Math.max(0, (int) Math.floor(bounds.getMinY()));

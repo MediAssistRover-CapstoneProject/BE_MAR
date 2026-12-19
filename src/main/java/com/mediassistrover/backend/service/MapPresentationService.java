@@ -102,6 +102,15 @@ public class MapPresentationService {
             document(row.getPublishedJson()),row.getPublishedAt());
     }
 
+    /** Read within the incident transaction. A draft must never influence a response route. */
+    Optional<Document> fallFloorPlan(FacilityMap map) {
+        var row = presentations.findById(map.getMapId()).orElse(null);
+        if (row == null || row.getPublishedJson() == null) return Optional.empty();
+        if (!map.getAssetHash().equals(row.getSourceAssetHash()))
+            throw new BusinessRuleException("Published floor plan does not match the incident map");
+        return Optional.of(document(row.getPublishedJson()));
+    }
+
     void validate(Document document,Source source) {
         if(!Double.isFinite(document.rotationDegrees()) || document.rotationDegrees() < -180 || document.rotationDegrees() > 180)
             throw new BusinessRuleException("Góc xoay giao diện phải từ -180 đến 180 độ.");
