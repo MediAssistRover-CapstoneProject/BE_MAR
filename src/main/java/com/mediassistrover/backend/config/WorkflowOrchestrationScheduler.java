@@ -42,8 +42,33 @@ public class WorkflowOrchestrationScheduler {
         }
     }
 
+    // Queue only a hint after commit. The generation row and Job lock still own
+    // execution, including when the periodic scan races this thread.
+    private final java.util.Set<java.util.UUID> queued=ConcurrentHashMap.newKeySet();
+    private final ExecutorService steps=new ThreadPoolExecutor(1,1,30,TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(64),Thread.ofPlatform().daemon().name("mar-step-ready").factory());
+
+    @TransactionalEventListener
+    public void onRequested(OrchestrationWorkService.Requested request) {
+        var id=request.jobId();
+        if(!queued.add(id))return;
+        try {
+            steps.execute(()->{
+                // Remove before advancing so a new generation emitted by this
+                // advance or a concurrent ACK can queue the next transaction.
+                queued.remove(id);
+                try {orchestrator.advance(id);}
+                catch(RuntimeException ex) {
+                    log.warn("Job {} deferred to durable scheduler ({})",id,ex.getClass().getSimpleName());
+                }
+            });
+        } catch(RejectedExecutionException ex) {
+            queued.remove(id); // Durable scan owns retries and rejection decisions.
+        }
+    }
+
     @jakarta.annotation.PreDestroy
-    void stopVoiceExecutor(){voiceStops.shutdown();}
+    void stopVoiceExecutor(){voiceStops.shutdown();steps.shutdown();}
 
     @Scheduled(fixedDelayString="${app.workflow.orchestration-delay-ms:500}")
     public void runPending() {

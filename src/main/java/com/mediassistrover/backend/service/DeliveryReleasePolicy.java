@@ -25,6 +25,8 @@ public class DeliveryReleasePolicy {
     private final AuditService audit;
     private final ObjectMapper json;
     private final Clock clock;
+    private final org.springframework.context.ApplicationEventPublisher updates;
+    private final AlertRepository alerts;
 
     public boolean requiresReconciliation(Job job) {
         if(!delivery(job) || cleared(job))return false;
@@ -45,12 +47,43 @@ public class DeliveryReleasePolicy {
     }
 
     public void retain(Job job) {
+        boolean first=!"DELIVERY_HANDOVER_RECOVERY_REQUIRED".equals(job.getErrorCode());
         job.setErrorCode("DELIVERY_HANDOVER_RECOVERY_REQUIRED");
         job.setFailureReason("Delivery cargo and compartment require staff recovery before this robot can take another job");
         if(job.getStatus()==JobStatus.CANCELLED)job.setStopStatus(JobStopStatus.RECOVERY_REQUIRED);
         else job.setStatus(JobStatus.RECOVERY_REQUIRED);
         if(job.getServiceRequest()!=null)job.getServiceRequest().setStatus(ServiceRequestStatus.RECOVERY_REQUIRED);
         if(job.getRobot()!=null)job.getRobot().setStatus(RobotStatus.ERROR);
+        if(first)updates.publishEvent(new DeliverySosHandoverService.CargoChanged(job.getJobId()));
+    }
+
+    /** A terminal trip may still reserve the chassis until the cargo is recovered. */
+    public boolean stoppedReturn(Job job) {
+        JobStep step=job.getSelectedJobStep();
+        if(step==null || !DeliverySosHandoverService.MOVE.equals(step.getStepCodeSnapshot())
+                || !"MOVE".equals(step.getStepTypeSnapshot()) || step.getStatus()!=JobStepStatus.FAILED
+                || job.getRobot()==null || step.getOperationKey()==null)return false;
+        var history=commands.findByJobIdOrderByCreatedAt(job.getJobId());
+        return MqttJobSafety.confirmedMove(job,step,history) && settled(job,history);
+    }
+
+    public boolean settled(Job job,List<RobotCommandOutbox> history) {
+        for(var command:history) {
+            if("RESOLVED_BY_STAFF".equals(command.getState()))continue;
+            if("CANCEL_STEP".equals(command.getCommandType()) && "ABANDONED".equals(command.getState())
+                    && history.stream().anyMatch(execute->"EXECUTE_STEP".equals(execute.getCommandType())
+                    && Objects.equals(execute.getJobStepId(),command.getJobStepId())
+                    && (MqttJobSafety.settledSpeech(execute) || MqttJobSafety.supersededMoveCancel(command,execute))))continue;
+            if(Set.of("PENDING","PUBLISHING","PUBLISHED","ACKNOWLEDGED","STARTED","RECOVERY_REQUIRED").contains(command.getState())
+                    || command.getSendAttempts()>0 && !Boolean.TRUE.equals(command.getPhysicalStopConfirmed())
+                    && !MqttJobSafety.completedWithoutPhysicalStop(command,job.getCancelRequestedAt()))return false;
+        }
+        return true;
+    }
+
+    public boolean canConfirm(Job job) {
+        if(job.getRobot()==null)return false;
+        return missingEvidence(sessions.findById(job.getRobot().getRobotId()).orElse(null),clock.instant())==null;
     }
 
     /** Explicit staff evidence is stored separately from normal delivery milestones and Pi stop evidence. */
@@ -66,34 +99,36 @@ public class DeliveryReleasePolicy {
         robots.findByIdForUpdate(job.getRobot().getRobotId()).orElseThrow();
         var session=sessions.lock(job.getRobot().getRobotId()).orElse(null);
         Instant now=clock.instant();
+        String missing=missingEvidence(session,now);
+        if(missing!=null)throw new BusinessRuleException(missing);
+        if(!settled(job,commands.findByJobIdOrderByCreatedAt(job.getJobId())))
+            throw new BusinessRuleException("Delivery recovery requires committed stop/reconciliation for every Pi operation");
+        recordClearance(job,actor,metadata,session,now);
+    }
+
+    private String missingEvidence(RobotMqttSession session,Instant now) {
         if(session==null || connection.connectionId()==null || session.isClosed() || !session.isHandshakeAccepted()
                 || !connection.instanceId().equals(session.getOwnerInstanceId()) || !connection.connectionId().equals(session.getConnectionId())
                 || !session.isHandshakeAcked() || session.getHelloJson()==null || session.getHelloReceivedAt()==null
                 || session.getLastHeartbeatAt()==null || !session.getLastHeartbeatAt().isAfter(now.minusSeconds(15))
                 || session.getLastHeartbeatAt().isBefore(session.getHelloReceivedAt()))
-            throw new BusinessRuleException("Delivery recovery requires a current HELLO and fresh heartbeat");
+            return "Delivery recovery requires a current HELLO and fresh heartbeat";
         var heartbeat=session.getHeartbeatJson();
         if(heartbeat==null || !"IDLE".equals(heartbeat.path("status").asText()) || !heartbeat.path("activeJobStepId").isNull()
                 || com.mediassistrover.backend.mapping.MappingLifecycleService.reportsOpen(heartbeat.path("mappingSession"))
                 || com.mediassistrover.backend.mapping.MappingLifecycleService.reportsOpen(session.getHelloJson().path("mappingSession")))
-            throw new BusinessRuleException("Delivery recovery requires an idle Pi with no active operation or mapping");
+            return "Delivery recovery requires an idle Pi with no active operation or mapping";
         var odom=heartbeat.path("telemetry").path("odom_speed");
         if(!odom.path("value").isNumber() || odom.path("value").asDouble()<0 || odom.path("value").asDouble()>.01
                 || !odom.path("age_sec").isNumber() || odom.path("age_sec").asDouble()<0 || odom.path("age_sec").asDouble()>.5)
-            throw new BusinessRuleException("Delivery recovery requires fresh stationary odometry");
-        for(var command:commands.findByJobIdOrderByCreatedAt(job.getJobId())) {
-            if ("CANCEL_STEP".equals(command.getCommandType()) && "ABANDONED".equals(command.getState())
-                    && commands.findByJobStepId(command.getJobStepId()).filter(execute->MqttJobSafety.settledSpeech(execute)
-                        || MqttJobSafety.supersededMoveCancel(command,execute)).isPresent()) continue;
-            boolean resolved="RESOLVED_BY_STAFF".equals(command.getState());
-            if(!resolved && (Set.of("PENDING","PUBLISHING","PUBLISHED","ACKNOWLEDGED","STARTED","RECOVERY_REQUIRED").contains(command.getState())
-                    || command.getSendAttempts()>0 && !Boolean.TRUE.equals(command.getPhysicalStopConfirmed())
-                    && !MqttJobSafety.completedWithoutPhysicalStop(command,job.getCancelRequestedAt())))
-                throw new BusinessRuleException("Delivery recovery requires committed stop/reconciliation for every Pi operation");
-        }
+            return "Delivery recovery requires fresh stationary odometry";
         for(var entry:session.getHelloJson().path("states"))
             if(Set.of("ACCEPTED","RUNNING","RECOVERY_REQUIRED").contains(entry.path("status").asText()))
-                throw new BusinessRuleException("Delivery recovery requires a terminal Pi journal");
+                return "Delivery recovery requires a terminal Pi journal";
+        return null;
+    }
+
+    private void recordClearance(Job job,Account actor,RequestMetadata metadata,RobotMqttSession session,Instant now) {
         ObjectNode context=job.getContextJson()!=null && job.getContextJson().isObject()
                 ?(ObjectNode)job.getContextJson().deepCopy():json.createObjectNode();
         var evidence=context.putObject("delivery_recovery").put("job_id",job.getJobId().toString())
@@ -101,10 +136,12 @@ public class DeliveryReleasePolicy {
                 .put("actor_account_id",actor.getAccountId().toString()).put("confirmed_at",now.toString())
                 .put("transport_session_id",session.getTransportSessionId().toString());
         job.setContextJson(context);
+        alerts.findActiveDeliverySosNotices(job.getServiceRequest().getServiceRequestId(),job.getJobId())
+                .forEach(alert -> alert.setStatus(AlertStatus.CLOSED));
         audit.record(actor,"DELIVERY_CARGO_RECOVERY_CONFIRMED","Job",job.getJobId(),null,Map.of("clearance",evidence),metadata);
     }
 
-    private boolean cleared(Job job) {
+    public boolean cleared(Job job) {
         if(job.getContextJson()==null || job.getReconciledByAccount()==null || job.getReconciledAt()==null)return false;
         var evidence=job.getContextJson().path("delivery_recovery");
         return job.getJobId()!=null && job.getJobId().toString().equals(evidence.path("job_id").asText())

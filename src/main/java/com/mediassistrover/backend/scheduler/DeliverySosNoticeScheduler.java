@@ -16,15 +16,22 @@ public class DeliverySosNoticeScheduler {
     private final DeliveryRequestRepository deliveries;
     private final DeliverySosNoticeService notices;
 
+    @org.springframework.transaction.event.TransactionalEventListener
+    public void changed(com.mediassistrover.backend.service.DeliverySosHandoverService.CargoChanged change) {
+        refresh(change.jobId());
+    }
+
+    private void refresh(java.util.UUID id) {
+        try {
+            notices.refresh(id);
+        } catch (RuntimeException ex) {
+            log.warn("Delivery SOS notification deferred for job {} ({})", id, ex.getClass().getSimpleName());
+        }
+    }
+
     // A shift may start/end with no API call. Recover missed changes after a restart as well.
     @Scheduled(fixedDelayString="${app.operations.delivery-sos-duty-scan-ms:2000}")
     public void run() {
-        for (var id : deliveries.findAwaitingSosJobIds()) {
-            try {
-                notices.refresh(id);
-            } catch (RuntimeException ex) {
-                log.warn("Delivery SOS notification deferred for job {} ({})", id, ex.getClass().getSimpleName());
-            }
-        }
+        deliveries.findAwaitingSosJobIds().forEach(this::refresh);
     }
 }

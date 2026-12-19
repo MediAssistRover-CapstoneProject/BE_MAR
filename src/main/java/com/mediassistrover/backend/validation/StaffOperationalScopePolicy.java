@@ -148,7 +148,8 @@ public class StaffOperationalScopePolicy {
                 && alertRecipientRepository.existsByAlertAlertIdAndAccountAccountId(alert.getAlertId(), accountId);
         // The sender/receiver can still read delivery history. Only the routed
         // staff account should see a pending SOS handover invitation.
-        if (alert != null && DeliverySosHandoverService.NOTICE.equals(alert.getNotificationType()))
+        if (alert != null && (DeliverySosHandoverService.NOTICE.equals(alert.getNotificationType())
+                || DeliverySosHandoverService.RETURN_FAILED.equals(alert.getNotificationType())))
             return recipient && alert.getStatus() != AlertStatus.CLOSED;
         boolean requestScope = alert != null && alert.getServiceRequest() != null
                 && isServiceRequestInScope(alert.getServiceRequest(), accountId, now);

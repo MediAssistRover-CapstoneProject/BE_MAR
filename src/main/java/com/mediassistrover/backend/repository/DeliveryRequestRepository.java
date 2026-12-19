@@ -10,10 +10,13 @@ import com.mediassistrover.backend.enums.ServiceRequestStatus;
 public interface DeliveryRequestRepository extends JpaRepository<DeliveryRequest,UUID> {
     @Query("""
             select j.jobId from Job j join j.selectedJobStep s
-            where j.status='RUNNING' and j.cancelRequestedAt is null
-              and s.stepCodeSnapshot='AUTH_SOS' and s.status='RUNNING'
+            where ((j.status='RUNNING' and j.cancelRequestedAt is null
+              and s.stepCodeSnapshot='AUTH_SOS' and s.status='RUNNING')
+              or (j.status='RECOVERY_REQUIRED' or
+                (j.status in ('FAILED','CANCELLED') and j.stopStatus in ('PENDING','RECOVERY_REQUIRED'))))
               and exists (select d from DeliveryRequest d where d.serviceRequestId=j.serviceRequest.serviceRequestId
-                  and d.sosHandoverJobId=j.jobId and d.sosArrivedAt is not null and d.sosRecoveredAt is null)
+                  and d.sosHandoverJobId=j.jobId and d.sosRecoveredAt is null and d.deliveredAt is null
+                  and (d.sosArrivedAt is not null or s.stepCodeSnapshot='MOVE_SOS'))
             order by j.jobId
             """)
     List<UUID> findAwaitingSosJobIds();

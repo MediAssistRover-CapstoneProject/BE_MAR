@@ -441,7 +441,8 @@ class StaffDeliveryRoutingTest {
   final DeliveryRequest delivery=DeliveryRequest.builder().serviceRequestId(request.getServiceRequestId()).serviceRequest(request)
           .pickupPayloadConfirmedAt(clock.instant()).build();
   final RobotMqttSession session=new RobotMqttSession();
-  final DeliveryReleasePolicy policy=new DeliveryReleasePolicy(deliveries,commands,robots,sessions,connection,audit,json,clock);
+  final AlertRepository notices=mock(AlertRepository.class);
+  final DeliveryReleasePolicy policy=new DeliveryReleasePolicy(deliveries,commands,robots,sessions,connection,audit,json,clock,event->{},notices);
   CargoFixture(){
    when(deliveries.findById(request.getServiceRequestId())).thenReturn(Optional.of(delivery));
    when(robots.findByIdForUpdate(robot.getRobotId())).thenReturn(Optional.of(robot));
@@ -480,7 +481,10 @@ class StaffDeliveryRoutingTest {
   when(f.commands.findByJobIdOrderByCreatedAt(f.job.getJobId())).thenReturn(List.of(command));
   assertThrows(BusinessRuleException.class,()->f.policy.confirmCleared(f.job,yes,sender,null));
   command.setState("COMPLETED");command.setPhysicalStopConfirmed(true);
+  var notice=Alert.builder().status(AlertStatus.ACKNOWLEDGED).build();
+  when(f.notices.findActiveDeliverySosNotices(f.request.getServiceRequestId(),f.job.getJobId())).thenReturn(List.of(notice));
   f.policy.confirmCleared(f.job,yes,sender,null);f.job.setReconciledByAccount(sender);f.job.setReconciledAt(clock.instant());
+  assertEquals(AlertStatus.CLOSED,notice.getStatus());
   assertFalse(f.policy.requiresReconciliation(f.job));assertNull(f.delivery.getDeliveredAt());assertNull(f.delivery.getDeliveryPayloadConfirmedAt());
   assertTrue(f.job.getContextJson().path("delivery_recovery").path("cargo_removed").asBoolean());
   verify(audit).record(eq(sender),eq("DELIVERY_CARGO_RECOVERY_CONFIRMED"),eq("Job"),eq(f.job.getJobId()),isNull(),anyMap(),isNull());
@@ -506,6 +510,38 @@ class StaffDeliveryRoutingTest {
   safety.failSettledRecovery(f.job);
   assertEquals(JobStatus.RECOVERY_REQUIRED,f.job.getStatus());assertEquals(RobotStatus.ERROR,f.robot.getStatus());
   assertNull(f.job.getReconciledAt());assertEquals(ServiceRequestStatus.RECOVERY_REQUIRED,f.request.getStatus());
+ }
+
+ @Test void stoppedSosReturnFinishesTripButHoldsCargoUntilItIsRecovered(){
+  var f=new CargoFixture();
+  var step=JobStep.builder().jobStepId(UUID.randomUUID()).operationKey("return-1").jobTask(JobTask.builder().job(f.job).build())
+          .stepTypeSnapshot("MOVE").stepCodeSnapshot("MOVE_SOS").status(JobStepStatus.FAILED).errorCode("NAV_ABORTED").build();
+  f.job.setSelectedJobStep(step);
+  var cmdId=UUID.randomUUID();
+  var result=json.createObjectNode().put("messageId",UUID.randomUUID().toString()).put("correlationId",cmdId.toString())
+          .put("robotId",f.robot.getRobotId().toString()).put("jobId",f.job.getJobId().toString())
+          .put("jobStepId",step.getJobStepId().toString()).put("operationKey","wrong").put("messageType","STEP_ERROR");
+  result.putObject("payload").put("status","FAILED").put("physicalStopConfirmed",true);
+  var payload=json.createObjectNode();payload.putObject("step").put("stepType","MOVE");
+  var command=RobotCommandOutbox.builder().commandId(cmdId).jobStepId(step.getJobStepId()).operationKey("return-1")
+          .robotId(f.robot.getRobotId()).jobId(f.job.getJobId()).state("COMPLETED").physicalStopConfirmed(true)
+          .sendAttempts(1).commandType("EXECUTE_STEP").payloadJson(payload).resultEnvelopeJson(result).build();
+  when(f.commands.findByJobIdOrderByCreatedAt(f.job.getJobId())).thenReturn(List.of(command));
+  assertFalse(f.policy.stoppedReturn(f.job));
+  result.put("operationKey","return-1");
+  assertTrue(f.policy.stoppedReturn(f.job));
+  var orchestrator=mock(WorkflowOrchestratorService.class,CALLS_REAL_METHODS);
+  Map.ofEntries(Map.entry("deliveryRelease",f.policy),Map.entry("mapping",mock(com.mediassistrover.backend.mapping.MappingLifecycleService.class)),
+          Map.entry("steps",mock(JobStepRepository.class)),Map.entry("tasks",mock(JobTaskRepository.class)),
+          Map.entry("events",mock(JobEventRepository.class)),Map.entry("updates",mock(org.springframework.context.ApplicationEventPublisher.class)),
+          Map.entry("json",json),Map.entry("clock",clock))
+          .forEach((key,value)->org.springframework.test.util.ReflectionTestUtils.setField(orchestrator,key,value));
+  org.springframework.test.util.ReflectionTestUtils.invokeMethod(orchestrator,"finish",f.job,TerminalStatus.FAILED);
+  assertEquals(JobStatus.FAILED,f.job.getStatus());
+  assertTrue(f.job.stopOutstanding());assertNotNull(f.job.getStopConfirmedAt());
+  assertEquals(RobotStatus.ERROR,f.robot.getStatus());
+  assertEquals(ServiceRequestStatus.RECOVERY_REQUIRED,f.request.getStatus());
+  assertEquals("NAV_ABORTED",step.getErrorCode());
  }
 
  @Test void failedLoadedDeliveryBecomesRecoveryInsteadOfReturningRobotToTheQueue(){
@@ -535,6 +571,8 @@ class StaffDeliveryRoutingTest {
           Map.entry("robotRepository",f.robots),Map.entry("robotSessions",f.sessions),Map.entry("staffScope",scope),
           Map.entry("accountRepository",accounts),Map.entry("mapping",mock(com.mediassistrover.backend.mapping.MappingLifecycleService.class)),
           Map.entry("eventRepository",mock(JobEventRepository.class)),Map.entry("mapper",mock(RequestJobMapper.class)),
+          Map.entry("updates",mock(org.springframework.context.ApplicationEventPublisher.class)),
+          Map.entry("handover",mock(DeliverySosHandoverService.class)),
           Map.entry("auditService",audit),Map.entry("objectMapper",json),Map.entry("clock",clock))
           .forEach((key,value)->org.springframework.test.util.ReflectionTestUtils.setField(service,key,value));
   var outcome=com.mediassistrover.backend.dto.job.request.JobRequests.ReconcileOutcome.RESUME_AS_FAILED;

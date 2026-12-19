@@ -150,7 +150,7 @@ public class MqttJobSafety {
                 && "MOVE".equals(execute.getPayloadJson().at("/step/stepType").asText()) && executeStop(execute);
     }
 
-    private static boolean confirmedMove(Job job,JobStep step,List<RobotCommandOutbox> history) {
+    public static boolean confirmedMove(Job job,JobStep step,List<RobotCommandOutbox> history) {
         RobotCommandOutbox execute=history.stream().filter(c->step.getJobStepId().equals(c.getJobStepId())
                 && "EXECUTE_STEP".equals(c.getCommandType())).findFirst().orElse(null);
         if (execute==null || execute.getSendAttempts()<1 || !"COMPLETED".equals(execute.getState())

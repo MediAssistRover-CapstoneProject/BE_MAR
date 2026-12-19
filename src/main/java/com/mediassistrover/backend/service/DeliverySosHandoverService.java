@@ -21,6 +21,8 @@ import java.util.*;
 
 @Service @RequiredArgsConstructor
 public class DeliverySosHandoverService {
+    public record CargoChanged(UUID jobId) { }
+    public static final String RETURN_FAILED = "DELIVERY_SOS_RETURN_FAILED";
     public static final String KEY = "DELIVERY_SOS_HANDOVER";
     public static final String PREPARE = "PREPARE_SOS";
     public static final String ARRIVAL = "ARRIVAL_SOS";
@@ -93,8 +95,9 @@ public class DeliverySosHandoverService {
         Account actor = scope.requireCurrentStaffOrAdmin(principal);
         DeliveryRequest delivery = delivery(job);
         boolean bound = job.getJobId().equals(delivery.getSosHandoverJobId());
-        if (!scope.canAccessJob(job, principal) && (!bound || delivery.getSosArrivedAt() == null
-                || responder(delivery).filter(a -> a.getAccountId().equals(actor.getAccountId())).isEmpty()))
+        if (!scope.canAccessJob(job, principal) && (!bound ||
+                (delivery.getSosArrivedAt() == null && !recoverable(job, delivery))
+                || dutyResponder(delivery).filter(a -> a.getAccountId().equals(actor.getAccountId())).isEmpty()))
             throw new AccessDeniedException("Delivery handover is outside your scope");
         var endpoint = delivery.getSosHandoverEndpoint();
         JobStep current = job.getSelectedJobStep();
@@ -136,8 +139,45 @@ public class DeliverySosHandoverService {
     }
 
     public Optional<Account> responder(DeliveryRequest delivery) {
+        if (delivery.getSosArrivedAt() == null) return Optional.empty();
+        return dutyResponder(delivery);
+    }
+
+    /** The on-duty staff may retrieve stranded cargo. Only a proven arrival can grant an unlock. */
+    @Transactional(readOnly = true)
+    public boolean canRecoverCargo(Job job, AccountPrincipal actor) {
+        if (actor == null || actor.role() != Role.STAFF || !heldDelivery(job)) return false;
+        Account current = scope.requireCurrentStaffOrAdmin(actor);
+        return deliveries.findById(job.getServiceRequest().getServiceRequestId())
+                .filter(d -> recoverable(job, d))
+                .flatMap(this::dutyResponder)
+                .filter(a -> current.getAccountId().equals(a.getAccountId())).isPresent();
+    }
+
+    static boolean heldDelivery(Job job) {
+        return job != null && job.getServiceRequest() != null
+                && job.getServiceRequest().getRequestType() == ServiceRequestType.DELIVERY
+                && (job.getStatus() == JobStatus.RECOVERY_REQUIRED || job.stopOutstanding()
+                    && (job.getStatus() == JobStatus.FAILED || job.getStatus() == JobStatus.CANCELLED));
+    }
+
+    static boolean recoverable(Job job, DeliveryRequest d) {
+        if (!heldDelivery(job) || job.getRobot() == null || job.getMap() == null || job.getMap().getMapId() == null
+                || job.getJobId() == null || !job.getJobId().equals(d.getSosHandoverJobId())
+                || !d.getServiceRequestId().equals(job.getServiceRequest().getServiceRequestId())
+                || d.getMap() == null || !job.getMap().getMapId().equals(d.getMap().getMapId())
+                || d.getPickedUpAt() == null || d.getSosRecoveredAt() != null || d.getDeliveredAt() != null
+                || d.getSosHandoverEndpoint() == null || d.getSosHandoverEndpoint().getMap() == null
+                || !job.getMap().getMapId().equals(d.getSosHandoverEndpoint().getMap().getMapId())) return false;
+        var step = job.getSelectedJobStep();
+        return d.getSosArrivedAt() != null || step != null && MOVE.equals(step.getStepCodeSnapshot())
+                && "MOVE".equals(step.getStepTypeSnapshot()) && step.getJobTask() != null
+                && step.getJobTask().getJob() != null && job.getJobId().equals(step.getJobTask().getJob().getJobId());
+    }
+
+    Optional<Account> dutyResponder(DeliveryRequest delivery) {
         var endpoint = delivery.getSosHandoverEndpoint();
-        if (endpoint == null || endpoint.getRoom() == null || delivery.getSosArrivedAt() == null || delivery.getSosRecoveredAt() != null
+        if (endpoint == null || endpoint.getRoom() == null || delivery.getSosRecoveredAt() != null
                 || !endpoint.isActive() || !endpoint.isAccessible()) return Optional.empty();
         var current = routing.resolve(delivery.getMap(), clock.instant(), null);
         return endpoint.getRoom().getRoomId().equals(current.roomId()) ? Optional.ofNullable(current.responder()) : Optional.empty();
@@ -215,6 +255,27 @@ public class DeliverySosHandoverService {
     }
 
     public static final String NOTICE = "DELIVERY_SOS_HANDOVER_ARRIVED";
+
+    void publishReturnFailure(Job job, DeliveryRequest d, Optional<Account> assigned, UUID previousAlert,
+                              Optional<RobotLocationHistory> lastPose) {
+        String key = "DELIVERY:" + job.getJobId() + ":RETURN_FAILED" + (previousAlert == null ? "" : ":" + previousAlert);
+        var recipients = json.createArrayNode().add(assigned.map(a -> a.getAccountId().toString()).orElse(Role.ADMIN.name()));
+        var move = job.getSelectedJobStep();
+        var data = json.createObjectNode().put("job_id", job.getJobId().toString())
+                .put("delivery_request_id", d.getServiceRequestId().toString())
+                .put("robot_id", job.getRobot().getRobotId().toString())
+                .put("map_id", job.getMap().getMapId().toString())
+                .put("endpoint_id", d.getSosHandoverEndpoint().getEndpointId().toString())
+                .put("error_code", move.getErrorCode());
+        lastPose.filter(p -> "map".equals(p.getFrameId()) && p.getCapturedAt() != null
+                        && p.getXM() != null && p.getYM() != null && !p.getCapturedAt().isAfter(clock.instant())
+                        && job.getStartedAt() != null && !p.getCapturedAt().isBefore(job.getStartedAt()))
+                .ifPresent(p -> data.putObject("last_known_position").put("x_m", p.getXM()).put("y_m", p.getYM())
+                        .put("captured_at", p.getCapturedAt().toString()));
+        alerts.createSystemAlert(key, RETURN_FAILED, AlertSeverity.WARNING,
+                "Robot chưa về tới phòng SOS. Cần kiểm tra hàng tại robot sau khi xác nhận robot đã dừng.",
+                data, null, job.getServiceRequest(), move, null, false, AlertAckPolicy.ANY, null, recipients);
+    }
 
     void publishArrival(Job job, JobStep arrival, DeliveryRequest d, Optional<Account> assigned, UUID previousAlert) {
         // The predecessor makes a rotation A -> B -> A a new notice. Replaying

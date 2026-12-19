@@ -60,7 +60,7 @@ class PatrolHandoffIntegrationTest {
         var deliveries = mock(DeliveryRequestRepository.class);
         when(deliveries.findById(request.getServiceRequestId())).thenReturn(Optional.of(cargo));
         var release = new DeliveryReleasePolicy(deliveries, f.commands, f.robots, f.sessions, mock(MqttConnectionState.class),
-                mock(AuditService.class), f.json, Clock.fixed(f.now, ZoneOffset.UTC));
+                mock(AuditService.class), f.json, Clock.fixed(f.now, ZoneOffset.UTC),event->{},mock(AlertRepository.class));
         assertTrue(release.requiresReconciliation(delivery));
         scheduler.reconcile();
         assertEquals(JobStatus.SUSPENDED, f.job.getStatus());

@@ -106,13 +106,20 @@ public class MqttOperationControlService {
             completeStopped(job,step,execute,reason);return !"STEP_TIMEOUT".equals(reason);
         }
         var cancel=commands.findByJobStepIdAndCommandType(step.getJobStepId(),"CANCEL_STEP").orElse(null);
-        if(cancel==null) {
+        boolean remote = recheck && job.getStatus()==JobStatus.CANCELLED && job.stopOutstanding()
+                && "JOB_CANCEL".equals(reason) && "MOVE".equals(step.getStepTypeSnapshot())
+                && job.getSelectedJobStep()!=null && step.getJobStepId().equals(job.getSelectedJobStep().getJobStepId())
+                && session!=null && registry.observationFresh(session) && !mapping.open(job.getJobId())
+                && canRequestMoveStop(job,step,execute,session);
+        boolean creating = cancel==null;
+        if(creating) {
             if(session==null) {safety.recovery(job,"Cannot cancel without a known MQTT session");return true;}
             UUID id=UUID.randomUUID();
             ObjectNode payload=wire.object().put("protocolVersion","1.0").put("contract","MAR-STEP-2").put("messageType","COMMAND")
                     .put("commandId",id.toString()).put("correlationId",id.toString()).put("robotId",job.getRobot().getRobotId().toString())
                     .put("transportSessionId",session.getTransportSessionId().toString()).put("commandType","CANCEL_STEP").put("expiresAt",now.plusSeconds(properties.getCommandTtlSec()).toString())
                     .put("jobId",job.getJobId().toString()).put("jobStepId",step.getJobStepId().toString());
+            if(remote) attachMoveStop(payload,execute,session);
             contracts.command(payload);
             cancel=commands.save(RobotCommandOutbox.builder().commandId(id).commandType("CANCEL_STEP").jobId(job.getJobId()).jobStepId(step.getJobStepId())
                     .robotId(job.getRobot().getRobotId()).operationKey(step.getOperationKey()).interruptionReason(reason).payloadJson(payload)
@@ -128,7 +135,8 @@ public class MqttOperationControlService {
                     && Set.of("REJECTED","RECOVERY_REQUIRED").contains(cancel.getState())
                     && java.util.stream.StreamSupport.stream(session.getHelloJson().path("capabilities").spliterator(),false)
                             .anyMatch(capability->"cancel-stop-recheck-v1".equals(capability.asText()));
-            boolean renew=(newTransport && (cancel.getAcknowledgedAt()==null || retryRejectedMove))
+            boolean renew=(!creating && remote && !Set.of("ABANDONED","STOP_CONFIRMED","RESOLVED_BY_STAFF").contains(cancel.getState()))
+                    || (newTransport && (cancel.getAcknowledgedAt()==null || retryRejectedMove))
                     || recheck && retryRejectedMove;
             // A step started after this HELLO can instead be identified by its committed acceptance
             // on this exact transport. After a reconnect only the Pi journal can identify the step.
@@ -140,11 +148,18 @@ public class MqttOperationControlService {
                         && job.getJobId().toString().equals(state.path("jobId").asText())
                         && step.getOperationKey().equals(state.path("operationKey").asText())) {known=true;break;}
             }
-            if(renew && known) {
+            if(renew && (known || remote)) {
                 var payload=((ObjectNode)cancel.getPayloadJson()).deepCopy();
                 payload.put("transportSessionId",session.getTransportSessionId().toString());
-                payload.put("expiresAt",now.plusSeconds(properties.getCommandTtlSec()).toString());
-                cancel.setPayloadJson(payload);cancel.setExpiresAt(now.plusSeconds(properties.getCommandTtlSec()));
+                Instant expires=now.plusSeconds(properties.getCommandTtlSec());
+                if(remote && !expires.isAfter(cancel.getExpiresAt())) expires=cancel.getExpiresAt().plusMillis(1);
+                payload.put("expiresAt",expires.toString());
+                payload.remove("remoteMoveStop");
+                if(remote) {
+                    attachMoveStop(payload,execute,session);
+                    contracts.command(payload);
+                }
+                cancel.setPayloadJson(payload);cancel.setExpiresAt(expires);
                 cancel.setState("PENDING");cancel.setLastPublishAt(null);
                 cancel.setAcknowledgedAt(null);
                 updates.publishEvent(new MqttDurablePublisher.CommandQueued(cancel.getCommandId()));
@@ -157,6 +172,36 @@ public class MqttOperationControlService {
             if(session==null || session.isClosed())safety.recovery(job,"Cancel waits for disconnected operation recovery");
         }
         return true;
+    }
+
+    /** An explicit admin retry may ask the current worker to prove a stopped MOVE.
+     * This never grants navigation authority or replays EXECUTE_STEP. */
+    private boolean canRequestMoveStop(Job job,JobStep step,RobotCommandOutbox execute,RobotMqttSession session) {
+        var hello=session.getHelloJson();
+        if(hello==null || session.getProducerSessionId()==null || session.getTransportSessionId()==null
+                || !job.getRobot().getRobotId().equals(session.getRobotId())
+                || !"EXECUTE_STEP".equals(execute.getCommandType()) || execute.getCommandId()==null
+                || !job.getJobId().equals(execute.getJobId()) || !step.getJobStepId().equals(execute.getJobStepId())
+                || !session.getRobotId().equals(execute.getRobotId()) || !step.getOperationKey().equals(execute.getOperationKey())
+                || Boolean.TRUE.equals(execute.getPhysicalStopConfirmed()) || execute.getPayloadJson()==null
+                || !"MOVE".equals(execute.getPayloadJson().at("/step/stepType").asText())
+                || java.util.stream.StreamSupport.stream(hello.path("capabilities").spliterator(),false)
+                        .noneMatch(c->"remote-move-stop-v1".equals(c.asText()))) return false;
+        for(var entry:hello.path("states")) {
+            if(!step.getJobStepId().toString().equals(entry.path("jobStepId").asText()))continue;
+            return job.getJobId().toString().equals(entry.path("jobId").asText())
+                    && step.getOperationKey().equals(entry.path("operationKey").asText())
+                    && "RECOVERY_REQUIRED".equals(entry.path("status").asText());
+        }
+        return execute.getAcknowledgedAt()!=null && session.getTransportSessionId().toString()
+                .equals(execute.getPayloadJson().path("transportSessionId").asText())
+                && (step.getStatus()==JobStepStatus.RECOVERY_REQUIRED || "RECOVERY_REQUIRED".equals(execute.getState()));
+    }
+
+    private void attachMoveStop(ObjectNode payload,RobotCommandOutbox execute,RobotMqttSession session) {
+        payload.putObject("remoteMoveStop").put("operationKey",execute.getOperationKey())
+                .put("executeCommandId",execute.getCommandId().toString())
+                .put("producerSessionId",session.getProducerSessionId().toString());
     }
 
     public void retireSpeechCancellation(RobotCommandOutbox execute) {
@@ -190,6 +235,7 @@ public class MqttOperationControlService {
             // Closing stops server heartbeats and makes the same worker re-handshake its journal.
             session.setDispatchReady(false);
             session.setClosed(true);
+            updates.publishEvent(new MqttMaintenanceScheduler.Reconnect(session.getRobotId(),session.getTransportSessionId()));
             if(confirmedAt!=null)MqttSessionRegistry.waitForIdleAfterStop(session,confirmedAt);
             else session.setFailureReason("Recovery closed; new HELLO/heartbeat required before dispatch");
         }
@@ -223,6 +269,7 @@ public class MqttOperationControlService {
         if(execute!=null && !Set.of("ABANDONED","RESOLVED_BY_STAFF").contains(execute.getState()))execute.setState("COMPLETED");
         if(job.getStatus()==JobStatus.CANCELLED && job.getStopStatus()!=null) {
             if(execute!=null)execute.setPhysicalStopConfirmed(true);
+            updates.publishEvent(new JobCancellationService.StopReceived(job.getJobId()));
             wakeups.request(job);updates.publishEvent(new RuntimeChanged(job.getJobId()));return;
         }
         boolean selected=job.getSelectedJobStep()!=null && job.getSelectedJobStep().getJobStepId().equals(step.getJobStepId());

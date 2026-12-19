@@ -18,6 +18,7 @@ class VoicePatrolOrchestrationTest {
         var orchestrator=mock(WorkflowOrchestratorService.class);
         var scheduler=new WorkflowOrchestrationScheduler(null,orchestrator,null,null,null,null,null);
         var stop=new VoicePatrolStop(UUID.randomUUID(),UUID.randomUUID());
+        var ready=new com.mediassistrover.backend.service.OrchestrationWorkService.Requested(UUID.randomUUID());
         try (var context=new AnnotationConfigApplicationContext()) {
             context.registerBean(TransactionalEventListenerFactory.class);
             context.registerBean(WorkflowOrchestrationScheduler.class,()->scheduler);
@@ -27,6 +28,7 @@ class VoicePatrolOrchestrationTest {
                 TransactionSynchronizationManager.initSynchronization();
                 try {
                     context.publishEvent(stop);
+                    context.publishEvent(ready);
                     verifyNoInteractions(orchestrator);
                     TransactionSynchronizationUtils.triggerAfterCompletion(outcome);
                 } finally {
@@ -35,8 +37,10 @@ class VoicePatrolOrchestrationTest {
                 }
             }
             verify(orchestrator,timeout(1500)).advanceVoiceStop(stop);
+            verify(orchestrator,timeout(1500)).advance(ready.jobId());
             scheduler.stopVoiceExecutor();
             scheduler.onVoiceStop(stop);
+            scheduler.onRequested(ready);
             verifyNoMoreInteractions(orchestrator);
         }
     }

@@ -13,6 +13,7 @@ import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.time.*;
@@ -28,6 +29,8 @@ class MoveStopRecoveryTest {
     private final MqttContractValidator contracts=new MqttContractValidator();
     private final UUID robotId=UUID.randomUUID(), jobId=UUID.randomUUID(), stepId=UUID.randomUUID();
     private final UUID producer=UUID.randomUUID(), transport=UUID.randomUUID();
+    private final Account admin=Account.builder().accountId(UUID.randomUUID()).role(Role.ADMIN).build();
+    private final RequestMetadata metadata=new RequestMetadata("127.0.0.1","test","stop-move");
     private final Robot robot=Robot.builder().robotId(robotId).status(RobotStatus.BUSY).build();
     private final JobTask task=JobTask.builder().status(JobTaskStatus.RUNNING).build();
     private final JobStep step=JobStep.builder().jobStepId(stepId).jobTask(task).status(JobStepStatus.RUNNING)
@@ -138,6 +141,54 @@ class MoveStopRecoveryTest {
         return first.messageId();
     }
 
+    private ObjectNode recoveringMoveWithoutCancel() {
+        when(commands.findByJobStepIdAndCommandType(stepId,"CANCEL_STEP")).thenReturn(Optional.empty());
+        when(commands.findByJobIdOrderByCreatedAt(jobId)).thenReturn(List.of(execute));
+        when(commands.save(any(RobotCommandOutbox.class))).thenAnswer(call->call.getArgument(0));
+        var hello=wire.object();
+        hello.putArray("capabilities").add("cancel-stop-recheck-v1").add("remote-move-stop-v1");
+        hello.putArray("enabledStepTypes").add("MOVE");
+        hello.putArray("states").addObject().put("jobId",jobId.toString()).put("jobStepId",stepId.toString())
+                .put("operationKey",step.getOperationKey()).put("status","RECOVERY_REQUIRED");
+        link.setHelloJson(hello);
+        link.setHelloReceivedAt(now.minusSeconds(1));
+        uncertain();
+        assertTrue(registry.observationFresh(link));
+        return hello;
+    }
+
+    private RobotCommandOutbox queuedCancel() {
+        var saved=ArgumentCaptor.forClass(RobotCommandOutbox.class);
+        verify(commands).save(saved.capture());
+        var row=saved.getValue();
+        assertEquals("CANCEL_STEP",row.getCommandType());
+        assertEquals("PENDING",row.getState());
+        contracts.command(row.getPayloadJson());
+        when(commands.lock(row.getCommandId())).thenReturn(Optional.of(row));
+        when(commands.findByJobStepIdAndCommandType(stepId,"CANCEL_STEP")).thenReturn(Optional.of(row));
+        when(commands.findByJobIdOrderByCreatedAt(jobId)).thenReturn(List.of(execute,row));
+        return row;
+    }
+
+    private void assertRemoteMoveStop(RobotCommandOutbox row) {
+        contracts.command(row.getPayloadJson());
+        assertEquals(transport.toString(),row.getPayloadJson().path("transportSessionId").asText());
+        assertEquals(wire.object().put("executeCommandId",execute.getCommandId().toString())
+                        .put("operationKey",step.getOperationKey()).put("producerSessionId",producer.toString()),
+                row.getPayloadJson().path("remoteMoveStop"));
+        assertTrue(job.stopOutstanding());
+        assertFalse(execute.getPhysicalStopConfirmed());
+        assertFalse(link.isDispatchReady());
+    }
+
+    private ObjectNode publishedCancelAck(RobotCommandOutbox row) {
+        row.setSendAttempts(row.getSendAttempts()+1);
+        row.setState("PUBLISHED");
+        row.setLastPublishAt(now);
+        return wire.object().put("commandId",row.getCommandId().toString()).put("commandType","CANCEL_STEP")
+                .put("accepted",true).put("status","CANCELLED").put("physicalStopConfirmed",true);
+    }
+
     private void requiresNewIdle() {
         assertFalse(link.isDispatchReady());
         assertFalse(link.isClosed());
@@ -202,6 +253,102 @@ class MoveStopRecoveryTest {
         assertEquals("PATH_UNAVAILABLE",job.getErrorCode());
         verify(commands,never()).save(any());
         requiresNewIdle();
+    }
+
+    @ParameterizedTest @ValueSource(booleans={false,true})
+    void adminStopTargetsOriginalMoveAndRequiresConfirmedAck(boolean previouslyRejected) {
+        recoveringMoveWithoutCancel();
+        cancellation.cancel(job,admin,"stop",metadata,!previouslyRejected);
+        var row=queuedCancel();
+        if(previouslyRejected) {
+            assertFalse(row.getPayloadJson().has("remoteMoveStop"));
+            var priorExpiry=row.getExpiresAt();
+            var rejected=publishedCancelAck(row).put("accepted",false).put("status","RECOVERY_REQUIRED")
+                    .put("physicalStopConfirmed",false);
+            runtime.apply(job,event("COMMAND_ACK",row,rejected));
+            cancellation.advance(jobId);
+            assertEquals("REJECTED",row.getState());
+            assertEquals(JobStopStatus.RECOVERY_REQUIRED,job.getStopStatus());
+            assertFalse(row.getPayloadJson().has("remoteMoveStop"));
+            cancellation.cancel(job,admin,"retry stop",metadata,true);
+            verify(commands,times(1)).save(any(RobotCommandOutbox.class));
+            assertEquals("PENDING",row.getState());
+            assertTrue(row.getExpiresAt().isAfter(priorExpiry));
+            assertNull(row.getAcknowledgedAt());
+            assertNull(row.getLastPublishAt());
+        }
+        assertRemoteMoveStop(row);
+        var stopped=event("COMMAND_ACK",row,publishedCancelAck(row));
+        runtime.apply(job,stopped);
+        cancellation.advance(jobId);
+        assertEquals(wire.tree(stopped),row.getResultEnvelopeJson());
+        assertEquals("STOP_CONFIRMED",row.getState());
+        assertTrue(row.getPhysicalStopConfirmed());
+        assertEquals("COMPLETED",execute.getState());
+        assertTrue(execute.getPhysicalStopConfirmed());
+        assertEquals(JobStatus.CANCELLED,job.getStatus());
+        assertEquals(JobStepStatus.CANCELLED,step.getStatus());
+        assertEquals(JobStopStatus.CONFIRMED,job.getStopStatus());
+        assertEquals(now,job.getStopConfirmedAt());
+        requiresNewIdle();
+    }
+
+    @ParameterizedTest @ValueSource(strings={"rejected","unconfirmed","contradictory","nonterminal"})
+    void remoteCancelAckWithoutConsistentStopEvidenceKeepsRobotHeld(String evidence) {
+        recoveringMoveWithoutCancel();
+        cancellation.cancel(job,admin,"stop",metadata,true);
+        var row=queuedCancel();
+        assertRemoteMoveStop(row);
+        var payload=publishedCancelAck(row);
+        switch(evidence) {
+            case "rejected" -> payload.put("accepted",false);
+            case "unconfirmed" -> payload.put("physicalStopConfirmed",false);
+            case "contradictory" -> payload.putObject("result").put("physicalStopConfirmed",false);
+            case "nonterminal" -> payload.put("status","RECOVERY_REQUIRED");
+        }
+        runtime.apply(job,event("COMMAND_ACK",row,payload));
+        cancellation.advance(jobId);
+        assertEquals("rejected".equals(evidence)?"REJECTED":"RECOVERY_REQUIRED",row.getState());
+        assertEquals(JobStatus.CANCELLED,job.getStatus());
+        assertEquals(JobStopStatus.RECOVERY_REQUIRED,job.getStopStatus());
+        assertNull(job.getStopConfirmedAt());
+        assertFalse(execute.getPhysicalStopConfirmed());
+        assertEquals(RobotStatus.ERROR,robot.getStatus());
+        assertFalse(link.isDispatchReady());
+    }
+
+    @ParameterizedTest @ValueSource(strings={"scheduler","legacy","stale","wrongOperation","running"})
+    void ordinaryCancelOmitsRemoteStopWithoutExplicitRecheckOrMatchingRecovery(String scenario) {
+        var hello=recoveringMoveWithoutCancel();
+        switch(scenario) {
+            case "legacy" -> hello.putArray("capabilities").add("cancel-stop-recheck-v1");
+            case "stale" -> link.setLastHeartbeatAt(now.minusSeconds(30));
+            case "wrongOperation" -> ((ObjectNode)hello.at("/states/0")).put("operationKey","move:2");
+            case "running" -> ((ObjectNode)hello.at("/states/0")).put("status","RUNNING");
+        }
+        if("scheduler".equals(scenario)) {
+            job.setStatus(JobStatus.CANCELLED);
+            job.setStopStatus(JobStopStatus.RECOVERY_REQUIRED);
+            job.setCancelRequestedAt(now);
+            cancellation.advance(jobId);
+        } else cancellation.cancel(job,admin,"stop",metadata,true);
+        assertFalse(queuedCancel().getPayloadJson().has("remoteMoveStop"));
+        assertTrue(job.stopOutstanding());
+        assertFalse(execute.getPhysicalStopConfirmed());
+    }
+
+    @Test void schedulerDoesNotCarryRemoteStopAcrossTransports() {
+        recoveringMoveWithoutCancel();
+        cancellation.cancel(job,admin,"stop",metadata,true);
+        var row=queuedCancel();
+        assertRemoteMoveStop(row);
+        link.setTransportSessionId(UUID.randomUUID());
+        cancellation.advance(jobId);
+        contracts.command(row.getPayloadJson());
+        assertEquals(link.getTransportSessionId().toString(),row.getPayloadJson().path("transportSessionId").asText());
+        assertFalse(row.getPayloadJson().has("remoteMoveStop"));
+        assertTrue(job.stopOutstanding());
+        assertFalse(execute.getPhysicalStopConfirmed());
     }
 
     @ParameterizedTest @ValueSource(strings={"mapping","robotMapping","cargo","anotherJob","unsettled","manual"})

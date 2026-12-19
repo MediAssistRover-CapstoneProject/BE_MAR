@@ -235,6 +235,7 @@ public class MqttOperationRecoveryService {
         }
         // An inspection is separate evidence. Never set Pi hardware verified/physicalStopConfirmed from client data.
         if(!rejectedOnly) {job.getRobot().setStatus(RobotStatus.STARTING);session.setDispatchReady(false);session.setClosed(true);session.setFailureReason("Recovery closed; new HELLO/heartbeat required before dispatch");}
+        if(!rejectedOnly)updates.publishEvent(new MqttMaintenanceScheduler.Reconnect(session.getRobotId(),session.getTransportSessionId()));
         UUID id=UUID.randomUUID();var response=wire.object().put("receiptId",id.toString()).put("jobId",jobId.toString()).put("jobStepId",stepId.toString())
                 .put("status",status.name()).put("stepStatus",step.getStatus().name()).put("evidence",request.evidence().name()).put("actorAccountId",actor.getAccountId().toString()).put("requiresNewHello",!rejectedOnly);
         receipts.save(MqttOperationRecoveryReceipt.builder().receiptId(id).jobStepId(stepId).actorAccountId(actor.getAccountId()).idempotencyKey(key).requestJson(body).responseJson(response).createdAt(now).build());

@@ -14,6 +14,7 @@ import java.util.*;
 /** Logical cancellation never substitutes for physical stop evidence. Caller owns the Job lock. */
 @Service @RequiredArgsConstructor
 public class JobCancellationService {
+    public record StopReceived(UUID jobId) {}
     private final JobRepository jobs;
     private final JobStepRepository steps;
     private final JobTaskRepository tasks;

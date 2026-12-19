@@ -37,6 +37,8 @@ public class JobServiceImpl implements JobService {
     private final PatrolJobStateService patrolStates;
     private final JobCancellationService cancellation;
     private final DeliveryReleasePolicy deliveryRelease;
+    private final org.springframework.context.ApplicationEventPublisher updates;
+    private final DeliverySosHandoverService handover;
 
     private void reconcileStoppedMappingWait(Job job,JobStatus terminal) {
         if(!mapping.open(job.getJobId()))return;
@@ -92,20 +94,25 @@ public class JobServiceImpl implements JobService {
     }
     @Override @Transactional
     public JobResponse reconcile(UUID id,ReconcileJobRequest r,AccountPrincipal a,RequestMetadata md) {
-        Job j=jobRepository.lockById(id).orElseThrow(()->new ResourceNotFoundException("Job not found"));scope(j,a);
-        boolean cancelledCargo=j.getStatus()==JobStatus.CANCELLED && j.stopOutstanding() && deliveryRelease.requiresReconciliation(j);
-        if(j.getStatus()!=JobStatus.RECOVERY_REQUIRED && !cancelledCargo)throw new BusinessRuleException("Only a recovery Job or cancelled delivery with unresolved cargo can be reconciled");
+        Job j=jobRepository.lockById(id).orElseThrow(()->new ResourceNotFoundException("Job not found"));
+        JobStatus previous=j.getStatus();
+        boolean cargo=(previous==JobStatus.CANCELLED || previous==JobStatus.FAILED || previous==JobStatus.RECOVERY_REQUIRED)
+                && deliveryRelease.requiresReconciliation(j);
+        if(!cargo || r.deliveryRecovery()==null || !handover.canRecoverCargo(j,a))scope(j,a);
+        if(previous!=JobStatus.RECOVERY_REQUIRED && !(cargo && j.stopOutstanding()))throw new BusinessRuleException("Only a recovery Job or held delivery can be reconciled");
         if(j.isBeOrchestrated() && mqttCommands.existsUnreconciledByJobId(id))throw new BusinessRuleException("MQTT recovery requires operation/stop reconciliation via the operation recovery API; generic Job reconciliation cannot release this robot");
-        JobStatus next=j.getCancelRequestedAt()!=null || r.outcome()==ReconcileOutcome.CONFIRM_CANCELLED?JobStatus.CANCELLED:JobStatus.FAILED;
+        JobStatus next=previous==JobStatus.FAILED ? JobStatus.FAILED :
+                previous==JobStatus.CANCELLED || j.getCancelRequestedAt()!=null || r.outcome()==ReconcileOutcome.CONFIRM_CANCELLED?JobStatus.CANCELLED:JobStatus.FAILED;
         reconcileStoppedMappingWait(j,next);
         deliveryRelease.confirmCleared(j,r.deliveryRecovery(),account(a.accountId()),md);
         j.setStatus(next);j.setReconciledByAccount(account(a.accountId()));j.setReconciledAt(Instant.now(clock));
         j.setReconciliationNote(r.note());j.setEndedAt(Instant.now(clock));
-        if(cancelledCargo){j.setStopStatus(JobStopStatus.CONFIRMED);j.setStopConfirmedAt(Instant.now(clock));}
+        if(cargo){j.setStopStatus(JobStopStatus.CONFIRMED);j.setStopConfirmedAt(Instant.now(clock));}
         if(j.getServiceRequest()!=null){j.getServiceRequest().setStatus(next==JobStatus.CANCELLED?ServiceRequestStatus.CANCELLED:ServiceRequestStatus.FAILED);j.getServiceRequest().setCompletedAt(Instant.now(clock));}
         if(j.getRobot()!=null&&Set.of(RobotStatus.BUSY,RobotStatus.ERROR).contains(j.getRobot().getStatus()))j.getRobot().setStatus(RobotStatus.STARTING);
         requireNewMqttHello(j);
-        event(j,a,"JOB_RECONCILED",JobStatus.RECOVERY_REQUIRED.name(),next.name(),objectMapper.createObjectNode().put("note",r.note()));
+        event(j,a,"JOB_RECONCILED",previous.name(),next.name(),objectMapper.createObjectNode().put("note",r.note()));
+        updates.publishEvent(new RuntimeChanged(id));
         audit(a,"JOB_RECONCILED",j,md);return mapper.toResponse(j);
     }
 
@@ -118,6 +125,7 @@ public class JobServiceImpl implements JobService {
             // The previous HELLO can retain a block from the now-closed recovery Job.
             session.setDispatchReady(false);session.setClosed(true);
             session.setFailureReason("Recovery closed; new HELLO/heartbeat required before dispatch");
+            updates.publishEvent(new com.mediassistrover.backend.mqtt.MqttMaintenanceScheduler.Reconnect(session.getRobotId(),session.getTransportSessionId()));
         }
     }
     @Override @Transactional public JobResponse assignRobot(UUID id,UUID robotId,AccountPrincipal a,RequestMetadata md){Job j=jobRepository.lockById(id).orElseThrow(()->new ResourceNotFoundException("Job not found"));if(j.getStatus()!=JobStatus.QUEUED||j.getAcceptedAt()!=null)throw new BusinessRuleException("Robot can only be assigned before acceptance");Robot robot=robotRepository.findByIdForUpdate(robotId).orElseThrow(()->new ResourceNotFoundException("Robot not found: "+robotId));if(robot.getStatus()!=RobotStatus.IDLE||!jobRepository.findByRobotRobotIdAndStatusIn(robotId,List.of(JobStatus.QUEUED,JobStatus.ACCEPTED,JobStatus.RUNNING,JobStatus.RECOVERY_REQUIRED)).stream().filter(x->!x.getJobId().equals(id)).toList().isEmpty())throw new ConflictException("Robot is not available");if(!readiness.acceptsRobot(j.getWorkflow(),robot))throw new BusinessRuleException("Selected robot does not support this workflow transport");j.setRobot(robot);if(!j.isBeOrchestrated()){j.setDispatchCommandId(UUID.randomUUID());j.setDispatchExpiresAt(Instant.now(clock).plusSeconds(60));}wakeups.request(j);audit(a,"JOB_ROBOT_ASSIGNED",j,md);return mapper.toResponse(j);}

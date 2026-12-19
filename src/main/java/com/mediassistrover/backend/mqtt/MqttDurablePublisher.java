@@ -3,6 +3,8 @@ package com.mediassistrover.backend.mqtt;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import com.mediassistrover.backend.validation.MqttContractValidator;
 import java.util.UUID;
 import java.util.concurrent.*;
@@ -49,16 +51,42 @@ public class MqttDurablePublisher {
         committedAcknowledgement(plan);
     }
     public void committedAcknowledgement(MqttPublicationPlans.Publication plan) {
-        afterCommit(()->publishAcknowledgement(plan));
+        afterCommit(()->publishAcknowledgement(plan,null));
     }
-    private void publishAcknowledgement(MqttPublicationPlans.Publication plan) {
+    /** Enqueue a MOVE start ACK after database commit, before the connection is reset.
+     * On registration failure the router retains the original post-proxy publish path. */
+    boolean scheduleAfterCommit(MqttPublicationPlans.Publication plan,long startedAt) {
+        if(!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.isSynchronizationActive())return false;
+        try {
+            afterCommit(()->{
+                try {publishAcknowledgement(plan,startedAt);}
+                catch(RuntimeException ex) {
+                    // The transaction is committed. Never retry it as a business failure.
+                    log.warn("MQTT MOVE ACK {} deferred to durable retry",plan.id(),ex);
+                }
+            });
+            return true;
+        } catch(IllegalStateException ex) {
+            log.warn("MQTT MOVE ACK {} could not be registered, falling back to router",plan.id(),ex);
+            return false;
+        }
+    }
+    private void publishAcknowledgement(MqttPublicationPlans.Publication plan,Long moveStartedAt) {
+        long committedAt=System.nanoTime();
         if(!transport.connected())return;
         contracts.response(plan.payload());
+        long queuedAt=System.nanoTime();
         transport.publish(MqttTopics.topic(plan.robotId(),"event-acks"),wire.bytes(plan.payload()),1)
-                .thenRun(()->record(()->{
-                    if("EVENT_ACK".equals(plan.payload().path("messageType").asText()))plans.eventAcknowledged(plan.id(),plan.sessionId());
-                    else plans.acknowledged(plan.id(),plan.sessionId());
-                })).exceptionally(error->{log.warn("MQTT ACK for {} will be retried",plan.id());return null;});
+                .thenRun(()->{
+                    long publishedAt=System.nanoTime();
+                    record(()->{
+                        if(moveStartedAt!=null)log.info("MQTT MOVE start ACK message={} processToCommitMs={} enqueueToPubackMs={}",
+                                plan.id(),(committedAt-moveStartedAt)/1_000_000,(publishedAt-queuedAt)/1_000_000);
+                        if("EVENT_ACK".equals(plan.payload().path("messageType").asText()))plans.eventAcknowledged(plan.id(),plan.sessionId());
+                        else plans.acknowledged(plan.id(),plan.sessionId());
+                    });
+                }).exceptionally(error->{log.warn("MQTT ACK for {} will be retried",plan.id());return null;});
     }
     // Paho completes publish futures on its callback thread. Never run JDBC there:
     // a slow receipt write would also delay inbound ACKs, commands and keepalives.
@@ -68,8 +96,8 @@ public class MqttDurablePublisher {
     }
     @jakarta.annotation.PreDestroy public void destroy(){receipts.shutdownNow();}
     private void afterCommit(Runnable action) {
-        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
-            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(new org.springframework.transaction.support.TransactionSynchronization() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCommit() {action.run();}
             });
         } else action.run();

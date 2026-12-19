@@ -56,8 +56,9 @@ public class AlertServiceImpl implements AlertService {
             // A missing duty roster must not roll back an already proven arrival.
             // Keep the admin inbox record even with zero active admins. The
             // arrival never grants access to the compartment.
-            boolean unstaffedArrival = DeliverySosHandoverService.NOTICE.equals(type) && step != null
-                    && DeliverySosHandoverService.ARRIVAL.equals(step.getStepCodeSnapshot())
+            boolean unstaffedArrival = step != null && (
+                    DeliverySosHandoverService.NOTICE.equals(type) && DeliverySosHandoverService.ARRIVAL.equals(step.getStepCodeSnapshot())
+                    || DeliverySosHandoverService.RETURN_FAILED.equals(type) && DeliverySosHandoverService.MOVE.equals(step.getStepCodeSnapshot()))
                     && requested != null && requested.isArray() && requested.size() == 1
                     && Role.ADMIN.name().equals(requested.get(0).asText());
             if (recipients.isEmpty() && !unstaffedArrival) throw new BusinessRuleException("NOTIFY has no active eligible recipient");

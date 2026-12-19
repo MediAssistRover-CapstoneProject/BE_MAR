@@ -163,6 +163,10 @@
                 <groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId>
                 <configuration><testIncludes>
                     <testInclude>**/StaffDeliveryRoutingTest.java</testInclude>
+                    <testInclude>**/JobCloseServiceTest.java</testInclude>
+                    <testInclude>**/MoveStopRecoveryTest.java</testInclude>
+                    <testInclude>**/MoveStartAcknowledgementTest.java</testInclude>
+                    <testInclude>**/ImmediateJobCancelTest.java</testInclude>
                     <testInclude>**/JobSuspensionServiceTest.java</testInclude>
                     <testInclude>**/Patrol*Test.java</testInclude>
                     <testInclude>**/Sos*Test.java</testInclude>

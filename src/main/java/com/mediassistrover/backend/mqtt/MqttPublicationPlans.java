@@ -105,7 +105,10 @@ public class MqttPublicationPlans {
         }
         if (!session.getTransportSessionId().toString().equals(command.getPayloadJson().path("transportSessionId").asText())) {
             if (command.getSendAttempts()>0 && !cancel) return null; // Cancel addresses the same operation; execute needs HELLO journal.
-            ((com.fasterxml.jackson.databind.node.ObjectNode)command.getPayloadJson()).put("transportSessionId",session.getTransportSessionId().toString());
+            var rebound=((com.fasterxml.jackson.databind.node.ObjectNode)command.getPayloadJson()).deepCopy();
+            rebound.remove("remoteMoveStop");
+            rebound.put("transportSessionId",session.getTransportSessionId().toString());
+            command.setPayloadJson(rebound);
         }
         if (command.getLastPublishAt()!=null && command.getLastPublishAt().plusSeconds(properties.getRetryIntervalSec()).isAfter(now)) return null;
         if(!cancel && command.getSendAttempts()==0)mapping.publishing(action);

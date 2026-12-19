@@ -226,6 +226,7 @@ class PatrolPublicationGateTest {
             ReflectionTestUtils.setField(control,"registry",registry);
             ReflectionTestUtils.setField(control,"sessions",sessionRepo);
             ReflectionTestUtils.setField(control,"commands",jobCommands);
+            ReflectionTestUtils.setField(control,"updates",mock(org.springframework.context.ApplicationEventPublisher.class));
             var maps=mock(FacilityMapRepository.class);
             when(jobs.lockRobotJobs(eq(robotId),any())).thenReturn(List.of(patrol));when(robots.findByIdForUpdate(robotId)).thenReturn(Optional.of(robot));
             when(maps.findById(currentMap.getMapId())).thenReturn(Optional.of(currentMap));when(mapping.telemetryMatches(eq(robotId),any())).thenReturn(true);

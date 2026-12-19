@@ -37,7 +37,8 @@ class DeliverySosNoticeTest {
     private final DeliverySosHandoverService handover = new DeliverySosHandoverService(deliveries, jobs,
             mock(JobStepRepository.class), mock(RobotCommandOutboxRepository.class), mock(EndpointRepository.class),
             mock(EndpointGroupMemberRepository.class), routing, service, scope, json, clock);
-    private final DeliverySosNoticeService notices = new DeliverySosNoticeService(jobs, deliveries, alerts, recipients, handover, clock);
+    private final RobotLocationHistoryRepository locations = mock(RobotLocationHistoryRepository.class);
+    private final DeliverySosNoticeService notices = new DeliverySosNoticeService(jobs, deliveries, alerts, recipients, handover, clock, locations);
     private final UUID id = UUID.randomUUID(), requestId = UUID.randomUUID(), roomId = UUID.randomUUID();
     private final Account staff = account(Role.STAFF), next = account(Role.STAFF), admin = account(Role.ADMIN);
     private final FacilityMap map = FacilityMap.builder().mapId(UUID.randomUUID()).build();
@@ -85,6 +86,38 @@ class DeliverySosNoticeTest {
                     .thenReturn(List.of(recipient));
             return recipient;
         });
+    }
+    @Test void failedReturnNotifiesOnlyCurrentDutyWithoutUnlockOrFalseArrival() {
+        job.setMap(map);
+        job.setStatus(JobStatus.FAILED);
+        job.setStopStatus(JobStopStatus.RECOVERY_REQUIRED);
+        cargo.setPickedUpAt(clock.instant().minusSeconds(30));
+        cargo.setSosArrivedAt(null);
+        cargo.getSosHandoverEndpoint().setMap(map);
+        var move = JobStep.builder().stepCodeSnapshot("MOVE_SOS").stepTypeSnapshot("MOVE")
+                .jobTask(arrival.getJobTask()).status(JobStepStatus.FAILED).errorCode("NAV_ABORTED").build();
+        job.setSelectedJobStep(move);
+        var pose = RobotLocationHistory.builder().frameId("map").capturedAt(clock.instant().minusSeconds(4))
+                .xM(java.math.BigDecimal.ONE).yM(java.math.BigDecimal.TEN).build();
+        when(locations.findFirstByRobotRobotIdAndMapMapIdAndFreshTrueOrderByCapturedAtDesc(job.getRobot().getRobotId(),
+                map.getMapId())).thenReturn(Optional.of(pose));
+        duty(null);
+        notices.refresh(id);
+        duty(staff);
+        notices.refresh(id);
+        notices.refresh(id);
+        assertEquals(2, sent.size());
+        assertEquals(AlertStatus.CLOSED, sent.getFirst().getStatus());
+        assertEquals("DELIVERY_SOS_RETURN_FAILED", sent.getLast().getNotificationType());
+        assertSame(move, sent.getLast().getJobStep());
+        assertEquals(staff.getAccountId().toString(), sent.getLast().getRequestedRecipientsJson().get(0).asText());
+        assertEquals(10, sent.getLast().getDataJson().path("last_known_position").path("y_m").asInt());
+        assertTrue(handover.responder(cargo).isEmpty());
+        assertNull(cargo.getSosArrivedAt());
+        cargo.setSosHandoverJobId(UUID.randomUUID());
+        duty(next);
+        notices.refresh(id);
+        assertEquals(2, sent.size());
     }
     @Test void lateCheckInAfterFirstQrWindowTransfersAnAdminNoticeExactlyOnce() {
         handover.publishArrival(job, arrival, cargo, Optional.empty(), null);

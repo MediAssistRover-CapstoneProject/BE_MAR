@@ -92,9 +92,11 @@ public class MqttInboundRouter {
         try {acknowledgement=committed==null?processor.process(receipt.messageId()):committed.acknowledgement();}
         catch (BusinessRuleException ex) {acknowledgement=processor.reject(receipt.messageId(),ex.getMessage());}
         long processedAt=System.nanoTime();
-        // The processing proxy has committed; avoid another DB read of the same receipt/session.
-        if(acknowledgement!=null)publisher.committedAcknowledgement(acknowledgement);
-        else publisher.acknowledgement(receipt.messageId(),true);
+        // A registered MOVE acknowledgement already runs in the transaction's afterCommit callback.
+        if(committed==null || !committed.acknowledgementScheduled()) {
+            if(acknowledgement!=null)publisher.committedAcknowledgement(acknowledgement);
+            else publisher.acknowledgement(receipt.messageId(),true);
+        }
         long acknowledgedAt=System.nanoTime();
         if(acknowledgedAt-timingStart>1_000_000_000L)
             log.warn("MQTT durable timing: type={} robot={} message={} storeMs={} processMs={} ackScheduleMs={}",

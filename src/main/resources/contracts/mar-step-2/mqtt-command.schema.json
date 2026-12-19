@@ -343,6 +343,16 @@
         "commandType": {
           "const": "CANCEL_STEP"
         },
+        "remoteMoveStop": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["executeCommandId", "producerSessionId", "operationKey"],
+          "properties": {
+            "executeCommandId": {"type": "string", "format": "uuid"},
+            "producerSessionId": {"type": "string", "format": "uuid"},
+            "operationKey": {"type": "string", "minLength": 1, "maxLength": 150}
+          }
+        },
         "jobId": {
           "type": "string",
           "format": "uuid",

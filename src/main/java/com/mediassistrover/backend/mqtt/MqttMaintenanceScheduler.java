@@ -39,6 +39,23 @@ public class MqttMaintenanceScheduler {
     @jakarta.annotation.Resource(name="mqttHeartbeatScheduler")
     private Executor heartbeatExecutor;
     private final Set<UUID> pendingNavigation=ConcurrentHashMap.newKeySet();
+    public record Reconnect(UUID robotId,UUID sessionId) {}
+
+    // The old worker must still prove its journal and a new idle heartbeat.
+    // Release no authority here. Older clients fall back to their usual timeout.
+    @TransactionalEventListener(phase=TransactionPhase.AFTER_COMMIT)
+    public void reconnect(Reconnect event) {
+        if(event.sessionId()==null || !properties.isEnabled() || !transport.connected())return;
+        var message=wire.object().put("messageType","SERVER_HEARTBEAT")
+                .put("robotId",event.robotId().toString()).put("transportSessionId",event.sessionId().toString())
+                .put("reconnectRequired",true);
+        try {
+            transport.publish(MqttTopics.topic(event.robotId(),"event-acks"),wire.bytes(message),1)
+                    .exceptionally(ex->{log.warn("Pi {} will reconnect by timeout",event.robotId());return null;});
+        } catch(RuntimeException ex) {
+            log.warn("Pi {} will reconnect by timeout",event.robotId());
+        }
+    }
     @Scheduled(fixedDelay=250)
     public void durableWork() {
         if (!properties.isEnabled() || !transport.connected()) return;

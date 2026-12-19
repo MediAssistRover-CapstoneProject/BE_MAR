@@ -23,6 +23,7 @@ public class MqttInboxProcessor {
     private final MqttWire wire;
     private final Clock clock;
     private final MqttInboxStore store;
+    private final MqttDurablePublisher publisher;
     @jakarta.persistence.PersistenceContext private jakarta.persistence.EntityManager entityManager;
     @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public MqttPublicationPlans.Publication process(UUID id) {
@@ -41,12 +42,14 @@ public class MqttInboxProcessor {
         entityManager.refresh(initial,jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
         return apply(initial,session,job,active,e);
     }
-    public record CommittedReceipt(MqttInboxStore.Receipt receipt,MqttPublicationPlans.Publication acknowledgement) { }
+    public record CommittedReceipt(MqttInboxStore.Receipt receipt,MqttPublicationPlans.Publication acknowledgement,
+                                   boolean acknowledgementScheduled) { }
     /** Acceptance/start receipts and their state transition commit together before ACK.
      * Pi retains the event until that ACK, so a rollback/crash is replayable without
      * a separate insert transaction or re-reading/re-locking every entity twice. */
     @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public CommittedReceipt receiveAndProcess(com.fasterxml.jackson.databind.node.ObjectNode raw,MqttWire.Envelope e) {
+        long startedAt=System.nanoTime();
         if(!Set.of("COMMAND_ACK","STEP_STARTED").contains(e.messageType()))throw new IllegalArgumentException("Unsupported inline receipt");
         UUID bound=e.jobId();
         if(bound==null && "COMMAND_ACK".equals(e.messageType())) {
@@ -64,9 +67,14 @@ public class MqttInboxProcessor {
             // The INSERT and transition share this transaction. Failure rolls
             // both back; the Pi cannot observe an ACK before proxy commit.
             runtime.apply(job,e);
-            return new CommittedReceipt(stored.receipt(),acknowledgement(stored.row(),session));
+            var plan=acknowledgement(stored.row(),session);
+            boolean moveStart="STEP_STARTED".equals(e.messageType())
+                    ? "MOVE".equals(e.payload().path("stepType").asText())
+                    : "MOVE".equals(e.payload().at("/start/stepType").asText()) && !e.payload().path("replayed").asBoolean();
+            boolean scheduled=moveStart && plan!=null && publisher.scheduleAfterCommit(plan,startedAt);
+            return new CommittedReceipt(stored.receipt(),plan,scheduled);
         }
-        return new CommittedReceipt(stored.receipt(),stored.receipt().conflict()?null:apply(stored.row(),session,job,active,e));
+        return new CommittedReceipt(stored.receipt(),stored.receipt().conflict()?null:apply(stored.row(),session,job,active,e),false);
     }
     private MqttPublicationPlans.Publication apply(RobotMqttInbox row,RobotMqttSession session,Job job,List<Job> active,MqttWire.Envelope e) {
         UUID id=row.getMessageId();

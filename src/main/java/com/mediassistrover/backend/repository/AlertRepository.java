@@ -14,7 +14,7 @@ public interface AlertRepository extends JpaRepository<Alert,UUID> {
             select a from Alert a
             where a.archivedAt is null and (
                 ((a.notificationType in ('DELIVERY_CREATED', 'DELIVERY_APPROACHING', 'DELIVERY_ARRIVED')
-                    or (a.notificationType = 'DELIVERY_SOS_HANDOVER_ARRIVED' and a.status in ('OPEN','ACKNOWLEDGED')))
+                    or (a.notificationType in ('DELIVERY_SOS_HANDOVER_ARRIVED','DELIVERY_SOS_RETURN_FAILED') and a.status in ('OPEN','ACKNOWLEDGED')))
                     and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))
                 or (a.notificationType in ('LOW_BATTERY', 'CRITICAL_BATTERY') and a.status in ('OPEN','ACKNOWLEDGED')
                     and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))
@@ -41,7 +41,8 @@ public interface AlertRepository extends JpaRepository<Alert,UUID> {
     @Query("""
             select a from Alert a
             where a.serviceRequest.serviceRequestId = :requestId and a.jobStep.jobTask.job.jobId = :jobId
-              and a.jobStep.stepCodeSnapshot = 'ARRIVAL_SOS' and a.notificationType = 'DELIVERY_SOS_HANDOVER_ARRIVED'
+              and ((a.jobStep.stepCodeSnapshot = 'ARRIVAL_SOS' and a.notificationType = 'DELIVERY_SOS_HANDOVER_ARRIVED')
+                or (a.jobStep.stepCodeSnapshot = 'MOVE_SOS' and a.notificationType = 'DELIVERY_SOS_RETURN_FAILED'))
               and a.archivedAt is null and a.status in ('OPEN','ACKNOWLEDGED')
             order by a.createdAt desc, a.alertId desc
             """)

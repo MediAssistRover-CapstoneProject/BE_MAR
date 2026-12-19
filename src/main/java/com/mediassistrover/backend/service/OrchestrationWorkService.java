@@ -11,6 +11,7 @@ import java.time.*;
 /** Job lock is the serialization point for both completion and durable wake-up. */
 @Service @RequiredArgsConstructor
 public class OrchestrationWorkService {
+    public record Requested(java.util.UUID jobId) {}
     private final JobRepository jobs;
     private final WorkflowOrchestrationWorkRepository work;
     private final ApplicationEventPublisher events;
@@ -25,6 +26,7 @@ public class OrchestrationWorkService {
         WorkflowOrchestrationWork row=work.findForUpdate(job.getJobId()).orElseThrow();
         row.setRequestedGeneration(row.getRequestedGeneration()+1);
         row.setRequestedAt(Instant.now(clock)); work.save(row);
+        events.publishEvent(new Requested(job.getJobId()));
         events.publishEvent(new RuntimeChanged(job.getJobId()));
     }
 }

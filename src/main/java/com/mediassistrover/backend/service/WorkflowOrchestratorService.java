@@ -360,8 +360,15 @@ public class WorkflowOrchestratorService {
                 && !executionPolicy.isServer(s,s.getResolvedInputsJson()));
     }
     private void finish(Job job,TerminalStatus terminal) {
+        boolean heldReturn=false;
         if(terminal!=TerminalStatus.RECOVERY_REQUIRED && deliveryRelease.requiresReconciliation(job)) {
-            deliveryRelease.retain(job);terminal=TerminalStatus.RECOVERY_REQUIRED;
+            heldReturn=terminal==TerminalStatus.FAILED && !mapping.open(job.getJobId()) && deliveryRelease.stoppedReturn(job);
+            deliveryRelease.retain(job);
+            if(heldReturn) {
+                // Keep the existing DB reservation and block dispatch even after the trip ends.
+                job.setStopStatus(JobStopStatus.RECOVERY_REQUIRED);
+                job.setStopConfirmedAt(clock.instant());
+            } else terminal=TerminalStatus.RECOVERY_REQUIRED;
         }
         JobStep finishingStep=job.getSelectedJobStep();
         if(com.mediassistrover.backend.mapping.MappingLifecycleService.mapping(finishingStep) && "STOP".equals(finishingStep.getResolvedInputsJson().path("action").asText())
@@ -393,12 +400,12 @@ public class WorkflowOrchestratorService {
             JsonNode root=resolver.runtimeContext(job.getSelectedJobStep());
             job.setResultJson(resolveMapping(job.getWorkflow().getOutputMappingJson(),root));
         }
-        if (job.getServiceRequest()!=null) {
+        if (job.getServiceRequest()!=null && !heldReturn) {
             job.getServiceRequest().setStatus(terminal==TerminalStatus.SUCCEEDED?ServiceRequestStatus.COMPLETED:ServiceRequestStatus.valueOf(terminal.name()));
             if (terminal!=TerminalStatus.RECOVERY_REQUIRED) job.getServiceRequest().setCompletedAt(now);
         }
         if (job.getRobot()!=null) {
-            if (terminal==TerminalStatus.RECOVERY_REQUIRED) job.getRobot().setStatus(RobotStatus.ERROR);
+            if (terminal==TerminalStatus.RECOVERY_REQUIRED || heldReturn) job.getRobot().setStatus(RobotStatus.ERROR);
             else if (job.getRobot().getStatus()==RobotStatus.BUSY && jobs.findByRobotRobotIdAndStatusIn(job.getRobot().getRobotId(),
                     List.of(JobStatus.ACCEPTED,JobStatus.RUNNING,JobStatus.SUSPENDING,JobStatus.RECOVERY_REQUIRED)).stream()
                     .noneMatch(other->!other.getJobId().equals(job.getJobId()))) job.getRobot().setStatus(RobotStatus.IDLE);
