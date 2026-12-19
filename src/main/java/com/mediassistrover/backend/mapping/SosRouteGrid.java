@@ -1,12 +1,20 @@
 package com.mediassistrover.backend.mapping;
 
 import java.util.*;
+import java.util.function.IntToDoubleFunction;
 
 /** Eight-connected A* over verified free cells. Coordinates use the map frame in metres. */
 public record SosRouteGrid(int width, int height, double resolution, double originX,
                            double originY, double yaw, boolean[] free) {
     public record Point(double x, double y) { }
-    public record Route(List<Point> points, double distance) { }
+    public record Route(List<Point> points, double distance) {
+        static Route along(List<Point> points) {
+            double metres = 0;
+            for (int i = 1; i < points.size(); i++)
+                metres += SosRouteGrid.distance(points.get(i - 1), points.get(i));
+            return new Route(List.copyOf(points), metres);
+        }
+    }
     private record Visit(int cell, double cost, double estimate) { }
 
     Point gridPoint(Point point) {
@@ -49,6 +57,10 @@ public record SosRouteGrid(int width, int height, double resolution, double orig
     /** A blocking cell can be approached from the observed side without routing through it. */
     public Optional<Route> shortestToVisibleNeighbor(List<Point> origins, Point target, Point observation,
                                                      double maximumDistance) {
+        return visibleNeighbor(target, observation, maximumDistance).flatMap(p -> shortest(origins, p));
+    }
+
+    Optional<Point> visibleNeighbor(Point target, Point observation, double maximumDistance) {
         int blocked = cell(target);
         if (blocked < 0 || free[blocked] || observation == null || !hasClearView(observation, target))
             return Optional.empty();
@@ -83,12 +95,14 @@ public record SosRouteGrid(int width, int height, double resolution, double orig
         }
         // Every candidate is connected to the same known-free anchor. If the chosen one cannot
         // be reached from the SOS room, choosing another nearby cell would not restore access.
-        return candidate == null ? Optional.empty() : shortest(origins, candidate);
+        return Optional.ofNullable(candidate);
     }
 
     private Point centre(int cell) {
-        double x = (cell % width + .5) * resolution;
-        double y = (cell / width + .5) * resolution;
+        return mapPoint((cell % width + .5) * resolution, (cell / width + .5) * resolution);
+    }
+
+    Point mapPoint(double x, double y) {
         return new Point(originX + Math.cos(yaw) * x - Math.sin(yaw) * y,
                 originY + Math.sin(yaw) * x + Math.cos(yaw) * y);
     }
@@ -101,6 +115,11 @@ public record SosRouteGrid(int width, int height, double resolution, double orig
 
     /** Multi-source search selects the shortest reachable monitoring-room origin. */
     public Optional<Route> shortest(List<Point> origins, Point destination) {
+        return shortest(origins, destination, cell -> 1);
+    }
+
+    /** Optional walking weights are >= 1, so the distance heuristic remains admissible. */
+    Optional<Route> shortest(List<Point> origins, Point destination, IntToDoubleFunction weight) {
         if (!walkable(destination)) return Optional.empty();
         int goal = cell(destination), count = free.length;
         double[] costs = new double[count];
@@ -120,7 +139,7 @@ public record SosRouteGrid(int width, int height, double resolution, double orig
                 if (sameCell == null || distance < sameCell.distance())
                     sameCell = new Route(List.of(origin, destination), distance);
             }
-            double cost = distance(origin, centre(start));
+            double cost = distance(origin, centre(start)) * weight.applyAsDouble(start);
             if (cost < costs[start]) {
                 costs[start] = cost;
                 source[start] = i;
@@ -138,11 +157,12 @@ public record SosRouteGrid(int width, int height, double resolution, double orig
                 Collections.reverse(points);
                 points.addFirst(origins.get(source[goal]));
                 points.add(destination);
-                double distance = costs[goal] + distance(centre(goal), destination);
-                if (sameCell != null && sameCell.distance() <= distance) return Optional.of(sameCell);
-                return Optional.of(new Route(List.copyOf(points), distance));
+                var route = Route.along(points);
+                if (sameCell != null && sameCell.distance() <= route.distance()) return Optional.of(sameCell);
+                return Optional.of(route);
             }
             int x = current % width, y = current / width;
+            double currentWeight = weight.applyAsDouble(current);
             for (int dy = -1; dy <= 1; dy++) {
                 for (int dx = -1; dx <= 1; dx++) {
                     if (dx == 0 && dy == 0) continue;
@@ -151,7 +171,8 @@ public record SosRouteGrid(int width, int height, double resolution, double orig
                     int next = ny * width + nx;
                     if (!free[next]) continue;
                     if (dx != 0 && dy != 0 && (!free[y * width + nx] || !free[ny * width + x])) continue;
-                    double cost = costs[current] + resolution * Math.hypot(dx, dy);
+                    double multiplier = (currentWeight + weight.applyAsDouble(next)) * .5;
+                    double cost = costs[current] + resolution * Math.hypot(dx, dy) * multiplier;
                     if (cost >= costs[next]) continue;
                     costs[next] = cost;
                     previous[next] = current;

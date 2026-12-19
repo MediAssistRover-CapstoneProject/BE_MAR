@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mediassistrover.backend.controller.pi.PiVoiceController;
+import com.mediassistrover.backend.dto.facility.MapPresentationContracts;
+import com.mediassistrover.backend.dto.facility.MapPresentationContracts.Feature;
+import com.mediassistrover.backend.dto.facility.MapPresentationContracts.FeatureType;
 import com.mediassistrover.backend.dto.pi.request.PiEnvelope;
 import com.mediassistrover.backend.dto.voice.request.VoiceRequests.InteractionCompletionPayload;
 import com.mediassistrover.backend.entity.*;
@@ -13,6 +16,7 @@ import com.mediassistrover.backend.enums.ZoneType;
 import com.mediassistrover.backend.mapping.MapBundleService;
 import com.mediassistrover.backend.mapping.SosRouteGrid;
 import com.mediassistrover.backend.mapping.SosRouteGrid.Point;
+import com.mediassistrover.backend.mapping.WalkingRoutePlanner;
 import com.mediassistrover.backend.mqtt.NavigationLivePoseService;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.security.DevicePrincipal;
@@ -52,9 +56,10 @@ class VoiceDirectionsServiceTest {
     final ZoneRepository zones = mock(ZoneRepository.class);
     final VoiceNavigationService catalog = mock(VoiceNavigationService.class);
     final MapBundleService maps = mock(MapBundleService.class);
+    final MapPresentationService presentations = mock(MapPresentationService.class);
     final Clock clock = mock(Clock.class);
     final VoiceDirectionsService service = new VoiceDirectionsService(admission, sessions, links, poses, endpoints,
-            zones, catalog, maps, clock);
+            zones, catalog, maps, presentations, clock);
     final ObjectMapper json = new ObjectMapper().findAndRegisterModules()
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
     final Query query = new Query(nav, mapId, hash, 1, roomId, null);
@@ -206,13 +211,66 @@ class VoiceDirectionsServiceTest {
         assertTrue(service.current(device).isEmpty());
     }
 
-    @Test void shortZigzagsBecomeOneSegmentWhenLineOfSightIsClear() {
+    private Feature drawing(FeatureType type, double... xy) {
+        var points = new ArrayList<MapPresentationContracts.Point>();
+        for (int i = 0; i < xy.length; i += 2)
+            points.add(new MapPresentationContracts.Point(xy[i], xy[i + 1]));
+        return new Feature(UUID.randomUUID().toString(), type, "", "#334455", points, .04, .1, null);
+    }
+
+    @Test void displayAndSpeechFollowBothDoorCentresAndTheMiddleOfTheHall() {
+        var floor = new SosRouteGrid(80, 72, .05, 0, 0, 0, new boolean[80 * 72]);
+        Arrays.fill(floor.free(), true);
+        when(maps.walkingGrid(eq(mapId), anyList())).thenReturn(floor);
+        var plan = new MapPresentationContracts.Document(1, "#ffffff", List.of(
+                drawing(FeatureType.WALL, 0,.7, 4,.7),
+                drawing(FeatureType.DOOR, .1,.7, 1,.7, .1,1.6),
+                drawing(FeatureType.ROOM, .7,1.3, 1.55,1.3, 1.55,2.2, .7,2.2),
+                drawing(FeatureType.ROOM, 2.15,1.3, 3,1.3, 3,2.2, 2.15,2.2),
+                drawing(FeatureType.WALL, 0,2.8, 4,2.8),
+                drawing(FeatureType.DOOR, 2.45,2.8, 1.75,2.8)));
+        when(presentations.walkingFloorPlan(map)).thenReturn(Optional.of(plan));
+        ((ObjectNode) sample.path("pose")).put("xM", .57).put("yM", .36);
+        primary.setXM(BigDecimal.valueOf(2.12));
+        primary.setYM(BigDecimal.valueOf(3.15));
+
+        var answer = route();
+        assertEquals("FOUND", answer.status());
+        var points = answer.pathPoints().stream().map(p -> new Point(p.xM(), p.yM())).toList();
+        assertEquals(new Point(.57,.36), points.getFirst());
+        assertEquals(new Point(2.12,3.15), points.getLast());
+        assertTrue(points.contains(new Point(.55,.7)));
+        assertTrue(points.contains(new Point(2.1,2.8)));
+        // Sample the rendered lines too. A shortcut around the bottom left wall
+        // of the hall must not return the path to the corner of the pharmacy.
+        for (double y : new double[]{1.30, 1.55, 1.85, 2.20}) {
+            double x = Double.NaN;
+            for (int i = 1; i < points.size(); i++) {
+                var a = points.get(i - 1);
+                var b = points.get(i);
+                if (a.y() <= y && y < b.y()) x = a.x() + (b.x() - a.x()) * (y - a.y()) / (b.y() - a.y());
+            }
+            assertEquals(1.85, x, .08, points.toString());
+        }
+        assertEquals(WalkingDirections.steps(points, 0), answer.steps());
+        assertTrue(answer.steps().stream().allMatch(s -> s.distanceCm() >= 30), answer.steps().toString());
+        assertEquals(answer.steps().stream().mapToLong(Step::distanceCm).sum(), answer.totalDistanceCm());
+        assertEquals(answer, service.current(device).orElseThrow());
+        assertNull(session.getPlannedPathJson());
+        // A reverse fallback search must still obey published walls and blocked scan cells.
+        for (int x = 0; x < floor.width(); x++) floor.free()[14 * floor.width() + x] = false;
+        alternate.setYM(BigDecimal.valueOf(3.15));
+        assertEquals("NO_PATH", route().status());
+    }
+
+    @Test void openFloorDoesNotInventExtraTurns() {
         var fine = new SosRouteGrid(100, 60, .05, 0, 0, 0, new boolean[6000]);
         Arrays.fill(fine.free(), true);
-        var path = List.of(new Point(.5,1), new Point(.68,1.1), new Point(1.5,1.1),
-                new Point(1.57,1.17), new Point(1.67,1.17), new Point(3.5,1));
-        var corners = WalkingDirections.simplify(fine, path);
-        assertEquals(List.of(path.getFirst(), path.getLast()), corners);
+        var start = new Point(.5,1);
+        var end = new Point(3.5,1);
+        var planner = new WalkingRoutePlanner(fine, Optional.empty(), List.of(start), end);
+        var corners = planner.route(List.of(start), end).orElseThrow().points();
+        assertEquals(List.of(start, end), corners);
         assertEquals(List.of(new Step("STRAIGHT", 300)), WalkingDirections.steps(corners, 0));
     }
 
@@ -221,8 +279,8 @@ class VoiceDirectionsServiceTest {
         for (int i : new int[]{0,1,2,3,11,19,20,21,22,23}) narrow.free()[i] = true;
         var start = new Point(.05,.05);
         var end = new Point(.75,.25);
-        var path = narrow.shortest(List.of(start), end).orElseThrow().points();
-        var corners = WalkingDirections.simplify(narrow, path);
+        var planner = new WalkingRoutePlanner(narrow, Optional.empty(), List.of(start), end);
+        var corners = planner.route(List.of(start), end).orElseThrow().points();
         assertEquals(List.of(new Step("STRAIGHT",30),new Step("LEFT",20),new Step("RIGHT",40)),
                 WalkingDirections.steps(corners,0));
         for (int i = 1; i < corners.size(); i++)
@@ -298,8 +356,7 @@ class VoiceDirectionsServiceTest {
     }
 
     @Test void turnsUsePreviousWalkingDirection() {
-        var corners = WalkingDirections.simplify(grid, List.of(new Point(.5,.5),new Point(1.5,.5),
-                new Point(3.5,.5),new Point(3.5,2.5),new Point(7,2.5)));
+        var corners = List.of(new Point(.5,.5),new Point(3.5,.5),new Point(3.5,2.5),new Point(7,2.5));
         assertEquals(List.of(new Step("STRAIGHT",300), new Step("LEFT",200), new Step("RIGHT",350)),
                 WalkingDirections.steps(corners, 0));
     }

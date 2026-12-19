@@ -4,54 +4,19 @@ import com.mediassistrover.backend.dto.facility.MapPresentationContracts.Documen
 import com.mediassistrover.backend.dto.facility.MapPresentationContracts.Feature;
 import com.mediassistrover.backend.dto.facility.MapPresentationContracts.FeatureType;
 import com.mediassistrover.backend.mapping.SosRouteGrid.Point;
-import com.mediassistrover.backend.mapping.SosRouteGrid.Route;
 
 import java.awt.BasicStroke;
 import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
 import java.util.*;
 
-/** A private walking surface for a single fall. All restrictions are additive to the verified scan. */
-public final class FallWalkingMap {
-    private FallWalkingMap() {}
+/** Per-route floor plan restrictions can only remove cells from the verified scan. */
+final class WalkingFloorPlan {
+    private WalkingFloorPlan() {}
 
     private record Gap(double start, double end) {}
 
-    /** Drop grid stair-steps only when the entire replacement segment is still walkable. */
-    public static Route simplify(SosRouteGrid grid, Route route) {
-        var path = route.points();
-        var result = new ArrayList<Point>();
-        result.add(path.getFirst());
-        double distance = 0;
-        int last = path.size() - 1;
-        for (int i = 0; i < last;) {
-            Point start = path.get(i);
-            int next = i + 1;
-            // Grow the lookahead geometrically so a long clear corridor is linear work.
-            int limit = Math.min(last, i + 2);
-            while (next < limit && clear(grid, start, path.get(limit))) {
-                next = limit;
-                limit = Math.min(last, i + 2 * (limit - i));
-            }
-            while (next + 1 < limit) {
-                int mid = (next + limit) / 2;
-                if (clear(grid, start, path.get(mid))) next = mid;
-                else limit = mid;
-            }
-            Point end = path.get(next);
-            distance += Math.hypot(end.x() - start.x(), end.y() - start.y());
-            result.add(end);
-            i = next;
-        }
-        return new Route(List.copyOf(result), distance);
-    }
-
-    private static boolean clear(SosRouteGrid grid, Point a, Point b) {
-        return grid.walkable(a) && grid.walkable(b)
-                && (grid.cell(a) == grid.cell(b) || grid.hasClearView(a, b));
-    }
-
-    public static SosRouteGrid apply(SosRouteGrid scan, Document plan, List<Point> origins, Point patient) {
+    static SosRouteGrid apply(SosRouteGrid scan, Document plan, List<Point> origins, Point destination) {
         var grid = new SosRouteGrid(scan.width(), scan.height(), scan.resolution(), scan.originX(),
                 scan.originY(), scan.yaw(), scan.free().clone());
         var doors = plan.features().stream().filter(f -> f.type() == FeatureType.DOOR).toList();
@@ -59,7 +24,7 @@ public final class FallWalkingMap {
         var terminalRooms = new BitSet();
         var terminals = new ArrayList<Integer>();
         for (Point origin : origins) if (scan.walkable(origin)) terminals.add(scan.cell(origin));
-        int goal = scan.cell(patient);
+        int goal = scan.cell(destination);
         if (goal >= 0) terminals.add(goal);
 
         // Feature coordinates are already local metres, y up. The editor rotation is display-only.

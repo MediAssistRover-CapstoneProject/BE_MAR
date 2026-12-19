@@ -84,7 +84,8 @@ class SosResponseRouteServiceTest {
         assertEquals(result.patientLocation(), result.destination());
         assertEquals(337., result.destination().xCm(), 1e-9);
         assertEquals(52., result.destination().yCm(), 1e-9);
-        assertTrue(result.points().stream().anyMatch(p -> p.yCm() >= 200));
+        assertTrue(result.points().contains(new SosResponseRouteService.Point(200, 250)),
+                "The walk must pass through the published door centre");
         double cm = 0;
         for (int i = 1; i < result.points().size(); i++) {
             var a = result.points().get(i - 1);

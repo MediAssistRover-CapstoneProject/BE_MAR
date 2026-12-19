@@ -7,8 +7,8 @@ import com.mediassistrover.backend.enums.ZoneType;
 import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.exception.ResourceNotFoundException;
 import com.mediassistrover.backend.mapping.MapBundleService;
-import com.mediassistrover.backend.mapping.SosRouteGrid;
 import com.mediassistrover.backend.mapping.SosRouteGrid.Point;
+import com.mediassistrover.backend.mapping.WalkingRoutePlanner;
 import com.mediassistrover.backend.mqtt.NavigationLivePoseService;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.security.DevicePrincipal;
@@ -37,6 +37,7 @@ public class VoiceDirectionsService {
     private final ZoneRepository zones;
     private final VoiceNavigationService catalog;
     private final MapBundleService maps;
+    private final MapPresentationService presentations;
     private final Clock clock;
     private static final long DISPLAY_SECONDS = 120;
     private final ConcurrentHashMap<UUID, Display> displays = new ConcurrentHashMap<>();
@@ -129,7 +130,8 @@ public class VoiceDirectionsService {
 
     private Answer calculate(UUID robot, Display display) {
         Query query = display.query;
-        if (!matchesMap(sessions.current(robot), query)) return Answer.unavailable("MAP_CHANGED");
+        var session = sessions.current(robot);
+        if (!matchesMap(session, query)) return Answer.unavailable("MAP_CHANGED");
         var candidates = endpoints.findByMapMapIdOrderByEndpointCodeAsc(query.mapId()).stream()
                 .filter(VoiceDirectionsService::publicDestination)
                 .filter(e -> query.endpointId() != null ? query.endpointId().equals(e.getEndpointId())
@@ -138,35 +140,37 @@ public class VoiceDirectionsService {
         if (candidates.isEmpty()) return Answer.unavailable("DESTINATION_UNAVAILABLE");
         var link = localizedLink(robot);
         if (link == null) return Answer.unavailable("NOT_LOCALIZED");
-        SosRouteGrid grid;
+        var pose = currentPose(robot, query, link);
+        if (pose == null) return Answer.unavailable("NOT_LOCALIZED");
+        Point origin = new Point(pose.get("xM").asDouble(), pose.get("yM").asDouble());
+        WalkingRoutePlanner walking;
         try {
             var restricted = zones.findByMapMapIdOrderByZoneCodeAsc(query.mapId()).stream()
                     .filter(z -> z.isActive() && z.getZoneType() == ZoneType.KEEP_OUT)
                     .map(z -> ZonePolicy.validate(z.getZoneType(), z.getPolygonJson(), z.getSpeedLimitMps()))
                     .toList();
-            grid = maps.walkingGrid(query.mapId(), restricted);
+            var scan = maps.walkingGrid(query.mapId(), restricted);
+            var terminals = candidates.stream().map(VoiceDirectionsService::position).toList();
+            walking = new WalkingRoutePlanner(scan, presentations.walkingFloorPlan(session.getMap()), terminals, origin);
         } catch (BusinessRuleException | ResourceNotFoundException e) {
             return Answer.unavailable("MAP_UNAVAILABLE");
         }
-        var pose = currentPose(robot, query, link);
-        if (pose == null) return Answer.unavailable("NOT_LOCALIZED");
-        Point origin = new Point(pose.get("xM").asDouble(), pose.get("yM").asDouble());
-        if (!grid.walkable(origin)) return Answer.unavailable("ORIGIN_BLOCKED");
+        if (!walking.grid().walkable(origin)) return Answer.unavailable("ORIGIN_BLOCKED");
         UUID primary = query.roomId() == null ? query.endpointId()
                 : catalog.primaryForDirections(candidates.getFirst().getRoom(), query.mapId());
         var preferred = candidates.stream().filter(e -> e.getEndpointId().equals(primary)).findFirst();
         if (preferred.isPresent()) {
-            var route = grid.shortest(List.of(origin), position(preferred.get()));
-            if (route.isPresent()) return describe(grid, route.get().points(), pose, preferred.get(), display);
+            var route = walking.route(List.of(origin), position(preferred.get()));
+            if (route.isPresent()) return describe(route.get().points(), pose, preferred.get(), display);
         }
         // One reverse multi-source search for all remaining public points of this room.
         var alternatives = candidates.stream().filter(e -> !e.getEndpointId().equals(primary)).toList();
         if (alternatives.isEmpty()) return Answer.unavailable("NO_PATH");
         var targets = alternatives.stream().map(VoiceDirectionsService::position).toList();
-        var route = grid.shortest(targets, origin);
+        var route = walking.route(targets, origin);
         if (route.isEmpty()) return Answer.unavailable("NO_PATH");
         var points = route.get().points().reversed();
-        return describe(grid, points, pose, alternatives.get(targets.indexOf(points.getLast())), display);
+        return describe(points, pose, alternatives.get(targets.indexOf(points.getLast())), display);
     }
 
     static boolean publicDestination(Endpoint endpoint) {
@@ -208,10 +212,9 @@ public class VoiceDirectionsService {
         return new Point(endpoint.getXM().doubleValue(), endpoint.getYM().doubleValue());
     }
 
-    private static Answer describe(SosRouteGrid grid, List<Point> path, JsonNode pose, Endpoint target, Display display) {
+    private static Answer describe(List<Point> corners, JsonNode pose, Endpoint target, Display display) {
         Query query = display.query;
         String name = query.roomId() != null ? target.getRoom().getRoomName() : target.getEndpointName();
-        var corners = WalkingDirections.simplify(grid, path);
         var steps = WalkingDirections.steps(corners, pose.get("yawRad").asDouble());
         long distance = steps.stream().mapToLong(Step::distanceCm).sum();
         if (distance <= 25) return new Answer("AT_DESTINATION", target.getEndpointId(), name, 0, List.of(),

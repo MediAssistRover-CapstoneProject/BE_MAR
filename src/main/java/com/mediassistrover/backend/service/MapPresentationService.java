@@ -102,12 +102,12 @@ public class MapPresentationService {
             document(row.getPublishedJson()),row.getPublishedAt());
     }
 
-    /** Read within the incident transaction. A draft must never influence a response route. */
-    Optional<Document> fallFloorPlan(FacilityMap map) {
+    /** Only a published drawing of this exact scan may constrain walking directions. */
+    Optional<Document> walkingFloorPlan(FacilityMap map) {
         var row = presentations.findById(map.getMapId()).orElse(null);
         if (row == null || row.getPublishedJson() == null) return Optional.empty();
         if (!map.getAssetHash().equals(row.getSourceAssetHash()))
-            throw new BusinessRuleException("Published floor plan does not match the incident map");
+            throw new BusinessRuleException("Published floor plan does not match the walking map");
         return Optional.of(document(row.getPublishedJson()));
     }
 

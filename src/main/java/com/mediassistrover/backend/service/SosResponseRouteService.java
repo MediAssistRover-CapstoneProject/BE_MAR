@@ -106,12 +106,12 @@ public class SosResponseRouteService {
                 .filter(endpoint -> endpoint.getXM() != null && endpoint.getYM() != null)
                 .map(SosResponseRouteService::endpointPoint).toList();
         SosRouteGrid grid;
+        WalkingRoutePlanner walking = null;
         try {
             if (incident.isSuspectedFall()) {
                 var scan = maps.walkingGrid(map.getMapId(), List.of());
-                grid = presentations.fallFloorPlan(map)
-                        .map(plan -> FallWalkingMap.apply(scan, plan, starts, destination.point()))
-                        .orElse(scan);
+                walking = new WalkingRoutePlanner(scan, presentations.walkingFloorPlan(map), starts, destination.point());
+                grid = walking.grid();
             } else {
                 grid = maps.responseRouteGrid(map.getMapId());
             }
@@ -125,9 +125,9 @@ public class SosResponseRouteService {
         var approach = approach(map, grid, destination);
         var target = destination.point();
         var basis = destination.basis();
-        var route = grid.shortest(origins, target).orElse(null);
-        if (route == null && destination.patient() != null && !grid.walkable(target)) {
-            route = grid.shortestToVisibleNeighbor(origins, target, destination.observation(), PATIENT_WALKING_OFFSET_M)
+        var route = (walking == null ? grid.shortest(origins, target) : walking.route(origins, target)).orElse(null);
+        if (route == null && walking != null && destination.patient() != null && !grid.walkable(target)) {
+            route = walking.routeToVisibleNeighbor(origins, target, destination.observation(), PATIENT_WALKING_OFFSET_M)
                     .orElse(null);
             if (route != null) {
                 target = route.points().getLast();
@@ -140,7 +140,6 @@ public class SosResponseRouteService {
             return response("UNAVAILABLE", reason, map, null, Point.centimetres(destination.point()), List.of(), null,
                     destination.basis(), destination, approach);
         }
-        if (incident.isSuspectedFall()) route = FallWalkingMap.simplify(grid, route);
         List<Point> points = route.points().stream().map(Point::centimetres).toList();
         return response("FOUND", null, map, points.getFirst(), Point.centimetres(target), points,
                 route.distance() * 100, basis, destination, approach);
