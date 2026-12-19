@@ -6,12 +6,15 @@ import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.mapper.RequestJobMapper;
+import com.mediassistrover.backend.mqtt.MqttRolloutService;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.security.AccountPrincipal;
 import com.mediassistrover.backend.service.impl.*;
 import com.mediassistrover.backend.validation.StaffOperationalScopePolicy;
 import org.junit.jupiter.api.*;
 import org.mockito.*;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.test.util.ReflectionTestUtils;
 import java.time.*;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -32,6 +35,9 @@ class StaffDeliveryRoutingTest {
  @Mock StaffDutyService duty;
  @Mock FaceAuthService faceAuth;
  @Mock DeliveryAuthenticationPolicy deliveryAuthenticationPolicy;
+ @Mock WorkflowRepository workflows;
+ @Mock StepRepository workflowSteps;
+ @Mock ObjectProvider<FaceAuthService> face;
  @Spy ObjectMapper json=new ObjectMapper();
  @Spy Clock clock=Clock.fixed(Instant.parse("2026-11-10T01:00:00Z"),ZoneOffset.UTC);
  @InjectMocks DeliveryServiceImpl service;
@@ -70,7 +76,84 @@ class StaffDeliveryRoutingTest {
  @Test void directApiCannotDowngradeImportantGoodsToQr(){assertThrows(BusinessRuleException.class,()->service.create(importantInput(DeliveryAuthenticationMethod.QR_CODE),"downgrade",actor,null));verify(requests,never()).saveAndFlush(any());verifyNoInteractions(faceAuth);}
  @Test void unavailableFaceDoesNotCreateAnImportantQrFallback(){doThrow(new BusinessRuleException("FACE_DISABLED")).when(faceAuth).requireDelivery(DeliveryAuthenticationMethod.FACE_VERIFICATION,sender.getAccountId(),receiver.getAccountId());assertThrows(BusinessRuleException.class,()->service.create(importantInput(null),"unavailable",actor,null));verify(requests,never()).saveAndFlush(any());}
  @Test void persistedSensitiveItemCannotUseAnOldQrPolicy(){var d=DeliveryRequest.builder().serviceRequestId(UUID.randomUUID()).authenticationMethod(DeliveryAuthenticationMethod.QR_CODE).build();when(items.findByDeliveryRequestServiceRequestIdOrderByItemCodeAsc(d.getServiceRequestId())).thenReturn(List.of(DeliveryItem.builder().sensitive(true).build()));var policy=new DeliveryAuthenticationPolicy(items);assertThrows(BusinessRuleException.class,()->policy.require(d));d.setAuthenticationMethod(DeliveryAuthenticationMethod.FACE_VERIFICATION);assertEquals(DeliveryAuthenticationMethod.FACE_VERIFICATION,policy.require(d));assertEquals(DeliveryAuthenticationMethod.QR_CODE,policy.methodFor(d,AuthVerificationPurpose.DELIVERY_SENDER));assertEquals(DeliveryAuthenticationMethod.FACE_VERIFICATION,policy.methodFor(d,AuthVerificationPurpose.DELIVERY_RECEIVER));}
- @Test void importantWorkflowUsesQrAtPickupAndFaceAtDropoff(){var graph=new StaffQrDeliveryWorkflowFactory(json).build(DeliveryAuthenticationMethod.FACE_VERIFICATION).graph();var auth=graph.steps().stream().filter(s->s.stepType()==StepType.AUTHENTICATE).toList();assertEquals(3,auth.size());assertEquals("QR_CODE",auth.get(0).paramsJson().path("method").asText());assertEquals("DELIVERY_SENDER",auth.get(0).paramsJson().path("purpose").asText());assertEquals("FACE_VERIFICATION",auth.get(1).paramsJson().path("method").asText());assertEquals("DELIVERY_RECEIVER",auth.get(1).paramsJson().path("purpose").asText());assertEquals("QR_CODE",auth.get(2).paramsJson().path("method").asText());assertEquals("DELIVERY_SOS",auth.get(2).paramsJson().path("purpose").asText());}
+ @Test void senderAndReceiverKeepTheirProofMethodsAndOnlySosUsesStaffConfirmation(){
+  for (var method:DeliveryAuthenticationMethod.values()) {
+   var graph=new StaffQrDeliveryWorkflowFactory(json).build(method).graph();
+   var auth=graph.steps().stream().filter(s->s.stepType()==StepType.AUTHENTICATE).toList();
+   assertEquals(3,auth.size());
+   assertEquals("QR_CODE",auth.get(0).paramsJson().path("method").asText());
+   assertEquals("DELIVERY_SENDER",auth.get(0).paramsJson().path("purpose").asText());
+   assertEquals(method.name(),auth.get(1).paramsJson().path("method").asText());
+   assertEquals("DELIVERY_RECEIVER",auth.get(1).paramsJson().path("purpose").asText());
+   assertEquals("AUTH_SOS",auth.get(2).stepCode());
+   assertEquals("STAFF_CONFIRMATION",auth.get(2).paramsJson().path("method").asText());
+   assertEquals("DELIVERY_SOS",auth.get(2).paramsJson().path("purpose").asText());
+   var speech=graph.steps().stream().filter(s->"SPEAK_ARRIVAL_SOS".equals(s.stepCode())).findFirst().orElseThrow();
+   assertEquals(DeliverySosHandoverService.ARRIVAL_TEXT,speech.paramsJson().at("/data/text").asText());
+   assertFalse(speech.paramsJson().at("/data/text").asText().contains("QR"));
+   var unlock=graph.steps().stream().filter(s->"UNLOCK_SOS".equals(s.stepCode())).findFirst().orElseThrow();
+   var grant=unlock.inputMappingJson().path("authorization");
+   assertEquals("STAFF_VERIFIED",grant.path("mode").asText());
+   assertEquals("DELIVERY_SOS",grant.path("purpose").asText());
+   for (String field:List.of("verification_id","actor_account_id","valid_until"))
+    assertEquals("/outputs/AUTH_SOS/"+field,grant.path(field).path("$ref").asText());
+  }
+ }
+
+ @Test void resolvedStaffConfirmationIsScopedToSosEvenWhenPublishedDefinitionStillSaysQr(){
+  var validator=new com.mediassistrover.backend.validation.StepInputContractValidator(
+      new com.mediassistrover.backend.validation.WorkflowJsonValidator());
+  var params=json.createObjectNode().put("purpose","DELIVERY_SOS").put("method","QR_CODE")
+      .put("service_request_id",UUID.randomUUID().toString());
+  var step=Step.builder().stepCode("AUTH_SOS").stepType(StepType.AUTHENTICATE).timeoutSec(300)
+      .workflow(Workflow.builder().schemaVersion(3).build()).paramsJson(params).inputMappingJson(json.createObjectNode()).build();
+  var resolved=params.deepCopy().put("method","STAFF_CONFIRMATION");
+  assertDoesNotThrow(()->validator.validateResolved(step,resolved));
+  assertEquals("QR_CODE",step.getParamsJson().path("method").asText());
+  step.setStepCode("AUTH_RECEIVER");
+  assertThrows(BusinessRuleException.class,()->validator.validateResolved(step,resolved));
+  step.setStepCode("AUTH_SOS");
+  for (String purpose:List.of("DELIVERY_RECEIVER","DELIVERY_SENDER")) {
+   var other=resolved.deepCopy().put("purpose",purpose);
+   step.setParamsJson(other);
+   assertThrows(BusinessRuleException.class,()->validator.validateTemplate(step));
+   assertThrows(BusinessRuleException.class,()->validator.validateResolved(step,other));
+  }
+ }
+
+ private Workflow publishedDelivery(DeliveryAuthenticationMethod method, boolean legacy, Instant publishedAt) {
+  var definition=new StaffQrDeliveryWorkflowFactory(json).build(method);
+  var workflow=Workflow.builder().workflowId(UUID.randomUUID()).serviceType("DELIVERY").schemaVersion(3)
+      .status(WorkflowStatus.PUBLISHED).acceptsNewJobs(true).publishedAt(publishedAt)
+      .inputUiJson(definition.workflow().inputUiJson()).inputSchemaJson(definition.workflow().inputSchemaJson()).build();
+  var steps=definition.graph().steps().stream().map(s->Step.builder().workflow(workflow).enabled(true)
+      .stepCode(s.stepCode()).stepType(s.stepType()).inputMappingJson(s.inputMappingJson())
+      .paramsJson(legacy && "AUTH_SOS".equals(s.stepCode())
+          ? json.createObjectNode().put("method","QR_CODE").put("purpose","DELIVERY_SOS") : s.paramsJson()).build()).toList();
+  when(workflowSteps.findByWorkflowWorkflowIdOrderBySequenceNoAsc(workflow.getWorkflowId())).thenReturn(steps);
+  return workflow;
+ }
+
+ @Test void selectsPublishedStaffConfirmationBeforeLegacyQrWithoutDowngradingReceiver(){
+  when(face.getObject()).thenReturn(faceAuth);
+  var policy=new MqttRolloutService.State(MqttRolloutService.Mode.MQTT_ONLY,false,1L,clock.instant(),null);
+  for (var method:DeliveryAuthenticationMethod.values()) {
+   var request=ServiceRequest.builder().serviceRequestId(UUID.randomUUID()).requestType(ServiceRequestType.DELIVERY).build();
+   var cargo=DeliveryRequest.builder().serviceRequest(request).expectedReceiverAccount(receiver).expectedSenderAccount(sender)
+       .authenticationMethod(method).targetMode(TargetMode.ENDPOINT_GROUP).build();
+   when(deliveries.findById(request.getServiceRequestId())).thenReturn(Optional.of(cargo));
+   var legacy=publishedDelivery(method,true,clock.instant());
+   var current=publishedDelivery(method,false,clock.instant().minusSeconds(10));
+   var missingSosFlag=publishedDelivery(method,false,clock.instant());
+   missingSosFlag.setInputUiJson(json.createObjectNode());
+   var wrong=publishedDelivery(method==DeliveryAuthenticationMethod.QR_CODE
+       ? DeliveryAuthenticationMethod.FACE_VERIFICATION : DeliveryAuthenticationMethod.QR_CODE,false,clock.instant());
+   when(workflows.findByStatusAndAcceptsNewJobsTrueOrderByWorkflowCodeAscVersionNoDesc(WorkflowStatus.PUBLISHED))
+       .thenReturn(List.of(legacy,wrong,missingSosFlag)).thenReturn(List.of(legacy,current,wrong,missingSosFlag));
+   assertSame(legacy,ReflectionTestUtils.invokeMethod(execution,"deliveryWorkflow",request,policy));
+   assertSame(current,ReflectionTestUtils.invokeMethod(execution,"deliveryWorkflow",request,policy));
+  }
+ }
 
  @Test void bothDeliveryModesReturnOnTimeoutOrExplicitReceiverDeclineAndRequireLockedHandover(){
   for(var method:DeliveryAuthenticationMethod.values()){

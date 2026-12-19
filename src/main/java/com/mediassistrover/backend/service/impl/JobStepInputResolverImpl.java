@@ -10,6 +10,8 @@ import com.mediassistrover.backend.enums.StepType;
 import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.repository.JobStepRepository;
 import com.mediassistrover.backend.service.JobStepInputResolver;
+import com.mediassistrover.backend.service.DeliverySosHandoverService;
+import com.mediassistrover.backend.service.DeliverySosWaitWindow;
 import com.mediassistrover.backend.validation.StepInputContractValidator;
 import com.mediassistrover.backend.validation.StepInputScopeValidator;
 import com.mediassistrover.backend.validation.WorkflowJsonValidator;
@@ -43,6 +45,22 @@ public class JobStepInputResolverImpl implements JobStepInputResolver {
         ObjectNode resolved = ((ObjectNode) params).deepCopy();
         resolved.setAll((ObjectNode) mapping);
         Job job = current.getJobTask().getJob();
+        // Adapt already published delivery graphs on the per-visit copy, preserving their stored hashes.
+        if (DeliverySosWaitWindow.isDeliverySos(job)) {
+            if (DeliverySosHandoverService.AUTH.equals(current.getStepCodeSnapshot())
+                    && current.getStep().getStepType() == StepType.AUTHENTICATE
+                    && "DELIVERY_SOS".equals(params.path("purpose").asText())
+                    && "QR_CODE".equals(params.path("method").asText())
+                    && "QR_CODE".equals(resolved.path("method").asText())) {
+                resolved.put("method", "STAFF_CONFIRMATION");
+            }
+            if ("SPEAK_ARRIVAL_SOS".equals(current.getStepCodeSnapshot())
+                    && current.getStep().getStepType() == StepType.INTERACT
+                    && "SPEAK".equals(resolved.path("action").asText())
+                    && "DELIVERY_AT_SOS".equals(resolved.path("prompt_key").asText())
+                    && resolved.get("data") instanceof ObjectNode data && data.path("text").asText().contains("QR"))
+                data.put("text", DeliverySosHandoverService.ARRIVAL_TEXT);
+        }
         if (current.getStep().getStepType() == StepType.MOVE && job.getSchemaVersion() == 2) {
             // Explicit BE defaults for schema 2 workflows which predate speed configuration.
             if (!resolved.has("mode")) resolved.put("mode", "NORMAL");

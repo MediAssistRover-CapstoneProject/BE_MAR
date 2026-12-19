@@ -1,6 +1,7 @@
 package com.mediassistrover.backend.dto.delivery.response;
 
 import com.mediassistrover.backend.dto.request.response.ServiceRequestResponses.ServiceRequestResponse;
+import com.mediassistrover.backend.enums.DeliveryAuthenticationMethod;
 import com.mediassistrover.backend.enums.TargetMode;
 import java.time.Instant;
 import java.util.List;
@@ -19,5 +20,6 @@ public final class DeliveryResponses {
                                    Instant pickedUpAt,Instant deliveredAt,Instant pickupCompartmentConfirmedAt,
                                    Instant deliveryCompartmentConfirmedAt,Instant pickupPayloadConfirmedAt,
                                    Instant deliveryPayloadConfirmedAt,String deliveryNote,long rowVersion,
-                                   List<ItemResponse> items, com.mediassistrover.backend.enums.DeliveryAuthenticationMethod authenticationMethod) { }
+                                   List<ItemResponse> items,DeliveryAuthenticationMethod authenticationMethod,
+                                   String handoverStatus) { }
 }

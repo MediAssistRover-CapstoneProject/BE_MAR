@@ -2,9 +2,15 @@ package com.mediassistrover.backend.service;
 
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
+import com.mediassistrover.backend.mapping.MappingLifecycleService;
+import com.mediassistrover.backend.mqtt.MqttConnectionState;
 import com.mediassistrover.backend.mqtt.MqttOperationControlService;
 import com.mediassistrover.backend.repository.*;
+import com.mediassistrover.backend.scheduler.RobotTaskArbitrationScheduler;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.stubbing.Answer;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.time.*;
@@ -15,6 +21,108 @@ import static org.mockito.Mockito.*;
 
 /** Cross-service lifecycle with durable repository behavior, without a broker or hardware. */
 class PatrolHandoffIntegrationTest {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void recoveredSosDeliveryFailsButPatrolResumesOnlyWhenSafeAndNotManuallyPaused(boolean manualPause) {
+        var f = new JobSuspensionServiceTest();
+        UUID robotId = f.robot.getRobotId();
+        var request = ServiceRequest.builder().serviceRequestId(UUID.randomUUID()).requestType(ServiceRequestType.DELIVERY)
+                .status(ServiceRequestStatus.IN_PROGRESS).build();
+        var delivery = Job.builder().jobId(UUID.randomUUID()).robot(f.robot).map(f.map).serviceRequest(request)
+                .workflow(Workflow.builder().serviceType("DELIVERY").maxDurationSec(900).build())
+                .schemaVersion(3).beOrchestrated(true).priority(80).queuedAt(f.now).status(JobStatus.QUEUED).build();
+        Answer<List<Job>> owners = call -> {
+            Collection<JobStatus> statuses = call.getArgument(1);
+            return List.of(f.job, delivery).stream().filter(j -> statuses.contains(j.getStatus()) || j.stopOutstanding()).toList();
+        };
+        when(f.jobs.findByRobotRobotIdAndStatusIn(eq(robotId), any())).thenAnswer(owners);
+        when(f.jobs.lockRobotJobs(eq(robotId), any())).thenAnswer(owners);
+        when(f.jobs.findPatrolArbitrationRobotIds(any())).thenReturn(List.of(robotId));
+        when(f.jobs.findById(delivery.getJobId())).thenReturn(Optional.of(delivery));
+        when(f.holds.findByJobJobIdOrderByCreatedAt(f.job.getJobId())).thenAnswer(call -> List.copyOf(f.store.values()));
+        var arbiter = new RobotTaskArbitrationService(f.jobs, f.holds, f.service, f.voices, f.incidents, f.media,
+                f.wakeups, f.robots, f.localization, f.alerts, mock(PatrolWorkflowService.class));
+        var scheduler = new RobotTaskArbitrationScheduler(f.jobs, arbiter);
+        scheduler.reconcile();
+        assertEquals(JobStatus.SUSPENDING, f.job.getStatus());
+        f.move.setStatus(JobStepStatus.CANCELLED);
+        f.move.setInterruptionReason("JOB_SUSPEND");
+        when(f.commands.findByJobStepId(f.move.getJobStepId())).thenReturn(Optional.of(
+                RobotCommandOutbox.builder().sendAttempts(1).physicalStopConfirmed(true).build()));
+        f.service.settled(f.job);
+        if (manualPause) f.service.request(f.job, "MANUAL", f.job.getJobId());
+        assertTrue(arbiter.canStart(delivery));
+        delivery.setStatus(JobStatus.RUNNING);
+        delivery.setStartedAt(f.now);
+        f.robot.setStatus(RobotStatus.BUSY);
+
+        var cargo = DeliveryRequest.builder().serviceRequest(request).serviceRequestId(request.getServiceRequestId())
+                .pickedUpAt(f.now).sosHandoverJobId(delivery.getJobId()).sosArrivedAt(f.now).build();
+        var deliveries = mock(DeliveryRequestRepository.class);
+        when(deliveries.findById(request.getServiceRequestId())).thenReturn(Optional.of(cargo));
+        var release = new DeliveryReleasePolicy(deliveries, f.commands, f.robots, f.sessions, mock(MqttConnectionState.class),
+                mock(AuditService.class), f.json, Clock.fixed(f.now, ZoneOffset.UTC));
+        assertTrue(release.requiresReconciliation(delivery));
+        scheduler.reconcile();
+        assertEquals(JobStatus.SUSPENDED, f.job.getStatus());
+        cargo.setSosRecoveredAt(f.now);
+        cargo.setSosRecoveredBy(Account.builder().accountId(UUID.randomUUID()).role(Role.STAFF).build());
+        finishVerifiedReturn(f, delivery, release);
+        assertEquals(JobStatus.FAILED, delivery.getStatus());
+        assertEquals(ServiceRequestStatus.FAILED, request.getStatus());
+        assertNull(cargo.getDeliveredAt());
+        assertEquals(RobotStatus.IDLE, f.robot.getStatus());
+
+        var link = f.sessions.findById(robotId).orElseThrow();
+        when(f.registry.fresh(link)).thenReturn(false);
+        scheduler.reconcile();
+        assertNotNull(f.store.get("JOB:" + delivery.getJobId()).getReleasedAt());
+        assertEquals(JobStatus.SUSPENDED, f.job.getStatus());
+        when(f.registry.fresh(link)).thenReturn(true);
+        when(f.localization.localized(robotId, link)).thenReturn(false);
+        scheduler.reconcile();
+        assertEquals(JobStatus.SUSPENDED, f.job.getStatus());
+        when(f.localization.localized(robotId, link)).thenReturn(true);
+        scheduler.reconcile();
+        if (manualPause) {
+            assertEquals(JobStatus.SUSPENDED, f.job.getStatus());
+            assertNull(f.store.get("MANUAL:" + f.job.getJobId()).getReleasedAt());
+            f.service.release(f.job, "MANUAL", f.job.getJobId());
+            scheduler.reconcile();
+        }
+        assertEquals(JobStatus.RUNNING, f.job.getStatus());
+        assertEquals(RobotStatus.BUSY, f.robot.getStatus());
+        assertSame(f.move, f.job.getSelectedJobStep());
+        assertEquals(2, f.job.getPatrolRound());
+        assertFalse(f.service.hasHolds(f.job));
+    }
+
+    private void finishVerifiedReturn(JobSuspensionServiceTest f, Job delivery, DeliveryReleasePolicy release) {
+        var verify = JobStep.builder().jobStepId(UUID.randomUUID()).stepCodeSnapshot("VERIFY_SOS")
+                .stepTypeSnapshot("INTERACT").status(JobStepStatus.SUCCEEDED).selectedAt(f.now).endedAt(f.now)
+                .resultJson(f.json.createObjectNode().put("locked", true)).build();
+        delivery.setSelectedJobStep(verify);
+        var work = mock(WorkflowOrchestrationWorkRepository.class);
+        var pending = new WorkflowOrchestrationWork();
+        pending.setRequestedGeneration(1);
+        when(work.findForUpdate(delivery.getJobId())).thenReturn(Optional.of(pending));
+        when(f.jobs.lockById(delivery.getJobId())).thenReturn(Optional.of(delivery));
+        var steps = mock(JobStepRepository.class);
+        when(steps.findByJobId(delivery.getJobId())).thenReturn(List.of(verify));
+        var transitions = mock(WorkflowRuntimeTransitionService.class);
+        var route = new StaffQrDeliveryWorkflowFactory(f.json).build().graph().transitions().stream()
+                .filter(t -> "VERIFY_SOS".equals(t.fromStepCode()) && !t.defaultTransition()).findFirst().orElseThrow();
+        when(transitions.resolve(verify)).thenReturn(StepTransition.builder().terminalStatus(route.terminalStatus()).build());
+        var orchestrator = mock(WorkflowOrchestratorService.class, CALLS_REAL_METHODS);
+        Map.ofEntries(Map.entry("jobs", f.jobs), Map.entry("steps", steps), Map.entry("tasks", mock(JobTaskRepository.class)),
+                Map.entry("work", work), Map.entry("transitions", transitions), Map.entry("suspension", f.service),
+                Map.entry("mqttControl", mock(MqttOperationControlService.class)), Map.entry("deliveryRelease", release),
+                Map.entry("mapping", mock(MappingLifecycleService.class)), Map.entry("events", mock(JobEventRepository.class)),
+                Map.entry("updates", mock(ApplicationEventPublisher.class)), Map.entry("json", f.json),
+                Map.entry("clock", Clock.fixed(f.now, ZoneOffset.UTC)))
+                .forEach((name, value) -> ReflectionTestUtils.setField(orchestrator, name, value));
+        orchestrator.advance(delivery.getJobId());
+    }
+
     @Test void laterScheduledPatrolWaitsForPreviousCheckpointAndDoesNotBlockForeground(){
         var f=new JobSuspensionServiceTest();
         f.job.setStatus(JobStatus.SUSPENDED);

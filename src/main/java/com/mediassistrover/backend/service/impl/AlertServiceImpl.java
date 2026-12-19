@@ -53,7 +53,14 @@ public class AlertServiceImpl implements AlertService {
             List<Account> eligible = accountRepository.findByStatusAndRoleInOrderByAccountCodeAsc(
                     AccountStatus.ACTIVE, List.of(Role.ADMIN, Role.STAFF));
             recipients = resolveRecipients(eligible, requested);
-            if (recipients.isEmpty()) throw new BusinessRuleException("NOTIFY has no active eligible recipient");
+            // A missing duty roster must not roll back an already proven arrival.
+            // Keep the admin inbox record even with zero active admins. The
+            // arrival never grants access to the compartment.
+            boolean unstaffedArrival = DeliverySosHandoverService.NOTICE.equals(type) && step != null
+                    && DeliverySosHandoverService.ARRIVAL.equals(step.getStepCodeSnapshot())
+                    && requested != null && requested.isArray() && requested.size() == 1
+                    && Role.ADMIN.name().equals(requested.get(0).asText());
+            if (recipients.isEmpty() && !unstaffedArrival) throw new BusinessRuleException("NOTIFY has no active eligible recipient");
         }
         Alert alert=alertRepository.saveAndFlush(Alert.builder().incident(incident).jobStep(step).serviceRequest(request).zone(zone).notificationType(type).severity(severity).status(AlertStatus.OPEN).message(message).dataJson(data==null?objectMapper.createObjectNode():data.deepCopy()).requestedRecipientsJson(objectMapper.valueToTree(recipients.stream().map(Account::getAccountId).toList())).requireAck(requireAck).ackPolicy(policy).operationKey(key).createdAt(now).expiresAt(expiresAt).build());
         for(Account account:recipients)recipientRepository.save(AlertRecipient.builder().alert(alert).account(account).channel(AlertChannel.WEB).recipientAddressSnapshot(account.getUsername()).resolvedRoleSnapshot(account.getRole().name()).deliveryStatus(AlertDeliveryStatus.PENDING).createdAt(now).build());

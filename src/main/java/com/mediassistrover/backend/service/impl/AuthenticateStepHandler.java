@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mediassistrover.backend.entity.JobStep;
 import com.mediassistrover.backend.enums.StepType;
 import com.mediassistrover.backend.service.ServerStepHandler;
+import com.mediassistrover.backend.service.DeliverySosWaitWindow;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
@@ -17,10 +18,9 @@ public class AuthenticateStepHandler implements ServerStepHandler {
     @Override public ServerStepExecution execute(JobStep step,JsonNode inputs){
         var params=step.getStep().getParamsJson();
         if ("DELIVERY_SOS".equals(params.path("purpose").asText())) {
-            if (!com.mediassistrover.backend.service.DeliverySosHandoverService.AUTH.equals(step.getStepCodeSnapshot())
-                    || !"QR_CODE".equals(params.path("method").asText()))
+            if (!DeliverySosWaitWindow.isSosWait(step.getJobTask().getJob(), step))
                 throw new com.mediassistrover.backend.exception.BusinessRuleException("Invalid SOS handover authentication step");
-            return new ServerStepExecution(objectMapper.createObjectNode().put("action","AWAIT_STAFF_VERIFICATION")
+            return new ServerStepExecution(objectMapper.createObjectNode().put("action","AWAIT_SOS_STAFF_CONFIRMATION")
                     .put("job_step_id",step.getJobStepId().toString()).put("purpose","DELIVERY_SOS")
                     .put("expires_at",step.getStartedAt().plusSeconds(step.getTimeoutSecSnapshot()).toString()),false);
         }

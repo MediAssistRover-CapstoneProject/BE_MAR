@@ -25,8 +25,9 @@ class DeliveryCustodyTest {
     private final RobotOperationAuthorizationRepository bindings = mock(RobotOperationAuthorizationRepository.class);
     private final JobStepRepository steps = mock(JobStepRepository.class);
     private final RobotCommandOutboxRepository commands = mock(RobotCommandOutboxRepository.class);
+    private final AlertRepository alerts = mock(AlertRepository.class);
     private final DeliveryHandoverService service = new DeliveryHandoverService(deliveries, bindings, steps, commands,
-            Clock.fixed(now, ZoneOffset.UTC));
+            alerts, Clock.fixed(now, ZoneOffset.UTC));
     private final Account staff = Account.builder().accountId(UUID.randomUUID()).role(Role.STAFF).build();
     private final Robot robot = Robot.builder().robotId(UUID.randomUUID()).build();
     private final ServiceRequest request = ServiceRequest.builder().serviceRequestId(UUID.randomUUID())
@@ -95,6 +96,11 @@ class DeliveryCustodyTest {
     @ParameterizedTest @EnumSource(AuthVerificationPurpose.class)
     void onlyPositiveDoorAndLockProofAfterCargoCanCommitTheCorrectMilestone(AuthVerificationPurpose purpose) {
         open(purpose);
+        var invitation = Alert.builder().status(AlertStatus.OPEN).build();
+        if (purpose == AuthVerificationPurpose.DELIVERY_SOS) {
+            when(alerts.findActiveDeliverySosNotices(request.getServiceRequestId(), job.getJobId()))
+                    .thenReturn(List.of(invitation));
+        }
         var payload = visit(StepType.HANDLE_PAYLOAD, "PAYLOAD", params(stage.equals("SENDER") ? "LOAD" : "UNLOAD"),
                 json.createObjectNode().put("confirmed",true).put("compartment_id","CART_MAIN"));
         service.record(payload,payload.getResultJson(),staff,"PAYLOAD_CONFIRMED");
@@ -112,11 +118,19 @@ class DeliveryCustodyTest {
         assertNull(delivery.getSosRecoveredAt());
         assertNull(delivery.getDeliveredAt());
         assertNull(delivery.getPickupCompartmentConfirmedAt());
+        verifyNoInteractions(alerts);
+        assertEquals(AlertStatus.OPEN, invitation.getStatus());
         service.record(check,check.getResultJson(),staff,"LOCK_CHECKED");
         assertEquals(stage.equals("SENDER") ? now : null, delivery.getPickupCompartmentConfirmedAt());
         assertEquals(stage.equals("RECEIVER") ? now : null, delivery.getDeliveredAt());
         assertEquals(stage.equals("SOS") ? now : null, delivery.getSosRecoveredAt());
         assertEquals(stage.equals("SOS") ? staff : null, delivery.getSosRecoveredBy());
+        if (purpose == AuthVerificationPurpose.DELIVERY_SOS) {
+            verify(alerts).findActiveDeliverySosNotices(request.getServiceRequestId(), job.getJobId());
+            assertEquals(AlertStatus.CLOSED, invitation.getStatus());
+        } else {
+            verifyNoInteractions(alerts);
+        }
     }
 
     @Test void otherStaffCannotClaimSosCargo() {

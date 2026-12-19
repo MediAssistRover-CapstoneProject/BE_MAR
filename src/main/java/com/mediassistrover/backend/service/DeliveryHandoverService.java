@@ -19,6 +19,7 @@ public class DeliveryHandoverService {
     private final RobotOperationAuthorizationRepository bindings;
     private final JobStepRepository steps;
     private final RobotCommandOutboxRepository commands;
+    private final AlertRepository alerts;
     private final Clock clock;
     private static final Set<String> CLOSE=Set.of("CLOSE_SENDER","CLOSE_RECEIVER","CLOSE_SOS","CONFIRM_COMPARTMENT_CLOSED","STAFF_CLOSE_DOOR_AND_CLEAR_MECHANISM");
     private static final Set<String> VERIFY=Set.of("VERIFY_SENDER","VERIFY_RECEIVER","VERIFY_SOS","VERIFY_COMPARTMENT_LOCKED","STAFF_PHYSICALLY_VERIFY_LOCK");
@@ -91,6 +92,8 @@ public class DeliveryHandoverService {
         if(sos) {
             delivery.setSosRecoveredAt(now);
             delivery.setSosRecoveredBy(actor);
+            alerts.findActiveDeliverySosNotices(job.getServiceRequest().getServiceRequestId(), job.getJobId())
+                    .forEach(notice -> notice.setStatus(AlertStatus.CLOSED));
         } else if(sender) {
             if(delivery.getPickedUpAt()!=null) fail("Pickup milestone was already committed");
             delivery.setPickedUpAt(now);delivery.setPickupCompartmentConfirmedAt(now);

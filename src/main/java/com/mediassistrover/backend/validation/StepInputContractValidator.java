@@ -56,7 +56,7 @@ public class StepInputContractValidator {
         if (step.getStepType() == StepType.AUTHENTICATE) {
             if (step.getWorkflow() != null && step.getWorkflow().getSchemaVersion() == 3
                     && step.getParamsJson().has("method") && !step.getParamsJson().path("method").isTextual())
-                fail(step,"method","must be a fixed QR_CODE or FACE_VERIFICATION handler in paramsJson");
+                fail(step,"method","must be a fixed authentication method in paramsJson");
             if (!step.getParamsJson().path("method").equals(merged.path("method"))) fail(step,"method","cannot override authentication method");
             text(
                     step,
@@ -672,8 +672,7 @@ public class StepInputContractValidator {
                         s,
                         n,
                         "method",
-                        modern ? Set.of("QR_CODE", "FACE_VERIFICATION")
-                                : Set.of("QR_CODE", "FACE_VERIFICATION", "STAFF_CONFIRMATION"),
+                        Set.of("QR_CODE", "FACE_VERIFICATION", "STAFF_CONFIRMATION"),
                         false,
                         template
                 );
@@ -681,6 +680,10 @@ public class StepInputContractValidator {
                 if (modern && required && "FACE_VERIFICATION".equals(n.path("method").asText())
                         && !"DELIVERY_RECEIVER".equals(n.path("purpose").asText()))
                     fail(s,"purpose","FACE_VERIFICATION is supported only for DELIVERY_RECEIVER");
+
+                if (modern && required && "STAFF_CONFIRMATION".equals(n.path("method").asText())
+                        && !("AUTH_SOS".equals(s.getStepCode()) && "DELIVERY_SOS".equals(n.path("purpose").asText())))
+                    fail(s,"method","STAFF_CONFIRMATION requires AUTH_SOS with purpose DELIVERY_SOS");
 
                 uuid(
                         s,

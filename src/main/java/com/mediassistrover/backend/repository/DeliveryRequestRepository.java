@@ -8,6 +8,15 @@ import java.time.Instant;
 import org.springframework.data.domain.*;
 import com.mediassistrover.backend.enums.ServiceRequestStatus;
 public interface DeliveryRequestRepository extends JpaRepository<DeliveryRequest,UUID> {
+    @Query("""
+            select j.jobId from Job j join j.selectedJobStep s
+            where j.status='RUNNING' and j.cancelRequestedAt is null
+              and s.stepCodeSnapshot='AUTH_SOS' and s.status='RUNNING'
+              and exists (select d from DeliveryRequest d where d.serviceRequestId=j.serviceRequest.serviceRequestId
+                  and d.sosHandoverJobId=j.jobId and d.sosArrivedAt is not null and d.sosRecoveredAt is null)
+            order by j.jobId
+            """)
+    List<UUID> findAwaitingSosJobIds();
     @Lock(LockModeType.PESSIMISTIC_WRITE) @Query("select d from DeliveryRequest d where d.serviceRequestId=:id") Optional<DeliveryRequest> lockById(@Param("id") UUID id);
     @Query("select d from DeliveryRequest d where (:status is null or d.serviceRequest.status=:status) " +
             "and (:senderId is null or d.senderAccount.accountId=:senderId) " +

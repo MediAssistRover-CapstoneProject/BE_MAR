@@ -86,11 +86,19 @@ public class OperationAuthorizationService {
             fail("UNLOCK purpose must be fixed and match the workflow authorization configuration");
         DeliveryRequest delivery=deliveries.findById(job.getServiceRequest().getServiceRequestId())
                 .orElseThrow(()->new BusinessRuleException("Authorization requires this Job's DeliveryRequest"));
-        DeliveryAuthenticationMethod required=deliveryAuthentication.methodFor(delivery,verification.getPurpose());
-        if(required==null || verification.getMethod()==null
-                || !required.name().equals(verification.getMethod().name())
-                || !verification.getMethod().name().equals(auth.getStep().getParamsJson().path("method").asText()))
-            fail("UNLOCK verification method does not match the delivery authentication policy");
+        if (verification.getPurpose() == AuthVerificationPurpose.DELIVERY_SOS) {
+            deliveryAuthentication.require(delivery);
+            if (verification.getMethod() != AuthVerificationMethod.STAFF_CONFIRMATION
+                    || !DeliverySosWaitWindow.isSosWait(job, auth) || job.stopOutstanding()
+                    || !job.getJobId().equals(auth.getJobTask().getJob().getJobId()))
+                fail("SOS unlock requires the on-duty staff confirmation");
+        } else {
+            DeliveryAuthenticationMethod required=deliveryAuthentication.methodFor(delivery,verification.getPurpose());
+            if(required==null || verification.getMethod()==null
+                    || !required.name().equals(verification.getMethod().name())
+                    || !verification.getMethod().name().equals(auth.getStep().getParamsJson().path("method").asText()))
+                fail("UNLOCK verification method does not match the delivery authentication policy");
+        }
         Account expected=switch (verification.getPurpose()) {
             case DELIVERY_SENDER -> delivery.getExpectedSenderAccount();
             case DELIVERY_RECEIVER -> delivery.getExpectedReceiverAccount();

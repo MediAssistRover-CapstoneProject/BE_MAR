@@ -111,10 +111,10 @@ public class StaffQrDeliveryWorkflowFactory {
                 json.createObjectNode().put("service_key", DeliverySosHandoverService.KEY), json.createObjectNode());
         var arrivalSpeech = json.createObjectNode().put("action", "SPEAK").put("prompt_key", "DELIVERY_AT_SOS");
         arrivalSpeech.putObject("data").put("language_code", "vi")
-                .put("text", "Robot đã tới phòng SOS. Mời nhân viên trực mở mã QR trên ứng dụng để nhận hàng.");
+                .put("text", DeliverySosHandoverService.ARRIVAL_TEXT);
         add(branch, "SOS", "SPEAK_ARRIVAL", StepType.INTERACT, "Mời nhân viên SOS nhận hàng", 12, arrivalSpeech, json.createObjectNode());
-        add(branch, "SOS", "AUTH", StepType.AUTHENTICATE, "Xác thực QR nhân viên trực SOS", 300,
-                json.createObjectNode().put("method", "QR_CODE").put("purpose", purpose),
+        add(branch, "SOS", "AUTH", StepType.AUTHENTICATE, "Nhân viên trực SOS xác nhận trên ứng dụng", 300,
+                json.createObjectNode().put("method", AuthVerificationMethod.STAFF_CONFIRMATION.name()).put("purpose", purpose),
                 inputs(Map.of("service_request_id", "service_request_id")));
         var unlock = inputs(Map.of("compartment_id", "compartment_id"));
         var grant = unlock.putObject("authorization").put("mode", "STAFF_VERIFIED").put("purpose", purpose);

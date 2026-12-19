@@ -49,7 +49,6 @@ public class QrVerificationServiceImpl implements QrVerificationService {
     private final JobStepRepository stepRepository;
     private final DeliveryRequestRepository deliveryRepository;
     private final DeliveryAuthenticationPolicy deliveryAuthentication;
-    private final DeliverySosHandoverService sosHandover;
     private final RuntimeStepCompletionService completionService;
     private final AuditService auditService;
     private final ObjectMapper objectMapper;
@@ -71,15 +70,7 @@ public class QrVerificationServiceImpl implements QrVerificationService {
         DeliveryRequest delivery = delivery(job);
         Account expected = expectedAccount(job, delivery, purpose);
         QrChallenge existing = challengeRepository.findByAuthJobStepJobStepId(step.getJobStepId()).orElse(null);
-        if (existing != null) {
-            if (purpose == AuthVerificationPurpose.DELIVERY_SOS && existing.getUsedAt() == null
-                    && existing.getExpiresAt().isAfter(Instant.now(clock))
-                    && !expected.getAccountId().equals(existing.getExpectedAccount().getAccountId())) {
-                existing.setExpectedAccount(expected);
-                existing.setTokenHash(hash(payload(existing)));
-            }
-            return active(existing);
-        }
+        if (existing != null) return active(existing);
 
         requireQr(delivery,purpose);
         if (expected == null)
@@ -89,8 +80,7 @@ public class QrVerificationServiceImpl implements QrVerificationService {
         Instant now = Instant.now(clock).truncatedTo(ChronoUnit.SECONDS);
         Instant stepDeadline = step.getStartedAt().plusSeconds(step.getTimeoutSecSnapshot());
         Instant workflowDeadline = job.getStartedAt().plusSeconds(job.getWorkflow().getMaxDurationSec());
-        Instant expiresAt = Collections.min(List.of(purpose == AuthVerificationPurpose.DELIVERY_SOS
-                        ? stepDeadline : now.plusSeconds(properties.ttlSeconds()), stepDeadline, workflowDeadline))
+        Instant expiresAt = Collections.min(List.of(now.plusSeconds(properties.ttlSeconds()), stepDeadline, workflowDeadline))
                 .truncatedTo(ChronoUnit.SECONDS);
         if (!expiresAt.isAfter(now)) throw new BusinessRuleException("QR authentication window has expired");
 
@@ -120,7 +110,7 @@ public class QrVerificationServiceImpl implements QrVerificationService {
                 || RuntimeAuthorizationPolicy.purpose(step) != request.purpose())
             throw new BusinessRuleException("QR challenge does not match the requested Job step and purpose");
         if (request.purpose() == AuthVerificationPurpose.DELIVERY_SOS)
-            throw new BusinessRuleException("SOS handover requires the staff phone QR and the robot camera");
+            throw new BusinessRuleException("DELIVERY_SOS_STAFF_CONFIRMATION_REQUIRED");
         requireLiveAuthentication(job, step);
         QrChallenge challenge = challengeRepository.findByAuthJobStepJobStepId(step.getJobStepId())
                 .orElseThrow(() -> new ResourceNotFoundException("Active QR challenge not found"));
@@ -161,7 +151,7 @@ public class QrVerificationServiceImpl implements QrVerificationService {
         QrChallenge challenge = challengeRepository.lockByTokenHash(hash(proof))
                 .orElseThrow(() -> new BusinessRuleException("QR proof is invalid"));
         if (challenge.getPurpose() == AuthVerificationPurpose.DELIVERY_SOS)
-            throw new BusinessRuleException("SOS handover requires the staff phone QR and the robot camera");
+            throw new BusinessRuleException("DELIVERY_SOS_STAFF_CONFIRMATION_REQUIRED");
         requireClaimsMatch(parsed, challenge);
         requireQr(delivery(job),challenge.getPurpose());
 
@@ -193,16 +183,8 @@ public class QrVerificationServiceImpl implements QrVerificationService {
         requireStaffPhoneSecret();
         Job job = jobRepository.lockById(jobId).orElseThrow(() -> new ResourceNotFoundException("Job not found"));
         Account account = requireCurrentStaff(actor);
-        boolean sos = job.getSelectedJobStep() != null && DeliverySosHandoverService.AUTH.equals(job.getSelectedJobStep().getStepCodeSnapshot());
-        if (!sos) staffScope.requireJobAccess(job, actor);
+        staffScope.requireJobAccess(job, actor);
         JobStep step = selectedStaffAuth(job);
-        if (sos) {
-            if (RuntimeAuthorizationPolicy.purpose(step) != AuthVerificationPurpose.DELIVERY_SOS
-                    || !sosHandover.requireResponder(job, delivery(job)).getAccountId().equals(account.getAccountId()))
-                throw new AccessDeniedException("Only the on-duty SOS responder can obtain this QR");
-            ensureForStep(step);
-            job.setAssignedStaffAccount(account);
-        }
         QrChallenge challenge = requireActiveChallenge(step);
         Account expected = requireExpectedAccount(job, challenge);
         if (!expected.getAccountId().equals(account.getAccountId()))
@@ -287,7 +269,7 @@ public class QrVerificationServiceImpl implements QrVerificationService {
         return switch (purpose) {
             case DELIVERY_SENDER -> delivery.getExpectedSenderAccount();
             case DELIVERY_RECEIVER -> delivery.getExpectedReceiverAccount();
-            case DELIVERY_SOS -> sosHandover.requireResponder(job, delivery);
+            case DELIVERY_SOS -> throw new BusinessRuleException("DELIVERY_SOS_STAFF_CONFIRMATION_REQUIRED");
         };
     }
 
@@ -469,6 +451,9 @@ public class QrVerificationServiceImpl implements QrVerificationService {
     }
 
     private void requireLiveAuthentication(Job job, JobStep step) {
+        if (DeliverySosHandoverService.AUTH.equals(step.getStepCodeSnapshot())
+                || RuntimeAuthorizationPolicy.purpose(step) == AuthVerificationPurpose.DELIVERY_SOS)
+            throw new BusinessRuleException("DELIVERY_SOS_STAFF_CONFIRMATION_REQUIRED");
         if (step.getStep().getStepType() != StepType.AUTHENTICATE
                 || step.getStep().getParamsJson().has("method")
                 && !"QR_CODE".equals(step.getStep().getParamsJson().path("method").asText()))

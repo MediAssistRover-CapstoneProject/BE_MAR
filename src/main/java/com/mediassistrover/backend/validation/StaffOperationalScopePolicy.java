@@ -3,8 +3,10 @@ package com.mediassistrover.backend.validation;
 import com.mediassistrover.backend.ai.RestrictedIntrusionAlertService;
 import com.mediassistrover.backend.ai.AiProperties;
 import com.mediassistrover.backend.service.SosResponderRouting;
+import com.mediassistrover.backend.service.DeliverySosHandoverService;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.AccountStatus;
+import com.mediassistrover.backend.enums.AlertStatus;
 import com.mediassistrover.backend.enums.Role;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.security.AccountPrincipal;
@@ -144,6 +146,10 @@ public class StaffOperationalScopePolicy {
             return alert.getIncident().isSosResponder(accountId);
         boolean recipient = alert != null
                 && alertRecipientRepository.existsByAlertAlertIdAndAccountAccountId(alert.getAlertId(), accountId);
+        // The sender/receiver can still read delivery history. Only the routed
+        // staff account should see a pending SOS handover invitation.
+        if (alert != null && DeliverySosHandoverService.NOTICE.equals(alert.getNotificationType()))
+            return recipient && alert.getStatus() != AlertStatus.CLOSED;
         boolean requestScope = alert != null && alert.getServiceRequest() != null
                 && isServiceRequestInScope(alert.getServiceRequest(), accountId, now);
         boolean jobScope = alert != null && alert.getJobStep() != null

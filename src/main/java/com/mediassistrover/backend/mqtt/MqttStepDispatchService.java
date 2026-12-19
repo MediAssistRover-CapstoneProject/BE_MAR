@@ -48,11 +48,19 @@ public class MqttStepDispatchService {
 
     public boolean supportsDeliverySos(UUID robotId) {
         var session = sessions.findById(robotId).orElse(null);
+        // Pickup still requires the sender's QR, even for a face delivery.
+        return supportsSosUnlockSession(session) && hasCapability(session.getHelloJson(), "staff-qr-scan-v1");
+    }
+
+    public boolean supportsSosUnlock(UUID robotId) {
+        return supportsSosUnlockSession(sessions.findById(robotId).orElse(null));
+    }
+
+    private boolean supportsSosUnlockSession(RobotMqttSession session) {
         return session != null && registry.fresh(session) && session.getHelloJson() != null
                 && "STAFF_VERIFIED".equals(session.getHelloJson().path("unlockPolicy").asText())
                 && hasCapability(session.getHelloJson(), "delivery-sos-handover-v1")
-                && hasCapability(session.getHelloJson(), "secure-unlock-v1")
-                && hasCapability(session.getHelloJson(), "staff-qr-scan-v1");
+                && hasCapability(session.getHelloJson(), "secure-unlock-v1");
     }
 
     public boolean waitingForSosReturnPose(JobStep step) {

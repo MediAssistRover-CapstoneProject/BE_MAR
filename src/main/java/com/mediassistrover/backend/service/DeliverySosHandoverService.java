@@ -26,6 +26,7 @@ public class DeliverySosHandoverService {
     public static final String ARRIVAL = "ARRIVAL_SOS";
     public static final String MOVE = "MOVE_SOS";
     public static final String AUTH = "AUTH_SOS";
+    public static final String ARRIVAL_TEXT = "Robot đã tới phòng SOS. Mời nhân viên trực kiểm tra robot và xác nhận mở ngăn trên ứng dụng để nhận hàng.";
     private final DeliveryRequestRepository deliveries;
     private final JobRepository jobs;
     private final JobStepRepository steps;
@@ -40,7 +41,7 @@ public class DeliverySosHandoverService {
 
     public record View(UUID jobId, UUID deliveryRequestId, UUID robotId, UUID endpointId, String endpointName,
                        String status, String jobStatus, UUID currentJobStepId, String currentStepCode,
-                       boolean canRequestQr, Instant currentStepExpiresAt, Instant arrivedAt, Instant recoveredAt,
+                       boolean canRequestQr, boolean canConfirmOpen, Instant currentStepExpiresAt, Instant arrivedAt, Instant recoveredAt,
                        UUID recoveredByAccountId, String errorCode, boolean canDecline,
                        List<Milestone> history) { }
 
@@ -108,13 +109,16 @@ public class DeliverySosHandoverService {
                 : "WAIT_LOCALIZATION".equals(job.getErrorCode()) ? "WAITING_FOR_LOCALIZATION" : "RETURNING_TO_SOS";
         Instant expiry = current != null && current.getStatus() == JobStepStatus.RUNNING && current.getStartedAt() != null
                 ? current.getStartedAt().plusSeconds(current.getTimeoutSecSnapshot()) : null;
-        boolean canQr = bound && job.getStatus() == JobStatus.RUNNING && !job.stopOutstanding()
-                && job.getCancelRequestedAt() == null && AUTH.equals(code)
-                && expiry != null && expiry.isAfter(clock.instant())
+        if (expiry != null && job.getStartedAt() != null && job.getWorkflow() != null) {
+            Instant deadline = job.getStartedAt().plusSeconds(job.getWorkflow().getMaxDurationSec());
+            if (deadline.isBefore(expiry)) expiry = deadline;
+        }
+        boolean canConfirm = actor.getRole() == Role.STAFF && DeliverySosWaitWindow.eligible(job, current, delivery)
+                && job.getStartedAt().plusSeconds(job.getWorkflow().getMaxDurationSec()).isAfter(clock.instant())
                 && responder(delivery).filter(a -> a.getAccountId().equals(actor.getAccountId())).isPresent();
         return new View(id, delivery.getServiceRequestId(), job.getRobot() == null ? null : job.getRobot().getRobotId(),
                 bound && endpoint != null ? endpoint.getEndpointId() : null, bound && endpoint != null ? endpoint.getEndpointName() : null,
-                status, job.getStatus().name(), current == null ? null : current.getJobStepId(), code, canQr, expiry,
+                status, job.getStatus().name(), current == null ? null : current.getJobStepId(), code, false, canConfirm, expiry,
                 bound ? delivery.getSosArrivedAt() : null, bound ? delivery.getSosRecoveredAt() : null,
                 bound && delivery.getSosRecoveredBy() != null ? delivery.getSosRecoveredBy().getAccountId() : null,
                 current != null && current.getErrorCode() != null ? current.getErrorCode() : job.getErrorCode(),
@@ -207,16 +211,25 @@ public class DeliverySosHandoverService {
             throw new BusinessRuleException("DELIVERY_SOS_ARRIVAL_UNCONFIRMED");
         if (d.getSosArrivedAt() != null) return;
         d.setSosArrivedAt(clock.instant());
+        publishArrival(job, step, d, responder(d), null);
+    }
+
+    public static final String NOTICE = "DELIVERY_SOS_HANDOVER_ARRIVED";
+
+    void publishArrival(Job job, JobStep arrival, DeliveryRequest d, Optional<Account> assigned, UUID previousAlert) {
+        // The predecessor makes a rotation A -> B -> A a new notice. Replaying
+        // the same rotation keeps the same unique operation key.
+        String key = "DELIVERY:" + job.getJobId() + ":SOS_ARRIVED";
+        if (previousAlert != null) key += ":" + previousAlert;
         var recipients = json.createArrayNode();
-        var assigned = responder(d);
         assigned.ifPresentOrElse(a -> recipients.add(a.getAccountId().toString()),
                 () -> recipients.add(Role.ADMIN.name()));
         var data = json.createObjectNode().put("job_id", job.getJobId().toString())
                 .put("delivery_request_id", d.getServiceRequestId().toString()).put("robot_id", job.getRobot().getRobotId().toString())
                 .put("endpoint_id", d.getSosHandoverEndpoint().getEndpointId().toString());
-        alerts.createSystemAlert("DELIVERY:" + job.getJobId() + ":SOS_ARRIVED", "DELIVERY_SOS_HANDOVER_ARRIVED", AlertSeverity.WARNING,
+        alerts.createSystemAlert(key, NOTICE, AlertSeverity.WARNING,
                 assigned.isPresent() ? "Robot đã mang hàng về phòng SOS. Mời nhân viên tiếp nhận."
                         : "Robot đã mang hàng về phòng SOS. Cần phân công nhân viên tiếp nhận.",
-                data, null, job.getServiceRequest(), step, null, false, AlertAckPolicy.ANY, null, recipients);
+                data, null, job.getServiceRequest(), arrival, null, false, AlertAckPolicy.ANY, null, recipients);
     }
 }

@@ -142,6 +142,14 @@ public class WorkflowOrchestratorService {
         if (selected!=null && selected.getStatus()==JobStepStatus.RUNNING) {
             if (!executionPolicy.isServer(selected,selected.getResolvedInputsJson())) return;
             if (!selected.getStartedAt().plusSeconds(selected.getTimeoutSecSnapshot()).isAfter(now)) {
+                if (DeliverySosWaitWindow.isSosWait(job,selected)
+                        && DeliverySosWaitWindow.extendIfExpired(job,selected,
+                            deliveries.lockById(job.getServiceRequest().getServiceRequestId()).orElse(null), now)) {
+                    event(job,selected,"DELIVERY_SOS_WAIT_RENEWED",json.createObjectNode()
+                            .put("expires_at",selected.getStartedAt().plusSeconds(selected.getTimeoutSecSnapshot()).toString()));
+                    updates.publishEvent(new RuntimeChanged(jobId));
+                    return;
+                }
                 selected.setStatus(JobStepStatus.TIMED_OUT); selected.setEndedAt(now); selected.setErrorCode("STEP_TIMEOUT");
                 selected.setErrorDetailsJson(json.createObjectNode().put("reason","STEP_TIMEOUT"));
                 event(job,selected,"STEP_TIMEOUT",selected.getErrorDetailsJson());

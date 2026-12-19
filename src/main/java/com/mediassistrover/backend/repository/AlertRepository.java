@@ -13,7 +13,8 @@ public interface AlertRepository extends JpaRepository<Alert,UUID> {
     @Query("""
             select a from Alert a
             where a.archivedAt is null and (
-                (a.notificationType in ('DELIVERY_CREATED', 'DELIVERY_APPROACHING', 'DELIVERY_ARRIVED', 'DELIVERY_SOS_HANDOVER_ARRIVED')
+                ((a.notificationType in ('DELIVERY_CREATED', 'DELIVERY_APPROACHING', 'DELIVERY_ARRIVED')
+                    or (a.notificationType = 'DELIVERY_SOS_HANDOVER_ARRIVED' and a.status in ('OPEN','ACKNOWLEDGED')))
                     and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))
                 or (a.notificationType in ('LOW_BATTERY', 'CRITICAL_BATTERY') and a.status in ('OPEN','ACKNOWLEDGED')
                     and exists (select r from AlertRecipient r where r.alert = a and r.account.accountId = :accountId))
@@ -37,6 +38,14 @@ public interface AlertRepository extends JpaRepository<Alert,UUID> {
                               @Param("from") Instant from,@Param("to") Instant to,@Param("includeDeleted") boolean includeDeleted,
                               @Param("recipientId") UUID recipientId,Pageable pageable);
     Optional<Alert> findByOperationKey(String operationKey);
+    @Query("""
+            select a from Alert a
+            where a.serviceRequest.serviceRequestId = :requestId and a.jobStep.jobTask.job.jobId = :jobId
+              and a.jobStep.stepCodeSnapshot = 'ARRIVAL_SOS' and a.notificationType = 'DELIVERY_SOS_HANDOVER_ARRIVED'
+              and a.archivedAt is null and a.status in ('OPEN','ACKNOWLEDGED')
+            order by a.createdAt desc, a.alertId desc
+            """)
+    List<Alert> findActiveDeliverySosNotices(@Param("requestId") UUID requestId, @Param("jobId") UUID jobId);
     @Query("select a from Alert a where a.notificationType='PATROL_RESTRICTED_INTRUSION' " +
             "and a.archivedAt is null and a.status in ('OPEN','ACKNOWLEDGED') " +
             "and a.detectionEvent.robot.robotId=:robotId order by a.createdAt,a.alertId")

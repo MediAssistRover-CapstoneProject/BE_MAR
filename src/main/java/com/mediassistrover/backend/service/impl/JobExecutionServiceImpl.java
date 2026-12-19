@@ -327,20 +327,50 @@ public class JobExecutionServiceImpl implements JobExecutionService {
             .filter(w->"DELIVERY".equalsIgnoreCase(w.getServiceType()))
             .filter(w->w.getSchemaVersion()==3 || d.getAuthenticationMethod()==DeliveryAuthenticationMethod.QR_CODE && policy.mode()==com.mediassistrover.backend.mqtt.MqttRolloutService.Mode.LEGACY_COMPATIBLE)
             .filter(w->d.getTargetMode()!=TargetMode.ENDPOINT_GROUP || supportsDeliveryGroup(w))
-            .filter(w->{var auth=stepRepository.findByWorkflowWorkflowIdOrderBySequenceNoAsc(w.getWorkflowId()).stream().filter(Step::isEnabled).filter(s->s.getStepType()==StepType.AUTHENTICATE).toList();
-                return auth.stream().anyMatch(s->"DELIVERY_SENDER".equals(s.getParamsJson().path("purpose").asText()))
-                    && auth.stream().anyMatch(s->"DELIVERY_RECEIVER".equals(s.getParamsJson().path("purpose").asText()))
-                    && auth.stream().allMatch(s->{var params=s.getParamsJson();String purpose=params.path("purpose").asText();
-                        if(!Set.of("DELIVERY_SENDER","DELIVERY_RECEIVER","DELIVERY_SOS").contains(purpose)
-                                || "DELIVERY_SOS".equals(purpose) && !"AUTH_SOS".equals(s.getStepCode()))return false;
-                        String expected="DELIVERY_RECEIVER".equals(purpose)?d.getAuthenticationMethod().name():DeliveryAuthenticationMethod.QR_CODE.name();
-                        return expected.equals(params.path("method").asText()) && !s.getInputMappingJson().has("method") && !s.getInputMappingJson().has("purpose");});})
-            .max(java.util.Comparator.<Workflow,Boolean>comparing(w->w.getInputUiJson()!=null
-                    && w.getInputUiJson().path("deliverySosHandover").asBoolean())
+            .map(w -> deliveryTemplate(w, d.getAuthenticationMethod()))
+            .flatMap(Optional::stream)
+            .max(Comparator.comparing(DeliveryTemplate::staffConfirmation)
+                .thenComparing(DeliveryTemplate::sos)
                 // Drafts can have different workflow codes and both start at version 1.
-                .thenComparing(Workflow::getPublishedAt, java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()))
-                .thenComparingInt(Workflow::getVersionNo))
+                .thenComparing(t -> t.workflow().getPublishedAt(), Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparingInt(t -> t.workflow().getVersionNo()))
+            .map(DeliveryTemplate::workflow)
             .orElseThrow(()->new BusinessRuleException("No published delivery workflow for "+d.getAuthenticationMethod()));
+    }
+
+    private record DeliveryTemplate(Workflow workflow, boolean sos, boolean staffConfirmation) {}
+
+    private Optional<DeliveryTemplate> deliveryTemplate(Workflow workflow, DeliveryAuthenticationMethod receiverMethod) {
+        boolean sender = false, receiver = false, sos = false, staffConfirmation = false;
+        for (Step step : stepRepository.findByWorkflowWorkflowIdOrderBySequenceNoAsc(workflow.getWorkflowId())) {
+            if (!step.isEnabled() || step.getStepType() != StepType.AUTHENTICATE) continue;
+            if (step.getInputMappingJson().has("method") || step.getInputMappingJson().has("purpose"))
+                return Optional.empty();
+            String purpose = step.getParamsJson().path("purpose").asText();
+            String method = step.getParamsJson().path("method").asText();
+            if ("AUTH_SOS".equals(step.getStepCode()) != "DELIVERY_SOS".equals(purpose)) return Optional.empty();
+            switch (purpose) {
+                case "DELIVERY_SENDER" -> {
+                    if (!"QR_CODE".equals(method)) return Optional.empty();
+                    sender = true;
+                }
+                case "DELIVERY_RECEIVER" -> {
+                    if (!receiverMethod.name().equals(method)) return Optional.empty();
+                    receiver = true;
+                }
+                case "DELIVERY_SOS" -> {
+                    // Older published graphs label this server-side wait QR_CODE.
+                    if (workflow.getSchemaVersion() != 3 || !Set.of("STAFF_CONFIRMATION", "QR_CODE").contains(method))
+                        return Optional.empty();
+                    sos = true;
+                    staffConfirmation = "STAFF_CONFIRMATION".equals(method);
+                }
+                default -> { return Optional.empty(); }
+            }
+        }
+        boolean declaredSos = workflow.getInputUiJson() != null && workflow.getInputUiJson().path("deliverySosHandover").asBoolean();
+        if (!sender || !receiver || sos != declaredSos) return Optional.empty();
+        return Optional.of(new DeliveryTemplate(workflow, sos, staffConfirmation));
     }
     /** Never send a group request into an older published direct-endpoint workflow. */
     private boolean supportsDeliveryGroup(Workflow workflow) { return supportsTargetGroup(workflow,"delivery_group_id"); }
