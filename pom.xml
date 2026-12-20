@@ -165,6 +165,8 @@
                     <testInclude>**/StaffDeliveryRoutingTest.java</testInclude>
                     <testInclude>**/JobCloseServiceTest.java</testInclude>
                     <testInclude>**/MoveStopRecoveryTest.java</testInclude>
+                    <testInclude>**/StandaloneMoveFailureTest.java</testInclude>
+                    <testInclude>**/MoveResultContractTest.java</testInclude>
                     <testInclude>**/MoveStartAcknowledgementTest.java</testInclude>
                     <testInclude>**/ImmediateJobCancelTest.java</testInclude>
                     <testInclude>**/JobSuspensionServiceTest.java</testInclude>

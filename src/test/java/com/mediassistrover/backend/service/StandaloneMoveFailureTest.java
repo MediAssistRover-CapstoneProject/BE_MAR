@@ -6,6 +6,8 @@ import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.mapping.MappingLifecycleService;
 import com.mediassistrover.backend.repository.RobotCommandOutboxRepository;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
@@ -44,9 +46,14 @@ class StandaloneMoveFailureTest {
                 .put("endpoint_id",UUID.randomUUID().toString()).put("max_speed_mps",.35));
         step.setErrorDetailsJson(f.json.createObjectNode().put("status","FAILED").put("errorCode","PATH_UNAVAILABLE")
                 .put("physicalStopConfirmed",true).put("retryable",false));
-        record=RobotCommandOutbox.builder().robotId(f.robot.getRobotId()).jobId(job.getJobId()).jobStepId(step.getJobStepId())
+        UUID commandId=UUID.randomUUID();
+        record=RobotCommandOutbox.builder().commandId(commandId).robotId(f.robot.getRobotId()).jobId(job.getJobId()).jobStepId(step.getJobStepId())
                 .operationKey(step.getOperationKey()).sendAttempts(1).state("COMPLETED").physicalStopConfirmed(true)
+                .payloadJson(f.json.createObjectNode().set("step",f.json.createObjectNode().put("stepType","MOVE")))
                 .resultEnvelopeJson(f.json.createObjectNode().put("messageType","STEP_ERROR")
+                        .put("messageId",UUID.randomUUID().toString()).put("correlationId",commandId.toString())
+                        .put("robotId",f.robot.getRobotId().toString()).put("jobId",job.getJobId().toString())
+                        .put("jobStepId",step.getJobStepId().toString()).put("operationKey",step.getOperationKey())
                         .set("payload",step.getErrorDetailsJson().deepCopy())).build();
         ReflectionTestUtils.setField(f.control,"commands",commands);
         doCallRealMethod().when(f.control).confirmedStandaloneStop(job,step);
@@ -54,15 +61,37 @@ class StandaloneMoveFailureTest {
         when(f.transitions.resolve(step)).thenReturn(route);
     }
 
-    @Test void stoppedPathFailureFinishesOnTheSameAdvanceWithoutDisconnect() {
+    private void recordedFailure(String errorCode) {
+        step.setErrorCode(errorCode);
+        ((ObjectNode)step.getErrorDetailsJson()).put("status",step.getStatus().name()).put("errorCode",errorCode);
+        ((ObjectNode)record.getResultEnvelopeJson()).set("payload",step.getErrorDetailsJson().deepCopy());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"PATH_UNAVAILABLE","CARGO_ESCAPE_SCAN_NOT_READY","FINAL_ALIGNMENT_BLOCKED",
+            "ENDPOINT_FINAL_POSE_NOT_CONFIRMED","ENDPOINT_POSITION_NOT_CONFIRMED","NAV_GATE_BLOCKED",
+            "NAV_ABORTED","NAV_OSCILLATION","NAV_RECOVERY_NO_CLEAR_MANEUVER","CARGO_REVERSE_BLOCKED",
+            "CARGO_ESCAPE_TURN_BLOCKED","FINAL_ALIGNMENT_TIMEOUT"})
+    void stoppedPathFailureFinishesOnTheSameAdvanceWithoutDisconnect(String errorCode) {
+        recordedFailure(errorCode);
         f.orchestrator.advance(job.getJobId());
         assertEquals(JobStatus.FAILED,job.getStatus());
-        assertEquals("PATH_UNAVAILABLE",job.getErrorCode());
+        assertEquals(errorCode,job.getErrorCode());
         assertEquals(f.now,job.getEndedAt());
         assertEquals(RobotStatus.IDLE,f.robot.getStatus());
         assertEquals(JobTaskStatus.FAILED,f.runtimeTask.getStatus());
         assertEquals(TerminalStatus.RECOVERY_REQUIRED,route.getTerminalStatus());
         verify(f.dispatch,never()).dispatch(any());
+    }
+
+    @Test void piTimeoutRequiresMatchingTerminalReceipt() {
+        route.setOutcome(TransitionOutcome.TIMEOUT);
+        step.setStatus(JobStepStatus.TIMED_OUT);
+        recordedFailure("STEP_TIMEOUT");
+        f.orchestrator.advance(job.getJobId());
+        assertEquals(JobStatus.FAILED,job.getStatus());
+        assertEquals("STEP_TIMEOUT",job.getErrorCode());
+        assertEquals(RobotStatus.IDLE,f.robot.getStatus());
     }
 
     private void remainsHeld() {
@@ -74,6 +103,43 @@ class StandaloneMoveFailureTest {
 
     @Test void explicitAdminRecoveryWinsEvenWithStaleAutomaticMetadata() {
         ((ObjectNode)f.wf.getInputUiJson().at("/designer/terminalRoutes")).put("MOVE_A:FAILURE:1","recovery");
+        remainsHeld();
+    }
+
+    @Test void timeoutWithoutStopCannotRelease() {
+        route.setOutcome(TransitionOutcome.TIMEOUT);
+        step.setStatus(JobStepStatus.TIMED_OUT);
+        recordedFailure("STEP_TIMEOUT");
+        record.setPhysicalStopConfirmed(false);
+        remainsHeld();
+    }
+
+    @Test void interruptedExecutionKeepsTheOriginalCancellationPath() {
+        route.setOutcome(TransitionOutcome.TIMEOUT);
+        step.setStatus(JobStepStatus.TIMED_OUT);
+        step.setInterruptionReason("STEP_TIMEOUT");
+        recordedFailure("STEP_TIMEOUT");
+        remainsHeld();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"PHYSICAL_STOP_UNCONFIRMED","GOAL_STOP_UNCONFIRMED","UNKNOWN_FAULT","CONNECTION_LOST"})
+    void unrelatedOrUncertainFailuresCannotRelease(String errorCode) {
+        recordedFailure(errorCode);
+        remainsHeld();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"correlationId","jobId","jobStepId","robotId","operationKey"})
+    void receiptFromAnotherOperationCannotRelease(String field) {
+        recordedFailure("CARGO_ESCAPE_SCAN_NOT_READY");
+        ((ObjectNode)record.getResultEnvelopeJson()).put(field,UUID.randomUUID().toString());
+        remainsHeld();
+    }
+
+    @Test void mismatchedStepAndEnvelopeCannotRelease() {
+        recordedFailure("FINAL_ALIGNMENT_BLOCKED");
+        ((ObjectNode)record.getResultEnvelopeJson().path("payload")).put("errorCode","PATH_UNAVAILABLE");
         remainsHeld();
     }
 

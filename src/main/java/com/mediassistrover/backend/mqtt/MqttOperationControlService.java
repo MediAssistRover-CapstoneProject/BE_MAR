@@ -43,16 +43,16 @@ public class MqttOperationControlService {
 
     /** A standalone MOVE must have exactly one matching execution, with the original Pi error receipt. */
     public boolean confirmedStandaloneStop(Job job, JobStep step) {
-        if (job.getRobot()==null || step.getOperationKey()==null || step.getJobStepId()==null) return false;
+        if (job.getRobot()==null || job.getRobot().getRobotId()==null || job.getJobId()==null
+                || step.getOperationKey()==null || step.getJobStepId()==null) return false;
         var history=commands.findByJobIdOrderByCreatedAt(job.getJobId());
         if (history.size()!=1) return false;
         var command=history.getFirst();
         var envelope=command.getResultEnvelopeJson();
-        return confirmedStop(job,step,command) && "EXECUTE_STEP".equals(command.getCommandType())
-                && step.getJobStepId().equals(command.getJobStepId())
+        return command.getCommandId()!=null && command.getPayloadJson()!=null && command.getInterruptionReason()==null
+                && MqttJobSafety.confirmedMove(job,step,history)
                 && envelope!=null && "STEP_ERROR".equals(envelope.path("messageType").asText())
-                && envelope.path("payload").equals(step.getErrorDetailsJson())
-                && envelope.at("/payload/physicalStopConfirmed").booleanValue();
+                && envelope.path("payload").equals(step.getErrorDetailsJson());
     }
 
     private static boolean confirmedStop(Job job, JobStep step, RobotCommandOutbox command) {

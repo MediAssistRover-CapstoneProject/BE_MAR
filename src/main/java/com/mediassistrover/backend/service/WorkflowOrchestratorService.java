@@ -216,7 +216,9 @@ public class WorkflowOrchestratorService {
             if (route.getToStep()==null) {
                 if (StandaloneMoveFailure.automaticPathFailure(job,selected,route,visits)
                         && !mapping.open(jobId) && mqttControl.confirmedStandaloneStop(job,selected)) {
-                    event(job,selected,"BE_MOVE_PATH_FAILURE_SETTLED",json.createObjectNode()
+                    String eventType="PATH_UNAVAILABLE".equals(selected.getErrorCode())
+                            ? "BE_MOVE_PATH_FAILURE_SETTLED" : "BE_MOVE_FAILURE_SETTLED";
+                    event(job,selected,eventType,json.createObjectNode()
                             .put("errorCode",selected.getErrorCode()).put("physicalStopConfirmed",true));
                     finish(job,TerminalStatus.FAILED);
                     return;
