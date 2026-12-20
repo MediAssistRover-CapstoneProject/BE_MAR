@@ -7,6 +7,7 @@ import com.mediassistrover.backend.enums.ZoneType;
 import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.exception.ResourceNotFoundException;
 import com.mediassistrover.backend.mapping.MapBundleService;
+import com.mediassistrover.backend.mapping.SosRouteGrid;
 import com.mediassistrover.backend.mapping.SosRouteGrid.Point;
 import com.mediassistrover.backend.mapping.WalkingRoutePlanner;
 import com.mediassistrover.backend.mqtt.NavigationLivePoseService;
@@ -161,7 +162,7 @@ public class VoiceDirectionsService {
         var preferred = candidates.stream().filter(e -> e.getEndpointId().equals(primary)).findFirst();
         if (preferred.isPresent()) {
             var route = walking.route(List.of(origin), position(preferred.get()));
-            if (route.isPresent()) return describe(route.get().points(), pose, preferred.get(), display);
+            if (route.isPresent()) return describe(route.get().points(), pose, preferred.get(), display, walking.grid());
         }
         // One reverse multi-source search for all remaining public points of this room.
         var alternatives = candidates.stream().filter(e -> !e.getEndpointId().equals(primary)).toList();
@@ -170,7 +171,7 @@ public class VoiceDirectionsService {
         var route = walking.route(targets, origin);
         if (route.isEmpty()) return Answer.unavailable("NO_PATH");
         var points = route.get().points().reversed();
-        return describe(points, pose, alternatives.get(targets.indexOf(points.getLast())), display);
+        return describe(points, pose, alternatives.get(targets.indexOf(points.getLast())), display, walking.grid());
     }
 
     static boolean publicDestination(Endpoint endpoint) {
@@ -212,10 +213,11 @@ public class VoiceDirectionsService {
         return new Point(endpoint.getXM().doubleValue(), endpoint.getYM().doubleValue());
     }
 
-    private static Answer describe(List<Point> corners, JsonNode pose, Endpoint target, Display display) {
+    private static Answer describe(List<Point> corners, JsonNode pose, Endpoint target, Display display,
+                                   SosRouteGrid grid) {
         Query query = display.query;
         String name = query.roomId() != null ? target.getRoom().getRoomName() : target.getEndpointName();
-        var steps = WalkingDirections.steps(corners, pose.get("yawRad").asDouble());
+        var steps = WalkingDirections.steps(corners, pose.get("yawRad").asDouble(), grid);
         long distance = steps.stream().mapToLong(Step::distanceCm).sum();
         if (distance <= 25) return new Answer("AT_DESTINATION", target.getEndpointId(), name, 0, List.of(),
                 display.interactionId, query.mapId(), query.roomId(), List.of(), null, null);

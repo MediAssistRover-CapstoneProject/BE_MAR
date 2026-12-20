@@ -252,7 +252,9 @@ class VoiceDirectionsServiceTest {
             }
             assertEquals(1.85, x, .08, points.toString());
         }
-        assertEquals(WalkingDirections.steps(points, 0), answer.steps());
+        assertEquals(List.of(new Step("LEFT", 34), new Step("RIGHT", 50), new Step("RIGHT", 65),
+                new Step("LEFT", 39), new Step("LEFT", 191)), answer.steps());
+        assertEquals(8, points.size(), "The doorway bends are still drawn");
         assertTrue(answer.steps().stream().allMatch(s -> s.distanceCm() >= 30), answer.steps().toString());
         assertEquals(answer.steps().stream().mapToLong(Step::distanceCm).sum(), answer.totalDistanceCm());
         assertEquals(answer, service.current(device).orElseThrow());
@@ -263,7 +265,7 @@ class VoiceDirectionsServiceTest {
         assertEquals("NO_PATH", route().status());
     }
 
-    @Test void receptionToOrthopaedicsUsesUnmarkedDoorCentresAndSpeaksTheMergedPolyline() {
+    @Test void receptionToOrthopaedicsKeepsUnmarkedDoorCentresWhenSpeechIsShorter() {
         var scan = new SosRouteGrid(160, 144, .025, 0, 0, 0, new boolean[160 * 144]);
         Arrays.fill(scan.free(), true);
         // The scan supplied to voice already excludes the keep-out area west of the pharmacy.
@@ -301,7 +303,9 @@ class VoiceDirectionsServiceTest {
             assertEquals(0, closest, 1e-7, path.toString());
         }
         assertTrue(answer.steps().stream().allMatch(s -> s.distanceCm() >= 30), answer.steps().toString());
-        assertEquals(WalkingDirections.steps(path, Math.PI / 2), answer.steps());
+        assertEquals(List.of(new Step("STRAIGHT", 57), new Step("RIGHT", 157), new Step("LEFT", 117),
+                new Step("RIGHT", 35), new Step("LEFT", 53)), answer.steps());
+        assertEquals(7, path.size(), "The display keeps the intermediate bend in the hall");
         assertEquals(answer.steps().stream().mapToLong(Step::distanceCm).sum(), answer.totalDistanceCm());
         assertEquals(answer, service.current(device).orElseThrow());
     }
@@ -314,7 +318,80 @@ class VoiceDirectionsServiceTest {
         var planner = new WalkingRoutePlanner(fine, Optional.empty(), List.of(start), end);
         var corners = planner.route(List.of(start), end).orElseThrow().points();
         assertEquals(List.of(start, end), corners);
-        assertEquals(List.of(new Step("STRAIGHT", 300)), WalkingDirections.steps(corners, 0));
+        assertEquals(List.of(new Step("STRAIGHT", 300)), WalkingDirections.steps(corners, 0, fine));
+    }
+
+    private static Point advance(Point from, int cm, int degrees) {
+        double bearing = Math.toRadians(degrees);
+        return new Point(from.x() + cm / 100.0 * Math.cos(bearing), from.y() + cm / 100.0 * Math.sin(bearing));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"54,104,74,210", "46,117,59,208"})
+    void twoDoorCorrectionsStayInTheLastSpokenDistance(int first, int hall, int approach, int last) {
+        // Reception to orthopaedics, rotated so the initial segment points east.
+        var a = new Point(3, 5);
+        var b = advance(a, first, 0);
+        var c = advance(b, 146, -91);
+        var d = advance(c, hall, -6);
+        var e = advance(d, approach, -25);
+        var f = advance(e, 32, -5);
+        var path = List.of(a, b, c, d, e, f);
+        assertEquals(List.of(new Step("STRAIGHT", first), new Step("RIGHT", 146), new Step("LEFT", last)),
+                WalkingDirections.steps(path, Math.toRadians(-7), grid));
+    }
+
+    @Test void smallChangesThatAddUpToAMainTurnAreStillAnnounced() {
+        var a = new Point(4, 4);
+        var b = advance(a, 50, 0);
+        var c = advance(b, 50, 20);
+        var d = advance(c, 50, 40);
+        assertEquals(List.of(new Step("STRAIGHT", 100), new Step("LEFT", 50)),
+                WalkingDirections.steps(List.of(a, b, c, d), 0, grid));
+    }
+
+    @Test void wrappingAcrossPlusMinusPiAndReversingDoesNotLoseTheUTurn() {
+        var a = new Point(4, 4);
+        var b = advance(a, 50, 175);
+        var c = advance(b, 50, -175);
+        assertEquals(List.of(new Step("STRAIGHT", 100), new Step("UTURN", 50)),
+                WalkingDirections.steps(List.of(a, b, b, c, b), Math.toRadians(175), grid));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"35,LEFT", "-35,RIGHT"})
+    void aMainTurnIsKeptEvenWhenTheFollowingSegmentIsShort(int angle, String direction) {
+        var a = new Point(4, 4);
+        var b = advance(a, 50, 0);
+        var c = advance(b, 15, angle);
+        assertEquals(List.of(new Step("STRAIGHT", 50), new Step(direction, 15)),
+                WalkingDirections.steps(List.of(a, b, c), 0, grid));
+    }
+
+    @Test void longShallowBendWithLargeLateralOffsetStillNeedsATurn() {
+        var a = new Point(2, 2);
+        var b = advance(a, 300, 90);
+        var c = advance(b, 300, 105);
+        assertEquals(List.of(new Step("LEFT", 300), new Step("LEFT", 300)),
+                WalkingDirections.steps(List.of(a, b, c), 0, grid));
+    }
+
+    @Test void smallBendIsKeptIfEitherTheChordOrStraightAheadIsBlocked() {
+        var fine = new SosRouteGrid(60, 40, .025, 0, 0, 0, new boolean[2400]);
+        var a = new Point(.1, .4);
+        var b = advance(a, 50, 0);
+        var c = advance(b, 50, 20);
+        var path = List.of(a, b, c);
+        Arrays.fill(fine.free(), true);
+        assertEquals(List.of(new Step("STRAIGHT", 100)), WalkingDirections.steps(path, 0, fine));
+        for (var obstacle : List.of(new Point(.6, .49), new Point(.95, .4))) {
+            int cell = fine.cell(obstacle);
+            fine.free()[cell] = false;
+            assertTrue(fine.hasClearView(a, b) && fine.hasClearView(b, c));
+            assertEquals(List.of(new Step("STRAIGHT", 50), new Step("LEFT", 50)),
+                    WalkingDirections.steps(path, 0, fine));
+            fine.free()[cell] = true;
+        }
     }
 
     @Test void evenAShortTurnCannotCrossBlockedCells() {
@@ -325,7 +402,7 @@ class VoiceDirectionsServiceTest {
         var planner = new WalkingRoutePlanner(narrow, Optional.empty(), List.of(start), end);
         var corners = planner.route(List.of(start), end).orElseThrow().points();
         assertEquals(List.of(new Step("STRAIGHT",30),new Step("LEFT",20),new Step("RIGHT",40)),
-                WalkingDirections.steps(corners,0));
+                WalkingDirections.steps(corners, 0, narrow));
         for (int i = 1; i < corners.size(); i++)
             assertTrue(narrow.hasClearView(corners.get(i-1), corners.get(i)));
     }
@@ -401,7 +478,7 @@ class VoiceDirectionsServiceTest {
     @Test void turnsUsePreviousWalkingDirection() {
         var corners = List.of(new Point(.5,.5),new Point(3.5,.5),new Point(3.5,2.5),new Point(7,2.5));
         assertEquals(List.of(new Step("STRAIGHT",300), new Step("LEFT",200), new Step("RIGHT",350)),
-                WalkingDirections.steps(corners, 0));
+                WalkingDirections.steps(corners, 0, grid));
     }
 
     @Test void spokenRouteAroundTwoCornersHasThePiContract() throws Exception {
