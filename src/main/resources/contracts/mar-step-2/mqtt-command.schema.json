@@ -251,6 +251,9 @@
         },
         "startMode": {
           "const": "ACCEPT_AND_START"
+        },
+        "fallObservation": {
+          "const": true
         }
       },
       "required": [
@@ -267,6 +270,23 @@
       ],
       "additionalProperties": false,
       "allOf": [
+        {
+          "if": { "required": ["fallObservation"] },
+          "then": {
+            "required": ["navigationContext"],
+            "properties": {
+              "step": {
+                "properties": {
+                  "stepType": { "const": "MOVE" },
+                  "params": {
+                    "required": ["mode", "endpoint_id"],
+                    "properties": { "mode": { "const": "NORMAL" } }
+                  }
+                }
+              }
+            }
+          }
+        },
         {
           "if": {
             "required": [

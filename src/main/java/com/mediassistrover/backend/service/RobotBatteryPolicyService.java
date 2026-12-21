@@ -166,10 +166,20 @@ public class RobotBatteryPolicyService {
                 }
             }
         } else row.setCriticalSince(null);
-        if(!testActive(row) && percent.compareTo(BigDecimal.valueOf(rearm()))>=0) {
+        // A completed automatic return can release the work hold above critical.
+        // Keep the higher rearm threshold for notification deduplication below.
+        boolean arrivedAboveCritical = row.isCriticalLatched() && row.isReturnRequested()
+                && "AUTOMATIC".equals(row.getReturnSource()) && "ARRIVED".equals(row.getState())
+                && row.getReturnJobId()!=null && percent.compareTo(BigDecimal.valueOf(critical()))>0
+                && jobs.findById(row.getReturnJobId())
+                       .filter(job -> job.getStatus()==JobStatus.SUCCEEDED && !job.stopOutstanding()).isPresent();
+        if(!testActive(row) && (arrivedAboveCritical || percent.compareTo(BigDecimal.valueOf(rearm()))>=0)) {
             if(row.getRearmSince()==null)row.setRearmSince(sample.capturedAt());
             else if(!sample.capturedAt().isBefore(row.getRearmSince().plusSeconds(confirmSeconds())) && !returnActive(row)
-                    && (row.isCriticalLatched() || !row.isReturnRequested()))reset(row);
+                    && (row.isCriticalLatched() || !row.isReturnRequested())) {
+                reset(row);
+                if(percent.compareTo(BigDecimal.valueOf(low()))<=0)row.setState("LOW");
+            }
         } else row.setRearmSince(null);
 
         // Return-to-charger may settle quickly. Voltage rebound must not re-arm notifications with it.

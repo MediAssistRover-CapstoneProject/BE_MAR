@@ -1,6 +1,7 @@
 package com.mediassistrover.backend.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mediassistrover.backend.ai.FallObservationService;
 import com.mediassistrover.backend.entity.*;
 import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
@@ -43,27 +44,63 @@ public class JobSuspensionService {
         return job!=null && job.isBeOrchestrated() && job.getSchemaVersion()==3 && job.getWorkflow()!=null
                 && "PATROL".equalsIgnoreCase(job.getWorkflow().getServiceType());
     }
+    public boolean normalFallMove(Job job) {
+        if (job == null || !NormalMoveFallPolicy.eligible(job, job.getSelectedJobStep())) return false;
+        var step = job.getSelectedJobStep();
+        return NormalMoveFallPolicy.enabled(job, step, commands.findByJobStepId(step.getJobStepId()).orElse(null));
+    }
+    /** Continuous monitoring can raise an incident before the observation ID is assigned. */
+    static boolean matchingFall(Job job, EmergencyIncident incident) {
+        return incident.isSuspectedFall() && incident.getRobot() != null && job.getRobot() != null
+                && job.getRobot().getRobotId().equals(incident.getRobot().getRobotId())
+                && job.getMap() != null && incident.getMap() != null
+                && job.getMap().getMapId().equals(incident.getMap().getMapId());
+    }
+    public void requireFallReview(Job job) {
+        if (job.getCancelRequestedAt() != null || isPatrol(job)
+                || (job.getStatus() != JobStatus.SUSPENDING && job.getStatus() != JobStatus.SUSPENDED)
+                || !normalFallMove(job)) return;
+        // A real incident already assigned to this stop is itself the staff review.
+        if (holds.findByJobJobIdOrderByCreatedAt(job.getJobId()).stream().anyMatch(h ->
+                "INCIDENT".equals(h.getSource()) && !h.getCreatedAt().isBefore(job.getSuspendRequestedAt()))) return;
+        request(job, NormalMoveFallPolicy.REVIEW, job.getSelectedJobStep().getJobStepId());
+    }
+    public boolean pendingFallReview(Job job) {
+        return job.getStatus() == JobStatus.SUSPENDED && normalFallMove(job)
+                && holds.findByJobJobIdAndSourceAndSourceId(job.getJobId(), NormalMoveFallPolicy.REVIEW,
+                job.getSelectedJobStep().getJobStepId()).filter(h -> h.getReleasedAt() == null).isPresent();
+    }
     @Transactional public void holdRobot(UUID robotId,String source,UUID sourceId) {
         for(UUID id:jobs.findRobotJobIds(robotId,List.of(JobStatus.QUEUED,JobStatus.ACCEPTED,JobStatus.RUNNING,JobStatus.SUSPENDING,JobStatus.SUSPENDED))) {
             Job job=jobs.lockById(id).orElse(null);
             if(isPatrol(job))request(job,source,sourceId);
+            else if ("INCIDENT".equals(source) && normalFallMove(job)
+                    && incidents.findById(sourceId).filter(i -> matchingFall(job, i)).isPresent())
+                request(job, source, sourceId);
         }
     }
     @Transactional public void releaseRobot(UUID robotId,String source,UUID sourceId) {
         for(UUID id:jobs.findRobotJobIds(robotId,List.of(JobStatus.QUEUED,JobStatus.SUSPENDING,JobStatus.SUSPENDED,JobStatus.RUNNING,JobStatus.RECOVERY_REQUIRED))) {
             Job job=jobs.lockById(id).orElse(null);
-            if(isPatrol(job))release(job,source,sourceId);
+            if(isPatrol(job) || (FallObservationService.SOURCE.equals(source) || "INCIDENT".equals(source))
+                    && normalFallMove(job)) release(job,source,sourceId);
         }
     }
     public void request(Job job,String source,UUID sourceId) {
-        if(!isPatrol(job))throw new BusinessRuleException("Only backend schema 3 patrol jobs can be suspended");
         if(source==null || !source.matches("[A-Z][A-Z0-9_]{0,31}") || sourceId==null)throw new BusinessRuleException("A scoped suspension source is required");
+        if (!isPatrol(job) && !(Set.of(FallObservationService.SOURCE, "INCIDENT", NormalMoveFallPolicy.REVIEW).contains(source)
+                && normalFallMove(job)))
+            throw new BusinessRuleException("Suspension requires patrol or an opted-in navigation fall event");
         if(!List.of(JobStatus.QUEUED,JobStatus.ACCEPTED,JobStatus.RUNNING,JobStatus.SUSPENDING,JobStatus.SUSPENDED).contains(job.getStatus()))return;
         if(job.getCancelRequestedAt()!=null)return;
         JobSuspensionHold existing=holds.findByJobJobIdAndSourceAndSourceId(job.getJobId(),source,sourceId).orElse(null);
         if(existing!=null && existing.getReleasedAt()!=null && !"MANUAL".equals(source))return;
         if(existing==null)holds.save(JobSuspensionHold.builder().job(job).source(source).sourceId(sourceId).createdAt(clock.instant()).build());
         else if(existing.getReleasedAt()!=null){existing.setCreatedAt(clock.instant());existing.setReleasedAt(null);}
+        if (existing == null && NormalMoveFallPolicy.REVIEW.equals(source))
+            event(job, "JOB_FALL_REVIEW_REQUIRED", source, sourceId);
+        if (existing == null && "INCIDENT".equals(source) && !isPatrol(job))
+            release(job, NormalMoveFallPolicy.REVIEW, job.getSelectedJobStep().getJobStepId());
         job.setResumeRequested(true);
         // A future patrol holds no motor operation to cancel or settle. Keep its queue identity
         // while recording the same scoped holds that admission checks before starting it.
@@ -121,7 +158,8 @@ public class JobSuspensionService {
     }
     /** Read-only eligibility; callers that change ownership must lock Job then Robot and recheck. */
     public String resumeBlockReason(Job job) {
-        if(!isPatrol(job))return "NOT_A_PATROL_JOB";
+        boolean patrol = isPatrol(job);
+        if(!patrol && !normalFallMove(job))return "NOT_A_PATROL_JOB";
         if(job.getStatus()!=JobStatus.SUSPENDED)return "NOT_SUSPENDED";
         if(!job.isResumeRequested() || job.getCancelRequestedAt()!=null)return "RESUME_DISABLED";
         if(hasHolds(job))return "ACTIVE_SUSPENSION_HOLDS";
@@ -147,7 +185,8 @@ public class JobSuspensionService {
         // A heartbeat from the observation window may show no active MOVE.
         // Require Pi to report idle again after BE has released the fall hold.
         var lastFallRelease=holds.findByJobJobIdOrderByCreatedAt(job.getJobId()).stream()
-                .filter(hold->com.mediassistrover.backend.ai.FallObservationService.SOURCE.equals(hold.getSource()))
+                .filter(hold->FallObservationService.SOURCE.equals(hold.getSource())
+                        || !patrol && Set.of("INCIDENT", NormalMoveFallPolicy.REVIEW).contains(hold.getSource()))
                 .map(hold->hold.getReleasedAt()).filter(Objects::nonNull).max(Instant::compareTo);
         if(lastFallRelease.isPresent() && (link.getLastHeartbeatAt()==null
                 || !link.getLastHeartbeatAt().isAfter(lastFallRelease.get())))return "WAIT_POST_OBSERVATION_HEARTBEAT";

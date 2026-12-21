@@ -25,7 +25,7 @@ import org.springframework.security.access.AccessDeniedException;
 import java.time.*;
 import java.util.*;
 
-/** Early observation only suspends the exact active patrol. RGBD evidence is checked later. */
+/** Early observation suspends only the exact active patrol or opted-in direct MOVE. */
 @Service @RequiredArgsConstructor @Slf4j
 public class FallObservationService {
     public static final String SOURCE="FALL_OBSERVATION";
@@ -35,7 +35,7 @@ public class FallObservationService {
                           @NotNull UUID jobStepId,@NotBlank @Size(max=150) String operationKey,
                           @NotNull Instant detectedAt,@Min(0) int trackId,
                           @NotBlank @Size(max=64) String candidateReason,
-                          @DecimalMin("0.5") @DecimalMax("30.0") double continuousDurationSec,
+                          @DecimalMin("0.0") @DecimalMax("30.0") double continuousDurationSec,
                           @NotBlank @Size(max=100) String captureId) { }
     public enum Outcome { CLEAR, INCONCLUSIVE, INCIDENT }
     public record Complete(@NotNull Outcome outcome,UUID incidentId) { }
@@ -66,6 +66,17 @@ public class FallObservationService {
             throw new IllegalStateException("Invalid fall observation window");
     }
 
+    // Early visual evidence can acquire a stopped observation only. It never
+    // confirms an incident or contributes time to the stationary review.
+    static boolean validEvidence(String reason, double seconds) {
+        if (reason == null || !Double.isFinite(seconds)) return false;
+        return switch (reason) {
+            case "KEN_MOVING_LYING_SINGLE" -> seconds == 0.;
+            case "KEN_MOVING_LYING_PAIR" -> seconds > 0. && seconds <= 1.;
+            default -> REASONS.contains(reason) && seconds >= .5 && seconds <= 30.;
+        };
+    }
+
     @Transactional
     public Result request(Request input,DevicePrincipal device) {
         UUID robotId=deviceScope.requireUnexpiredDeviceId(device);
@@ -76,19 +87,20 @@ public class FallObservationService {
         var replay=observations.lock(input.observationId()).orElse(null);
         if(replay!=null){requireReplay(replay,input,robotId);refresh(replay,job);return result(replay);}
         Instant now=clock.instant();
-        if(!Double.isFinite(input.continuousDurationSec()) || input.continuousDurationSec()<.5 || input.continuousDurationSec()>30.
-                || !REASONS.contains(input.candidateReason()))fail("FALL_OBSERVATION_INVALID_CANDIDATE");
+        if(!validEvidence(input.candidateReason(), input.continuousDurationSec()))fail("FALL_OBSERVATION_INVALID_CANDIDATE");
         if(input.detectedAt().isBefore(now.minusSeconds(10)) || input.detectedAt().isAfter(now.plusSeconds(2)))fail("FALL_OBSERVATION_STALE_FRAME");
         RobotMqttSession link=links.findById(robotId).orElse(null);
         if(robot.getStatus()==RobotStatus.RETIRED || link==null || link.isClosed() || !registry.observationFresh(link)
                 || link.getHelloJson()==null || link.getHelloJson().path("simulation").asBoolean()
                 || !capable(link))fail("FALL_OBSERVATION_CONNECTION_NOT_READY");
         JobStep step=job.getSelectedJobStep();
-        if(!suspensions.isPatrol(job) || job.getStatus()!=JobStatus.RUNNING || job.getCancelRequestedAt()!=null
+        if(job.getStatus()!=JobStatus.RUNNING || job.getCancelRequestedAt()!=null
                 || step==null || !input.jobStepId().equals(step.getJobStepId()) || step.getStatus()!=JobStepStatus.RUNNING
                 || !"MOVE".equals(step.getStepTypeSnapshot()) || !input.operationKey().equals(step.getOperationKey()))
-            fail("FALL_OBSERVATION_ACTIVE_PATROL_MOVE_REQUIRED");
+            fail("FALL_OBSERVATION_ACTIVE_MOVE_REQUIRED");
         var command=commands.findByJobStepId(step.getJobStepId()).orElse(null);
+        if (!suspensions.isPatrol(job) && !(NormalMoveFallPolicy.capable(link.getHelloJson())
+                && NormalMoveFallPolicy.enabled(job, step, command))) fail("FALL_OBSERVATION_ACTIVE_MOVE_REQUIRED");
         if(command==null || !input.operationKey().equals(command.getOperationKey()) || command.getSendAttempts()==0
                 || !Set.of("PUBLISHED","ACKNOWLEDGED","STARTED").contains(command.getState())
                 || command.getInterruptionReason()!=null || Boolean.TRUE.equals(command.getPhysicalStopConfirmed()))
@@ -159,6 +171,7 @@ public class FallObservationService {
                 fail("FALL_OBSERVATION_WINDOW_NOT_FINISHED");
         }
         finish(observation,target,input.outcome().name());
+        if (target == State.INCONCLUSIVE) suspensions.requireFallReview(job);
         suspensions.release(job,SOURCE,id);
         return result(observation);
     }
@@ -221,7 +234,7 @@ public class FallObservationService {
                 && !observation.getJobStepId().toString().equals(link.getHeartbeatJson().path("activeJobStepId").asText()))invalid="FOREGROUND_OPERATION";
         else if(command==null || !observation.getOperationKey().equals(command.getOperationKey())
                 || !Objects.equals(observation.getNavigationProfileHash(),command.getNavigationProfileHash()))invalid="OPERATION_CHANGED";
-        if(invalid!=null){finish(observation,State.EXPIRED,invalid);suspensions.release(job,SOURCE,observation.getObservationId());return;}
+        if(invalid!=null){expire(observation,job,invalid);return;}
         if(observation.getStopConfirmedAt()==null && job.getStatus()==JobStatus.SUSPENDED
                 && Boolean.TRUE.equals(command.getPhysicalStopConfirmed()) && job.getSuspendedAt()!=null) {
             Instant stopped=job.getSuspendedAt();
@@ -235,11 +248,17 @@ public class FallObservationService {
                     observation.getObservationId(),observation.getJobStepId(),observation.getObserveUntil());
         }
         if(!observation.getExpiresAt().isAfter(now)){
-            finish(observation,State.EXPIRED,"OBSERVATION_WINDOW_EXPIRED");suspensions.release(job,SOURCE,observation.getObservationId());return;
+            expire(observation,job,"OBSERVATION_WINDOW_EXPIRED");return;
         }
         if(observation.getObserveAfter()!=null && !now.isBefore(observation.getObserveAfter()))observation.setState(State.OBSERVING);
     }
 
+    private void expire(FallObservation observation, Job job, String reason) {
+        finish(observation, State.EXPIRED, reason);
+        if (job.getSelectedJobStep() != null && observation.getJobStepId().equals(job.getSelectedJobStep().getJobStepId()))
+            suspensions.requireFallReview(job);
+        suspensions.release(job, SOURCE, observation.getObservationId());
+    }
     private void finish(FallObservation observation,State state,String reason){
         observation.setState(state);observation.setCompletedAt(clock.instant());observation.setCompletionReason(reason);
         log.info("FALL_OBSERVATION_COMPLETED observation={} state={} reason={}",observation.getObservationId(),state,reason);

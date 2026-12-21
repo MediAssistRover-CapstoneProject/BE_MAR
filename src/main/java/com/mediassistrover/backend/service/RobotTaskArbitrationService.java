@@ -45,6 +45,8 @@ public class RobotTaskArbitrationService {
         var owners = jobs.findByRobotRobotIdAndStatusIn(robotId, JobOccupancyPolicy.NON_TERMINAL);
         if (owners.stream().anyMatch(j -> !j.getJobId().equals(candidate.getJobId())
                 && (JobOccupancyPolicy.EXECUTING.contains(j.getStatus()) || j.stopOutstanding()))) return false;
+        if (owners.stream().anyMatch(j -> j.getStatus() == JobStatus.SUSPENDED
+                && NormalMoveFallPolicy.eligible(j, j.getSelectedJobStep()) && suspension.hasHolds(j))) return false;
         boolean suspendedPatrol = owners.stream().anyMatch(j -> JobOccupancyPolicy.patrol(j)
                 && j.getStatus() == JobStatus.SUSPENDED);
         if (suspendedPatrol && JobOccupancyPolicy.patrol(candidate)) return false;
@@ -132,6 +134,10 @@ public class RobotTaskArbitrationService {
 
     /** Recheck at publication, including source commits whose after-commit listener is waiting on this Job. */
     public boolean patrolPublicationBlocked(Job job) {
+        if (job != null && job.getRobot() != null && job.getSuspendedMapAssetHash() != null
+                && NormalMoveFallPolicy.eligible(job, job.getSelectedJobStep())
+                && job.getSelectedJobStep().getResumedFromJobStepId() != null)
+            return suspension.hasHolds(job) || robotEventHeld(job.getRobot().getRobotId());
         if(!JobOccupancyPolicy.patrol(job) || job.getRobot()==null)return false;
         UUID robotId=job.getRobot().getRobotId();
         return robotEventHeld(robotId) || jobs.findByRobotRobotIdAndStatusIn(robotId,Set.of(JobStatus.QUEUED)).stream()

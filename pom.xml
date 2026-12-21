@@ -170,6 +170,11 @@
                     <testInclude>**/MoveStartAcknowledgementTest.java</testInclude>
                     <testInclude>**/ImmediateJobCancelTest.java</testInclude>
                     <testInclude>**/JobSuspensionServiceTest.java</testInclude>
+                    <testInclude>**/NormalMoveFallTest.java</testInclude>
+                    <testInclude>**/RobotBattery*Test.java</testInclude>
+                    <testInclude>**/RobotTaskArbitrationTest.java</testInclude>
+                    <testInclude>**/SpeechDispatchContractTest.java</testInclude>
+                    <testInclude>**/FallObservationLockTest.java</testInclude>
                     <testInclude>**/Patrol*Test.java</testInclude>
                     <testInclude>**/Sos*Test.java</testInclude>
                     <testInclude>**/FaceAuthServiceTest.java</testInclude>

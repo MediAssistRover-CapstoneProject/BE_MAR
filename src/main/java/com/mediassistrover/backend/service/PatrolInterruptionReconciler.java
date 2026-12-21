@@ -66,19 +66,26 @@ public class PatrolInterruptionReconciler {
             // Source read transactions do not take Robot locks. Mutation always
             // follows the existing Job -> Robot execution lock order.
             var job = jobs.lockById(jobId).orElse(null);
-            if (!suspensions.isPatrol(job) || job.getRobot() == null) return;
+            if (job == null || job.getRobot() == null) return;
+            boolean patrol = suspensions.isPatrol(job);
+            if (!patrol && !suspensions.normalFallMove(job)) return;
             UUID robotId = job.getRobot().getRobotId();
             Set<Source> expected = new LinkedHashSet<>();
-            voice.findByRobotRobotIdAndStatus(robotId, VoiceInteractionStatus.ACTIVE)
-                    .forEach(row -> expected.add(new Source("VOICE", row.getVoiceInteractionId())));
-            media.findByActiveRobotId(robotId).filter(row -> row.getMode() == MediaSession.Mode.ASSIST)
-                    .ifPresent(row -> expected.add(new Source("MEDIA", row.getSessionId())));
+            if (patrol) {
+                voice.findByRobotRobotIdAndStatus(robotId, VoiceInteractionStatus.ACTIVE)
+                        .forEach(row -> expected.add(new Source("VOICE", row.getVoiceInteractionId())));
+                media.findByActiveRobotId(robotId).filter(row -> row.getMode() == MediaSession.Mode.ASSIST)
+                        .ifPresent(row -> expected.add(new Source("MEDIA", row.getSessionId())));
+                alerts.findActiveRestrictedByRobotId(robotId)
+                        .forEach(row -> expected.add(new Source("RESTRICTED_ALERT", row.getAlertId())));
+            }
             incidents.findByRobotRobotIdAndStatusInAndArchivedAtIsNull(robotId, OPEN_INCIDENTS)
+                    .stream().filter(row -> patrol || JobSuspensionService.matchingFall(job, row))
                     .forEach(row -> expected.add(new Source("INCIDENT", row.getIncidentId())));
-            alerts.findActiveRestrictedByRobotId(robotId)
-                    .forEach(row -> expected.add(new Source("RESTRICTED_ALERT", row.getAlertId())));
             if(fallObservations!=null)fallObservations.findByJobIdAndStateIn(jobId,com.mediassistrover.backend.entity.FallObservation.ACTIVE)
-                    .stream().filter(row->row.active(clock.instant()))
+                    // A timed-out normal MOVE must transition into staff review before losing the hold.
+                    .stream().filter(row -> patrol ? row.active(clock.instant())
+                            : job.getSelectedJobStep().getJobStepId().equals(row.getJobStepId()))
                     .forEach(row->expected.add(new Source("FALL_OBSERVATION",row.getObservationId())));
             for (Source source : expected) suspensions.request(job, source.type(), source.id());
             for (var hold : holds.findByJobJobIdOrderByCreatedAt(jobId)) {
@@ -86,6 +93,10 @@ public class PatrolInterruptionReconciler {
                         && !expected.contains(new Source(hold.getSource(), hold.getSourceId())))
                     suspensions.release(job, hold.getSource(), hold.getSourceId());
             }
+            // The patrol arbiter does not poll ordinary navigation. Retry after a fresh
+            // idle heartbeat or localization fix if the first release wake-up was early.
+            if (!patrol && job.getStatus() == JobStatus.SUSPENDED && expected.isEmpty()
+                    && !suspensions.hasHolds(job)) suspensions.tryResume(job);
         });
     }
 }

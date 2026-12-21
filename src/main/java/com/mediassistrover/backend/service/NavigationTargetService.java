@@ -155,12 +155,13 @@ public class NavigationTargetService {
         }
     }
     private boolean stoppedContinuation(JobStep previous,JobStep current,Job job) {
-        if(!(JobOccupancyPolicy.patrol(job) || JobSuspensionService.stoppedForLocalizationRetry(previous))
-                || !previous.getJobStepId().equals(current.getResumedFromJobStepId())
+        if(!previous.getJobStepId().equals(current.getResumedFromJobStepId())
                 || !JobSuspensionService.suspendedExecution(previous) || previous.getPatrolRound()!=current.getPatrolRound()
                 || !previous.getJobTask().getJob().getJobId().equals(job.getJobId()))return false;
         var command=commands.findByJobStepId(previous.getJobStepId()).orElse(null);
-        return command!=null && Boolean.TRUE.equals(command.getPhysicalStopConfirmed())
+        return (JobOccupancyPolicy.patrol(job) || JobSuspensionService.stoppedForLocalizationRetry(previous)
+                || NormalMoveFallPolicy.enabled(job, previous, command))
+                && command!=null && Boolean.TRUE.equals(command.getPhysicalStopConfirmed())
                 && ("COMPLETED".equals(command.getState()) || command.getSendAttempts()==0 && "ABANDONED".equals(command.getState()))
                 && previous.getOperationKey().equals(command.getOperationKey()) && job.getJobId().equals(command.getJobId())
                 && job.getRobot()!=null && job.getRobot().getRobotId().equals(command.getRobotId());

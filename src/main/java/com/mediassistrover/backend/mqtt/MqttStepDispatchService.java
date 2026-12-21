@@ -6,6 +6,7 @@ import com.mediassistrover.backend.enums.*;
 import com.mediassistrover.backend.exception.BusinessRuleException;
 import com.mediassistrover.backend.repository.*;
 import com.mediassistrover.backend.service.JobSuspensionService;
+import com.mediassistrover.backend.service.NormalMoveFallPolicy;
 import com.mediassistrover.backend.service.DeliverySosHandoverService;
 import com.mediassistrover.backend.validation.*;
 import lombok.RequiredArgsConstructor;
@@ -266,6 +267,8 @@ public class MqttStepDispatchService {
             var context=navigationSessions.commandContext(session.getRobotId(),profileHash);
             if(context!=null){
                 command.set("navigationContext",context);
+                if (NormalMoveFallPolicy.eligible(job, step) && NormalMoveFallPolicy.capable(session.getHelloJson()))
+                    command.put("fallObservation", true);
                 // Opt in per frozen operation only after this Pi process has
                 // advertised support. Old Pi/BE peers keep the two-event flow.
                 if(hasCapability(session.getHelloJson(),"move-start-commit-v1"))command.put("startMode","ACCEPT_AND_START");
